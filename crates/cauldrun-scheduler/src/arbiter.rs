@@ -268,7 +268,7 @@ impl HardwareArbiter {
         guard.insert(client_id.clone(), LeaseEntry { expires_ns, ttl_ms });
         let max_exp = guard.values().map(|v| v.expires_ns).max().unwrap_or(0);
         let count = guard.len();
-        self.max_lease_expiry_ns.store(max_exp, Ordering::Release);
+        self.max_lease_expiry_ns.swap(max_exp, Ordering::AcqRel);
         self.active_lease_count.store(count, Ordering::Release);
         self.lease_pulses.fetch_add(1, Ordering::Relaxed);
         cauldrun_core::trace::record_instant(
@@ -298,7 +298,7 @@ impl HardwareArbiter {
         guard.retain(|_, v| v.expires_ns > now);
         let max_exp = guard.values().map(|v| v.expires_ns).max().unwrap_or(0);
         let count = guard.len();
-        self.max_lease_expiry_ns.store(max_exp, Ordering::Release);
+        self.max_lease_expiry_ns.swap(max_exp, Ordering::AcqRel);
         self.active_lease_count.store(count, Ordering::Release);
         drop(guard);
 
@@ -433,7 +433,7 @@ impl HardwareArbiter {
         guard.retain(|_, v| v.expires_ns > now);
         let max_exp = guard.values().map(|v| v.expires_ns).max().unwrap_or(0);
         let count = guard.len();
-        self.max_lease_expiry_ns.store(max_exp, Ordering::Release);
+        self.max_lease_expiry_ns.swap(max_exp, Ordering::AcqRel);
         self.active_lease_count.store(count, Ordering::Release);
         guard
             .iter()

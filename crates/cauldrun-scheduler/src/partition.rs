@@ -27,3 +27,38 @@ pub(crate) fn lane_storage(stack: &mut MemStack, lanes: usize) -> (&mut [MaybeUn
     let (buf, _) = stack.make_aligned_uninit::<u8>(lanes * stride, LANE_ALIGN);
     (buf, stride)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use cauldrun_core::{MemBuffer, StackReq};
+
+    #[test]
+    fn boundary_and_lane_storage_preserve_alignment_and_disjointness() {
+        assert_eq!(boundary(0, 100, 7), 0);
+        assert_eq!(boundary(7, 100, 7), 100);
+        assert_eq!(boundary(1, usize::MAX, 2), usize::MAX / 2);
+
+        let mut prev = 0usize;
+        for i in 1..=13 {
+            let cur = boundary(i, 97, 13);
+            assert!(cur >= prev);
+            prev = cur;
+        }
+        assert_eq!(prev, 97);
+
+        let mut tiny = MemBuffer::new(StackReq::new_aligned::<u8>(64, LANE_ALIGN));
+        let tiny_stack = MemStack::new(&mut tiny);
+        let (empty, stride) = lane_storage(tiny_stack, 4);
+        assert_eq!(stride, 0);
+        assert!(empty.is_empty());
+        assert_eq!((empty.as_ptr() as usize) % LANE_ALIGN, 0);
+
+        let mut big = MemBuffer::new(StackReq::new_aligned::<u8>(LANE_ALIGN * 8, LANE_ALIGN));
+        let big_stack = MemStack::new(&mut big);
+        let (buf, stride) = lane_storage(big_stack, 4);
+        assert_eq!(stride, LANE_ALIGN * 2);
+        assert_eq!(buf.len(), stride * 4);
+        assert_eq!((buf.as_ptr() as usize) % LANE_ALIGN, 0);
+    }
+}

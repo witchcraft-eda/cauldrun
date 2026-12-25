@@ -17,17 +17,20 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
+          targets: wasm32-unknown-unknown
       - name: Check formatting
         run: cargo fmt --all --check
-      - name: Clippy (all targets and features)
+      - name: Clippy (default features, non-trace)
+        run: cargo clippy --workspace --all-targets -- -D warnings
+      - name: Clippy (all targets and features, including trace)
         run: cargo clippy --workspace --all-targets --all-features -- -D warnings
-      - name: Check cauldrun-core under no_std + alloc
-        run: cargo check -p cauldrun-core --no-default-features --features alloc
+      - name: Check cauldrun-core under wasm32 no_std + alloc
+        run: cargo check --target wasm32-unknown-unknown -p cauldrun-core --no-default-features --features alloc
       - name: Test facade without default features
         run: cargo test -p cauldrun --no-default-features
-      - name: Test workspace (default features)
+      - name: Test workspace (default features, zero-cost trace off)
         run: cargo test --workspace
-      - name: Test workspace (all features)
+      - name: Test workspace (all features, including trace)
         run: cargo test --workspace --all-features
       - name: Test workspace examples (all features)
         run: cargo test --workspace --examples --all-features
@@ -44,6 +47,55 @@ jobs:
         env:
           RUSTDOCFLAGS: "-D warnings"
         run: cargo doc --no-deps --workspace --all-features
+      - name: Verify workspace crate packaging
+        run: cargo package --workspace --allow-dirty
+
+  miri:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@nightly
+        with:
+          components: miri, rust-src
+      - name: Miri strict-provenance on cauldrun-core (no_std + alloc)
+        env:
+          MIRIFLAGS: "-Zmiri-strict-provenance"
+        run: cargo +nightly miri test -p cauldrun-core --no-default-features --features alloc
+      - name: Miri strict-provenance on cauldrun-core (all features)
+        env:
+          MIRIFLAGS: "-Zmiri-strict-provenance"
+        run: cargo +nightly miri test -p cauldrun-core --all-features
+      - name: Miri strict-provenance on pure cauldrun-scheduler & cauldrun-metal modules
+        env:
+          MIRIFLAGS: "-Zmiri-strict-provenance -Zmiri-disable-isolation"
+        run: |
+          cargo +nightly miri test -p cauldrun-scheduler --lib -- \
+            partition::tests \
+            arbiter::tests::interactive_lease_transitions \
+            arbiter::tests::multi_client_leases \
+            sme2::tests::dropping_the_first_permit \
+            sme2::tests::reentrant_permit \
+            sme2::tests::permit_limit_strictly_bounds \
+            pool::tests::pool_fission_slices \
+            policy::tests::policy_derives \
+            scheduler::autotune::tests \
+            topology::tests::three_tier \
+            topology::tests::two_tier \
+            topology::tests::linux_capacity \
+            topology::tests::linux_arm64 \
+            topology::tests::windows_lpi_ex
+          cargo +nightly miri test -p cauldrun-scheduler --test cr07_ergonomics_and_panic_safety -- hierarchical_and_deadline_cancel_tokens
+          cargo +nightly miri test -p cauldrun-metal --lib -- sha256 ds::tests dispatch::tests::receipt align_metal_bytes
+
+  loom:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Exhaustive loom concurrency model checking
+        env:
+          RUSTFLAGS: "--cfg loom"
+        run: cargo test -p cauldrun-scheduler --test loom_concurrency --release
 
   msrv:
     strategy:

@@ -398,6 +398,7 @@ impl Sme2Governor {
             }
 
             waiter_counter.fetch_add(1, Ordering::SeqCst);
+            std::sync::atomic::fence(Ordering::SeqCst);
             let _waiter_guard = WaiterGuard(waiter_counter);
             let mut guard = self
                 .wait_mu
@@ -487,6 +488,7 @@ impl Sme2Governor {
         }
 
         self.available.fetch_add(1, Ordering::SeqCst);
+        std::sync::atomic::fence(Ordering::SeqCst);
         let has_interactive = self.interactive_waiters.load(Ordering::SeqCst) > 0;
         let has_batch = self.batch_waiters.load(Ordering::SeqCst) > 0;
 

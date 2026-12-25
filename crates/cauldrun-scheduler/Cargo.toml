@@ -22,3 +22,6 @@ trace = ["cauldrun-core/trace"]
 
 [dependencies]
 cauldrun-core = { workspace = true, features = ["std"] }
+
+[target.'cfg(loom)'.dev-dependencies]
+loom = "0.7"
