@@ -116,14 +116,16 @@ pub(super) struct JobSlot {
     /// Packing state + in_flight into one 64-bit atomic makes `in_flight` increments atomic
     /// with `state == SLOT_ACTIVE`, preventing ABA and underflow across rapid slot reuse.
     pub(super) control: CachePadded<AtomicU64>,
-    /// Fallback atomic item cursor for huge `n > u32::MAX` dispatches.
+    /// Fallback atomic item cursor for huge `n > u32::MAX` dispatches and dynamic scopes.
     pub(super) next_item: CachePadded<AtomicUsize>,
+    /// Dynamic upper bound for [`super::Scope`] tasks published incrementally while active.
+    pub(super) published_items: CachePadded<AtomicUsize>,
     /// Per-fast-lane packed work-stealing ranges `((end: u32) << 32) | (cur: u32)`.
     /// Eliminates shared-counter contention across cores/sockets and preserves deterministic
     /// home-range L2/L3/NUMA affinity across repeated solver iterations.
     lane_ranges: Box<[CachePadded<AtomicU64>]>,
     /// True when this job uses `lane_ranges` (`n <= u32::MAX`), false for `next_item` fallback.
-    use_range_deques: AtomicBool,
+    pub(super) use_range_deques: AtomicBool,
     /// Number of workers currently publishing a stolen half-range into their own `lane_ranges`.
     splitting: CachePadded<AtomicUsize>,
     /// Set to `true` once every lane range is confirmed empty with `splitting == 0`.
@@ -155,16 +157,17 @@ pub(super) struct JobPayload {
     pub(super) func: Option<JobTrampoline>,
     pub(super) arg: *const (),
     pub(super) total_items: usize,
+    pub(super) dynamic_tasks: bool,
     pub(super) grain: usize,
     pub(super) max_lanes: usize,
-    use_scratch_lanes: bool,
+    pub(super) use_scratch_lanes: bool,
     /// Per-chunk nested lane budget propagated to inner dispatches (`1` when outer saturates pool,
     /// `active_outer_lanes / num_chunks` when outer is coarser than the pool).
-    child_lane_budget: usize,
+    pub(super) child_lane_budget: usize,
     /// Optional hard cache-domain restriction (`LocalityPolicy::LocalDomain`).
-    allowed_domain: Option<usize>,
+    pub(super) allowed_domain: Option<usize>,
     /// Optional hard NUMA-node restriction (`LocalityPolicy::LocalNuma`).
-    allowed_numa: Option<usize>,
+    pub(super) allowed_numa: Option<usize>,
     /// Reserve the final `ecore_tail_reserve` items strictly for `FastPool` cores so an
     /// Efficiency core never grabs the tail item of a batch sweep and stalls the barrier.
     pub(super) ecore_tail_reserve: usize,
@@ -229,6 +232,7 @@ impl JobSlot {
         Self {
             control: CachePadded::new(AtomicU64::new(SLOT_FREE)),
             next_item: CachePadded::new(AtomicUsize::new(0)),
+            published_items: CachePadded::new(AtomicUsize::new(0)),
             lane_ranges: (0..range_count)
                 .map(|_| CachePadded::new(AtomicU64::new(pack_range(0, 0))))
                 .collect(),
@@ -243,6 +247,7 @@ impl JobSlot {
                 func: None,
                 arg: std::ptr::null(),
                 total_items: 0,
+                dynamic_tasks: false,
                 grain: 1,
                 max_lanes: usize::MAX,
                 use_scratch_lanes: false,
@@ -276,8 +281,17 @@ impl JobSlot {
         }
     }
 
+    /// Wake the parked driver thread if it is waiting on `driver_waiter`.
+    #[inline]
+    pub(super) fn wake_driver_if_waiting(&self) {
+        std::sync::atomic::fence(Ordering::SeqCst);
+        if self.driver_waiting.load(Ordering::SeqCst) {
+            self.wake_driver();
+        }
+    }
+
     /// Park the calling driver thread until `in_flight_count() == 0` (or spurious wake).
-    fn park_if_in_flight(&self) {
+    pub(super) fn park_if_in_flight(&self) {
         {
             let mut guard = self
                 .driver_waiter
@@ -562,6 +576,34 @@ impl JobSlot {
         }
     }
 
+    fn claim_dynamic_chunk(&self) -> Option<(usize, usize)> {
+        loop {
+            let cur = self.next_item.load(Ordering::Acquire);
+            let published = self.published_items.load(Ordering::Acquire);
+            if cur >= published {
+                self.exhausted.store(true, Ordering::SeqCst);
+                std::sync::atomic::fence(Ordering::SeqCst);
+
+                if self.next_item.load(Ordering::Acquire)
+                    < self.published_items.load(Ordering::SeqCst)
+                {
+                    self.exhausted.store(false, Ordering::Release);
+                    continue;
+                }
+
+                return None;
+            }
+
+            if self
+                .next_item
+                .compare_exchange_weak(cur, cur + 1, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+            {
+                return Some((cur, cur + 1));
+            }
+        }
+    }
+
     fn claim_fallback_chunk(
         &self,
         is_fast_core: bool,
@@ -671,6 +713,7 @@ impl JobSlot {
         }
 
         let total = payload.total_items;
+        let dynamic_tasks = payload.dynamic_tasks;
         let grain = payload.grain;
         let func = payload.func.expect("active job slot has function");
         let arg = payload.arg;
@@ -716,7 +759,9 @@ impl JobSlot {
             ecore_tail_reserve,
         };
         let claim_next = || {
-            if use_ranges {
+            if dynamic_tasks {
+                self.claim_dynamic_chunk()
+            } else if use_ranges {
                 self.claim_range_chunk(core, mode, shape)
             } else {
                 self.claim_fallback_chunk(is_fast_core, is_driver, total, grain, ecore_tail_reserve)
@@ -822,7 +867,7 @@ pub(super) struct SlotGuard<'a> {
 }
 
 impl SlotGuard<'_> {
-    fn release_and_collect(&mut self) -> (bool, Option<Box<dyn Any + Send>>) {
+    pub(super) fn release_and_collect(&mut self) -> (bool, Option<Box<dyn Any + Send>>) {
         if self.released {
             return (false, None);
         }
@@ -1213,6 +1258,7 @@ where
             func: Some(trampoline::<F>),
             arg: (&f as *const F).cast(),
             total_items: n,
+            dynamic_tasks: false,
             grain,
             max_lanes,
             use_scratch_lanes: allow_budgeted_nesting,

@@ -12,9 +12,9 @@ pub use cauldrun_scheduler as scheduler;
 pub use cauldrun_metal as metal;
 
 pub use cauldrun_core::{
-    Cancelled, CoprocessorThresholds, DeviceScheduler, Executor, Fission, JobPriority,
-    KernelPreference, LANE_ALIGN, MatrixUnitGovernor, MatrixUnitLease, MemBuffer, MemStack,
-    ParallelBackend, Scratch, ScratchError, StackReq, fission_scratch_req_for_lanes,
+    Cancelled, CoprocessorThresholds, DeterministicBackend, DeviceScheduler, Executor, Fission,
+    JobPriority, KernelPreference, LANE_ALIGN, MatrixUnitGovernor, MatrixUnitLease, MemBuffer,
+    MemStack, ParallelBackend, Scratch, ScratchError, StackReq, fission_scratch_req_for_lanes,
 };
 
 #[cfg(feature = "std")]
@@ -26,17 +26,17 @@ pub use cauldrun_core::{
 
 #[cfg(feature = "scheduler")]
 pub use cauldrun_scheduler::{
-    ArbiterMode, ArbiterStatsSnapshot, CachePadded, CancelPolicy, CancelToken,
+    ArbiterMode, ArbiterStatsSnapshot, CachePadded, CancelPolicy, CancelScope, CancelToken,
     DEFAULT_INTERACTIVE_LEASE_TTL_MS, DEFAULT_METAL_SLICE_BUDGET_US, DEFAULT_METAL_SLICE_PACE_US,
     Dispatch, DispatchOptions, GenerationEpoch, HardwareArbiter, HardwareTopology,
     InteractiveLease, InteractiveLeaseGuard, LaneDispatch, LocalityDomain, LocalityPolicy,
-    MapCancel, NoCancel, PerfLevel, PerfTierKind, PoolPartition, SchedulerPartition,
-    SchedulerPolicy, SchedulerStatsSnapshot, Sme2Governor, Sme2Permit, Sme2StatsSnapshot,
-    TaskContext, ThreadPool, ThreadQos, WorkScheduler, current_ambient_cancel,
-    current_ambient_priority, current_lane_cap, current_nested_lane_budget, global_lane_cap,
-    is_ambient_cancelled, is_in_parallel_scope, pin_current_thread_to_cpus,
-    recommended_performance_lanes, set_current_thread_qos, set_global_lane_cap,
-    try_yield_one_pending_task, with_ambient_context, with_lane_cap, with_serial_scope,
+    MapCancel, NoCancel, PerfLevel, PerfTierKind, SchedulerPartition, SchedulerPolicy,
+    SchedulerStatsSnapshot, Scope, Sme2Governor, Sme2Permit, Sme2StatsSnapshot, TaskContext,
+    ThreadPool, ThreadQos, WorkScheduler, current_ambient_cancel, current_ambient_priority,
+    current_lane_cap, current_nested_lane_budget, global_lane_cap, is_ambient_cancelled,
+    is_in_parallel_scope, pin_current_thread_to_cpus, recommended_performance_lanes,
+    set_current_thread_qos, set_global_lane_cap, try_yield_one_pending_task, with_ambient_context,
+    with_lane_cap, with_serial_scope,
 };
 
 #[cfg(feature = "metal")]

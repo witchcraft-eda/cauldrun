@@ -260,7 +260,10 @@ impl HardwareArbiter {
         let now = now_monotonic_ns();
         let expires_ns = now.saturating_add(ttl_dur.as_nanos().min(u64::MAX as u128) as u64);
 
-        let mut guard = self.leases.lock().expect("arbiter lease mutex poisoned");
+        let mut guard = self
+            .leases
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         guard.retain(|_, v| v.expires_ns > now);
         guard.insert(client_id.clone(), LeaseEntry { expires_ns, ttl_ms });
         let max_exp = guard.values().map(|v| v.expires_ns).max().unwrap_or(0);
@@ -282,7 +285,10 @@ impl HardwareArbiter {
     /// remain, wakes any parked `Sme2Governor` batch waiters immediately.
     pub fn release_interactive_lease(&self, client_id: &str) -> bool {
         let now = now_monotonic_ns();
-        let mut guard = self.leases.lock().expect("arbiter lease mutex poisoned");
+        let mut guard = self
+            .leases
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         let removed = guard.remove(client_id).is_some();
         guard.retain(|_, v| v.expires_ns > now);
         let max_exp = guard.values().map(|v| v.expires_ns).max().unwrap_or(0);
@@ -407,7 +413,10 @@ impl HardwareArbiter {
     /// List all currently active (non-expired) [`InteractiveLease`] tokens.
     pub fn active_interactive_leases(&self) -> Vec<InteractiveLease> {
         let now = now_monotonic_ns();
-        let mut guard = self.leases.lock().expect("arbiter lease mutex poisoned");
+        let mut guard = self
+            .leases
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         guard.retain(|_, v| v.expires_ns > now);
         let max_exp = guard.values().map(|v| v.expires_ns).max().unwrap_or(0);
         let count = guard.len();

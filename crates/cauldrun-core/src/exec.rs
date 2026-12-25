@@ -11,8 +11,19 @@ use crate::coprocessor::default_matrix_governor;
 use crate::coprocessor::{
     CoprocessorThresholds, KernelPreference, MatrixUnitGovernor, MatrixUnitLease,
 };
+#[cfg(feature = "alloc")]
+use crate::scratch::LANE_ALIGN;
 use crate::scratch::fission_scratch_req_for_lanes;
+#[cfg(feature = "alloc")]
+use alloc::boxed::Box;
+#[cfg(feature = "alloc")]
+use alloc::sync::Arc;
+#[cfg(feature = "alloc")]
+use alloc::vec::Vec;
 use core::fmt;
+#[cfg(feature = "alloc")]
+use core::mem::MaybeUninit;
+use core::sync::atomic::{AtomicBool, Ordering};
 use dyn_stack::{MemStack, StackReq};
 
 /// Error returned when a cancellable execution or parallel dispatch aborts cooperatively.
@@ -361,6 +372,308 @@ impl<'a> Executor<'a> {
             }
         }
     }
+
+    /// Run two fallible closures potentially in parallel on disjoint lane partitions and
+    /// [`crate::LANE_ALIGN`]-byte-aligned sub-stacks, with zero heap allocation.
+    ///
+    /// If one branch returns `Err` before the sibling starts, the sibling is skipped. When both
+    /// branches fail, `left`'s error is returned deterministically.
+    ///
+    /// # Errors
+    ///
+    /// Returns `left`'s error if `left` fails, otherwise `right`'s error.
+    pub fn try_join<A, B, RA, RB, E>(
+        self,
+        stack: &mut MemStack,
+        fa: A,
+        fb: B,
+    ) -> Result<(RA, RB), E>
+    where
+        A: FnOnce(Executor<'_>, &mut MemStack) -> Result<RA, E> + Send,
+        B: FnOnce(Executor<'_>, &mut MemStack) -> Result<RB, E> + Send,
+        RA: Send,
+        RB: Send,
+        E: Send,
+    {
+        match self {
+            Self::Seq => {
+                let ra = fa(Executor::Seq, stack)?;
+                let rb = fb(Executor::Seq, stack)?;
+                Ok((ra, rb))
+            }
+            Self::Backend(b) if b.lanes() <= 1 => {
+                let ra = fa(self, stack)?;
+                let rb = fb(self, stack)?;
+                Ok((ra, rb))
+            }
+            Self::Backend(_) => {
+                let aborted = AtomicBool::new(false);
+
+                let (res_a, res_b) = self.join(
+                    stack,
+                    |sub_exec, sub_stack| {
+                        let out = fa(sub_exec, sub_stack);
+                        if out.is_err() {
+                            aborted.store(true, Ordering::Release);
+                        }
+                        out
+                    },
+                    |sub_exec, sub_stack| {
+                        if aborted.load(Ordering::Acquire) {
+                            return None;
+                        }
+
+                        let out = fb(sub_exec, sub_stack);
+                        if out.is_err() {
+                            aborted.store(true, Ordering::Release);
+                        }
+                        Some(out)
+                    },
+                );
+
+                match (res_a, res_b) {
+                    (Err(e), _) => Err(e),
+                    (Ok(_), Some(Err(e))) => Err(e),
+                    (Ok(a), Some(Ok(b))) => Ok((a, b)),
+                    (Ok(_), None) => unreachable!("right branch only skipped when left errored"),
+                }
+            }
+        }
+    }
+
+    /// Fallible variant of [`Self::fission_for_each`], returning the canonical lowest-index `Err(E)`.
+    ///
+    /// Once any index `k` fails, unstarted indices `i >= k` are skipped immediately so sibling
+    /// lanes stop work early while lower indices `< k` complete for deterministic error ordering.
+    ///
+    /// # Errors
+    ///
+    /// Returns the lowest-index error `E` produced by `f`.
+    #[cfg(feature = "std")]
+    pub fn try_fission_for_each<E, F>(self, n: usize, stack: &mut MemStack, f: F) -> Result<(), E>
+    where
+        E: Send,
+        F: Fn(usize, Executor<'_>, &mut MemStack) -> Result<(), E> + Sync,
+    {
+        use core::sync::atomic::AtomicUsize;
+        use std::sync::Mutex;
+
+        if n == 0 {
+            return Ok(());
+        }
+
+        if n == 1 {
+            return f(0, self, stack);
+        }
+
+        if self.is_seq() {
+            for i in 0..n {
+                f(i, self, stack)?;
+            }
+            return Ok(());
+        }
+
+        let first_err_idx = AtomicUsize::new(usize::MAX);
+        let first_err: Mutex<Option<(usize, E)>> = Mutex::new(None);
+
+        self.fission_for_each(n, stack, |i, sub_exec, sub_stack| {
+            if i >= first_err_idx.load(Ordering::Acquire) {
+                return;
+            }
+
+            if let Err(err) = f(i, sub_exec, sub_stack) {
+                first_err_idx.fetch_min(i, Ordering::AcqRel);
+
+                let mut guard = first_err
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                if guard.as_ref().is_none_or(|(prev, _)| i < *prev) {
+                    *guard = Some((i, err));
+                }
+            }
+        });
+
+        match first_err
+            .into_inner()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+        {
+            Some((_, err)) => Err(err),
+            None => Ok(()),
+        }
+    }
+}
+
+/// Serial replay [`ParallelBackend`] executing on the calling thread in exact partition order.
+///
+/// Mirrors the lane-budget subdivision (`fission`, `fission_for_each`, `join`) and
+/// [`crate::LANE_ALIGN`]-byte-aligned [`MemStack`] slicing of a multi-threaded `lanes`-lane
+/// backend on a single thread so recursive tree reductions and parallel algorithms reproduce
+/// bit-for-bit deterministically without spawning worker threads.
+#[cfg(feature = "alloc")]
+#[derive(Clone, Debug)]
+pub struct DeterministicBackend {
+    lanes: usize,
+    preference: KernelPreference,
+    lower: Box<[Arc<DeterministicBackend>]>,
+}
+
+#[cfg(feature = "alloc")]
+impl DeterministicBackend {
+    /// Construct a single-threaded replay backend simulating `lanes` (`>= 1`) parallel lanes.
+    pub fn new(lanes: usize) -> Self {
+        Self::with_preference(lanes, KernelPreference::Auto)
+    }
+
+    /// Construct a replay backend with an explicit [`KernelPreference`] override.
+    pub fn with_preference(lanes: usize, preference: KernelPreference) -> Self {
+        let lanes = lanes.max(1);
+        let mut nodes: Vec<Arc<DeterministicBackend>> = Vec::with_capacity(lanes);
+
+        for count in 1..=lanes {
+            let lower: Box<[Arc<DeterministicBackend>]> = nodes.iter().cloned().collect();
+            nodes.push(Arc::new(Self {
+                lanes: count,
+                preference,
+                lower,
+            }));
+        }
+
+        let top = nodes.pop().expect("lanes >= 1");
+        Arc::try_unwrap(top).unwrap_or_else(|arc| (*arc).clone())
+    }
+
+    /// Borrow an [`Executor`] backed by this deterministic replay backend.
+    #[inline]
+    pub fn executor(&self) -> Executor<'_> {
+        Executor::from_backend(self)
+    }
+
+    #[inline]
+    fn boundary(index: usize, lanes: usize, parts: usize) -> usize {
+        ((index as u128 * lanes as u128) / parts as u128) as usize
+    }
+
+    #[inline]
+    fn sub_lanes(&self, count: usize) -> Option<&dyn ParallelBackend> {
+        if count == 0 || count > self.lanes {
+            None
+        } else if count == self.lanes {
+            Some(self)
+        } else {
+            Some(&*self.lower[count - 1])
+        }
+    }
+
+    fn slice_lane_storage(stack: &mut MemStack, lanes: usize) -> (&mut [MaybeUninit<u8>], usize) {
+        let pad = stack.as_ptr().align_offset(LANE_ALIGN);
+        let usable = stack.len_bytes().saturating_sub(pad);
+        let stride = (usable / lanes) & !(LANE_ALIGN - 1);
+
+        if stride == 0 {
+            return (&mut [], 0);
+        }
+
+        let (buf, _) = stack.make_aligned_uninit::<u8>(lanes * stride, LANE_ALIGN);
+        (buf, stride)
+    }
+}
+
+#[cfg(feature = "alloc")]
+impl ParallelBackend for DeterministicBackend {
+    #[inline]
+    fn lanes(&self) -> usize {
+        self.lanes
+    }
+
+    #[inline]
+    fn kernel_preference(&self) -> KernelPreference {
+        self.preference
+    }
+
+    #[inline]
+    fn fission_part(&self, part_index: usize, total_parts: usize) -> Option<&dyn ParallelBackend> {
+        if total_parts == 0 || part_index >= total_parts {
+            return None;
+        }
+
+        let lo = Self::boundary(part_index, self.lanes, total_parts);
+        let hi = Self::boundary(part_index + 1, self.lanes, total_parts);
+        let share = hi.saturating_sub(lo).max(1);
+
+        self.sub_lanes(share)
+    }
+
+    fn fission_for_each(
+        &self,
+        n: usize,
+        stack: &mut MemStack,
+        f: &(dyn Fn(usize, Executor<'_>, &mut MemStack) + Sync),
+    ) {
+        if n == 0 {
+            return;
+        }
+
+        if n == 1 || self.lanes <= 1 {
+            let sub = self.sub_lanes(1).map_or(Executor::Seq, Executor::Backend);
+            for i in 0..n {
+                f(i, sub, stack);
+            }
+            return;
+        }
+
+        let (buf, stride) = Self::slice_lane_storage(stack, self.lanes);
+
+        if n < self.lanes {
+            let mut rest = buf;
+            for i in 0..n {
+                let lo = Self::boundary(i, self.lanes, n);
+                let hi = Self::boundary(i + 1, self.lanes, n);
+                let share = hi - lo;
+                let (part, tail) = rest.split_at_mut(share * stride);
+                rest = tail;
+
+                let exec = self
+                    .sub_lanes(share)
+                    .map_or(Executor::Seq, Executor::Backend);
+                f(i, exec, MemStack::new(part));
+            }
+        } else {
+            let (lane0, _) = buf.split_at_mut(stride);
+            let exec = self.sub_lanes(1).map_or(Executor::Seq, Executor::Backend);
+            for i in 0..n {
+                f(i, exec, MemStack::new(lane0));
+            }
+        }
+    }
+
+    fn join_raw(
+        &self,
+        stack: &mut MemStack,
+        left: &mut (dyn FnMut(Executor<'_>, &mut MemStack) + Send),
+        right: &mut (dyn FnMut(Executor<'_>, &mut MemStack) + Send),
+    ) {
+        if self.lanes <= 1 {
+            let sub = self.sub_lanes(1).map_or(Executor::Seq, Executor::Backend);
+            left(sub, stack);
+            right(sub, stack);
+            return;
+        }
+
+        let left_lanes = self.lanes / 2;
+        let right_lanes = self.lanes - left_lanes;
+        let left_exec = self
+            .sub_lanes(left_lanes)
+            .map_or(Executor::Seq, Executor::Backend);
+        let right_exec = self
+            .sub_lanes(right_lanes)
+            .map_or(Executor::Seq, Executor::Backend);
+
+        let (buf, stride) = Self::slice_lane_storage(stack, self.lanes);
+        let (left_buf, right_buf) = buf.split_at_mut(left_lanes * stride);
+
+        left(left_exec, MemStack::new(left_buf));
+        right(right_exec, MemStack::new(right_buf));
+    }
 }
 
 #[cfg(all(test, feature = "alloc"))]
@@ -586,5 +899,79 @@ mod tests {
         }
 
         assert_eq!(backend.0.releases.load(Ordering::Relaxed), 2);
+    }
+
+    #[test]
+    fn deterministic_backend_matches_lane_fission_and_try_join_invariants() {
+        let det = DeterministicBackend::new(6);
+        let exec = det.executor();
+
+        assert_eq!(exec.lanes(), 6);
+
+        let parts: Vec<usize> = exec.fission(4).map(Executor::lanes).collect();
+        assert_eq!(parts, vec![1, 2, 1, 2]);
+
+        let per_lane = StackReq::new_aligned::<u64>(16, LANE_ALIGN);
+        let mut buf = MemBuffer::new(exec.fission_scratch_req(per_lane));
+
+        // Recursive tree join mirrors 6 -> (3, 3) -> (1, 2) + (1, 2) -> 6 leaves.
+        fn count_leaves(exec: Executor<'_>, stack: &mut MemStack) -> usize {
+            assert_eq!(stack.as_ptr() as usize % LANE_ALIGN, 0);
+            if exec.lanes() <= 1 {
+                return 1;
+            }
+
+            let (l, r) = exec.join(stack, count_leaves, count_leaves);
+            l + r
+        }
+
+        let leaves = count_leaves(exec, MemStack::new(&mut buf));
+        assert_eq!(leaves, 6);
+
+        // `try_join` skips the right branch when the left branch fails on serial replay,
+        // and returns left's error deterministically when both fail.
+        let right_ran = AtomicBool::new(false);
+        let err = exec
+            .try_join(
+                MemStack::new(&mut buf),
+                |_, _| Err::<usize, &'static str>("left-fail"),
+                |_, _| {
+                    right_ran.store(true, Ordering::Relaxed);
+                    Ok::<usize, &'static str>(99)
+                },
+            )
+            .unwrap_err();
+
+        assert_eq!(err, "left-fail");
+        assert!(!right_ran.load(Ordering::Relaxed));
+
+        let ok = exec
+            .try_join(
+                MemStack::new(&mut buf),
+                |_, _| Ok::<usize, ()>(19),
+                |_, _| Ok::<usize, ()>(23),
+            )
+            .unwrap();
+        assert_eq!(ok, (19, 23));
+    }
+
+    #[cfg(feature = "std")]
+    #[test]
+    fn executor_try_fission_for_each_short_circuits_and_returns_lowest_error() {
+        let det = DeterministicBackend::new(4);
+        let exec = det.executor();
+        let per_lane = StackReq::new_aligned::<u64>(8, LANE_ALIGN);
+        let mut buf = MemBuffer::new(exec.fission_scratch_req(per_lane));
+
+        let visited = AtomicUsize::new(0);
+        let err = exec
+            .try_fission_for_each(16, MemStack::new(&mut buf), |i, _, _| {
+                visited.fetch_add(1, Ordering::Relaxed);
+                if i == 3 { Err(i) } else { Ok(()) }
+            })
+            .unwrap_err();
+
+        assert_eq!(err, 3);
+        assert_eq!(visited.load(Ordering::Relaxed), 4);
     }
 }

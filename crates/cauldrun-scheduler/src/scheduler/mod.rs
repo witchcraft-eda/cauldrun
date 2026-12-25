@@ -11,18 +11,20 @@ mod autotune;
 mod context;
 mod deque;
 mod dispatch;
+mod scope;
 mod worker;
 
 pub use autotune::LocalityPolicy;
 pub use context::{
-    CachePadded, CancelToken, Cancelled, DispatchOptions, GenerationEpoch, JobPriority,
-    SchedulerStatsSnapshot, TaskContext, current_ambient_cancel, current_ambient_priority,
-    current_lane_cap, current_nested_lane_budget, global_lane_cap, is_ambient_cancelled,
-    is_in_parallel_scope, set_global_lane_cap, with_ambient_context, with_lane_cap,
-    with_serial_scope,
+    CachePadded, CancelScope, CancelToken, Cancelled, DispatchOptions, GenerationEpoch,
+    JobPriority, SchedulerStatsSnapshot, TaskContext, current_ambient_cancel,
+    current_ambient_priority, current_lane_cap, current_nested_lane_budget, global_lane_cap,
+    is_ambient_cancelled, is_in_parallel_scope, set_global_lane_cap, with_ambient_context,
+    with_lane_cap, with_serial_scope,
 };
 pub use deque::SchedulerPartition;
 pub use dispatch::{CancelPolicy, Dispatch, LaneDispatch, MapCancel, NoCancel};
+pub use scope::Scope;
 pub use worker::try_yield_one_pending_task;
 
 use crate::arbiter::HardwareArbiter;
@@ -204,6 +206,20 @@ impl WorkScheduler {
     /// Construct an isolated [`WorkScheduler`] with a custom [`SchedulerPolicy`] and its own
     /// private [`HardwareArbiter`] and [`Sme2Governor`] (ideal for tests and isolated pools).
     pub fn with_policy(policy: SchedulerPolicy) -> Self {
+        Self::with_policy_inner(policy, false)
+    }
+
+    /// Construct an isolated fast-tier [`WorkScheduler`] with `lanes` (`>= 1`) total lanes
+    /// (the calling thread plus `lanes - 1` persistent background workers), zero E-core workers,
+    /// and minimal per-worker scratch arena overhead.
+    pub fn isolated(lanes: usize) -> Self {
+        let lanes = lanes.max(1);
+        let mut policy = SchedulerPolicy::default_for_host().clone();
+        policy.fast_lanes = lanes;
+        policy.super_lanes = lanes;
+        policy.efficiency_lanes = 0;
+        policy.use_ecores_for_coarse_batch = false;
+        policy.worker_arena_bytes = LANE_ALIGN;
         Self::with_policy_inner(policy, false)
     }
 
@@ -819,11 +835,15 @@ impl WorkScheduler {
                     is_fast_core: ctx.is_fast_core,
                     cancel: &effective_cancel,
                 };
-                let res = if matches!(effective_cancel, CancelToken::None) {
-                    f(i, &mut sub_ctx)
-                } else {
-                    with_ambient_context(priority, effective_cancel.clone(), || f(i, &mut sub_ctx))
-                };
+                let res = context::with_scoped_abort(&first_err_idx, i, || {
+                    if matches!(effective_cancel, CancelToken::None) {
+                        f(i, &mut sub_ctx)
+                    } else {
+                        with_ambient_context(priority, effective_cancel.clone(), || {
+                            f(i, &mut sub_ctx)
+                        })
+                    }
+                });
                 if res.is_err() {
                     first_err_idx.fetch_min(i, Ordering::AcqRel);
                 }

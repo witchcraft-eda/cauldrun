@@ -17,18 +17,19 @@ pub use arbiter::{
     InteractiveLeaseGuard,
 };
 pub use cauldrun_core::{
-    CoprocessorThresholds, Executor, Fission, KernelPreference, LANE_ALIGN, MatrixUnitGovernor,
-    MatrixUnitLease, MemBuffer, MemStack, ParallelBackend, StackReq, fission_scratch_req_for_lanes,
+    CoprocessorThresholds, DeterministicBackend, Executor, Fission, KernelPreference, LANE_ALIGN,
+    MatrixUnitGovernor, MatrixUnitLease, MemBuffer, MemStack, ParallelBackend, StackReq,
+    fission_scratch_req_for_lanes,
 };
 pub use policy::SchedulerPolicy;
-pub use pool::{PoolPartition, ThreadPool, recommended_performance_lanes};
+pub use pool::{ThreadPool, recommended_performance_lanes};
 pub use scheduler::{
-    CachePadded, CancelPolicy, CancelToken, Cancelled, Dispatch, DispatchOptions, GenerationEpoch,
-    JobPriority, LaneDispatch, LocalityPolicy, MapCancel, NoCancel, SchedulerPartition,
-    SchedulerStatsSnapshot, TaskContext, WorkScheduler, current_ambient_cancel,
-    current_ambient_priority, current_lane_cap, current_nested_lane_budget, global_lane_cap,
-    is_ambient_cancelled, is_in_parallel_scope, set_global_lane_cap, try_yield_one_pending_task,
-    with_ambient_context, with_lane_cap, with_serial_scope,
+    CachePadded, CancelPolicy, CancelScope, CancelToken, Cancelled, Dispatch, DispatchOptions,
+    GenerationEpoch, JobPriority, LaneDispatch, LocalityPolicy, MapCancel, NoCancel,
+    SchedulerPartition, SchedulerStatsSnapshot, Scope, TaskContext, WorkScheduler,
+    current_ambient_cancel, current_ambient_priority, current_lane_cap, current_nested_lane_budget,
+    global_lane_cap, is_ambient_cancelled, is_in_parallel_scope, set_global_lane_cap,
+    try_yield_one_pending_task, with_ambient_context, with_lane_cap, with_serial_scope,
 };
 pub use sme2::{Sme2Governor, Sme2Permit, Sme2StatsSnapshot};
 pub use topology::{

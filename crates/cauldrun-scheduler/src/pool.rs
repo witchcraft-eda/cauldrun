@@ -1,21 +1,16 @@
-//! Compatibility [`ThreadPool`] wrapper backed directly by [`WorkScheduler`] and
-//! [`PoolPartition`] (an alias of [`SchedulerPartition`]).
+//! Lightweight isolated [`ThreadPool`] backed directly by [`WorkScheduler::isolated`].
 //!
 //! All execution, work-stealing, 128-byte-aligned `MemStack` fission, and hardware matrix-unit
 //! governance flow through a single persistent [`WorkScheduler`] instance with zero duplicate
 //! worker loops and `O(P)` partition metadata.
 #![forbid(unsafe_code)]
 
-use crate::policy::SchedulerPolicy;
-use crate::scheduler::{SchedulerPartition, WorkScheduler};
+use crate::scheduler::WorkScheduler;
 use cauldrun_core::{
-    Executor, KernelPreference, LANE_ALIGN, MatrixUnitGovernor, MemStack, ParallelBackend, StackReq,
+    Executor, KernelPreference, MatrixUnitGovernor, MemStack, ParallelBackend, StackReq,
 };
 
-/// Precomputed lane-capped partition owned by a [`ThreadPool`] (alias of [`SchedulerPartition`]).
-pub type PoolPartition = SchedulerPartition;
-
-/// Persistent worker pool implementing [`ParallelBackend`] via an isolated [`WorkScheduler`].
+/// Persistent worker pool implementing [`ParallelBackend`] via [`WorkScheduler::isolated`].
 #[derive(Debug)]
 pub struct ThreadPool {
     scheduler: WorkScheduler,
@@ -25,18 +20,10 @@ impl ThreadPool {
     /// Spawn a thread pool with `lanes` total execution lanes (the calling thread plus
     /// `lanes.saturating_sub(1)` persistent background fast-tier worker threads).
     ///
-    /// Uses an isolated [`WorkScheduler`] with `O(lanes)` partition views and minimal per-worker
-    /// arena overhead (caller-supplied `MemStack` storage is used for `Executor` fission/join).
+    /// Delegates directly to [`WorkScheduler::isolated`].
     pub fn new(lanes: usize) -> Self {
-        let lanes = lanes.max(1);
-        let mut policy = SchedulerPolicy::default_for_host().clone();
-        policy.fast_lanes = lanes;
-        policy.super_lanes = lanes;
-        policy.efficiency_lanes = 0;
-        policy.use_ecores_for_coarse_batch = false;
-        policy.worker_arena_bytes = LANE_ALIGN;
         Self {
-            scheduler: WorkScheduler::with_policy(policy),
+            scheduler: WorkScheduler::isolated(lanes),
         }
     }
 

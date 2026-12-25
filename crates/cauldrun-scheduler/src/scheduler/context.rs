@@ -5,8 +5,9 @@
 use super::autotune::LocalityPolicy;
 use cauldrun_core::{LANE_ALIGN, MemBuffer, MemStack, StackReq};
 use std::cell::{Cell, RefCell};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, Weak};
+use std::time::{Duration, Instant};
 
 /// Cache-line-padded (`128 B` on Apple Silicon) wrapper preventing false sharing across cores.
 #[repr(align(128))]
@@ -39,6 +40,67 @@ impl<T> std::ops::DerefMut for CachePadded<T> {
 pub use cauldrun_core::Cancelled;
 pub use cauldrun_core::accelerator::JobPriority;
 
+#[derive(Debug)]
+struct CancelNode {
+    cancelled: AtomicBool,
+    deadline: Option<Instant>,
+    parent: CancelToken,
+    children: Mutex<Vec<Weak<CancelNode>>>,
+}
+
+impl CancelNode {
+    fn cancel_subtree(&self) {
+        if self.cancelled.swap(true, Ordering::AcqRel) {
+            return;
+        }
+
+        let mut stack: Vec<Arc<CancelNode>> = {
+            let mut guard = self
+                .children
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            guard.drain(..).filter_map(|w| w.upgrade()).collect()
+        };
+
+        while let Some(node) = stack.pop() {
+            if node.cancelled.swap(true, Ordering::AcqRel) {
+                continue;
+            }
+
+            let mut guard = node
+                .children
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            stack.extend(guard.drain(..).filter_map(|w| w.upgrade()));
+        }
+    }
+
+    #[inline]
+    fn is_cancelled(&self) -> bool {
+        if self.cancelled.load(Ordering::Acquire) {
+            return true;
+        }
+
+        if let Some(deadline) = self.deadline
+            && Instant::now() >= deadline
+        {
+            self.cancel_subtree();
+            return true;
+        }
+
+        if !matches!(self.parent, CancelToken::None) && self.parent.is_cancelled() {
+            self.cancel_subtree();
+            return true;
+        }
+
+        false
+    }
+}
+
+/// Opaque handle backing hierarchical and deadline-bounded [`CancelToken`] instances.
+#[derive(Clone, Debug)]
+pub struct CancelScope(Arc<CancelNode>);
+
 /// Cooperative cancellation signal checked between tasks and inside inner solver loops.
 #[derive(Clone, Debug, Default)]
 pub enum CancelToken {
@@ -54,9 +116,18 @@ pub enum CancelToken {
     },
     /// Cancelled once `flag.load(Acquire)` becomes `true`.
     Flag(Arc<AtomicBool>),
+    /// Hierarchical or deadline-bounded cancellation scope created by [`Self::child`],
+    /// [`Self::with_deadline`], or [`Self::child_with_deadline`].
+    Scoped(CancelScope),
 }
 
 impl CancelToken {
+    /// Construct a fresh standalone cancellable token backed by a single [`AtomicBool`].
+    #[inline]
+    pub fn new() -> Self {
+        Self::Flag(Arc::new(AtomicBool::new(false)))
+    }
+
     /// Construct a non-cancellable token.
     #[inline]
     pub const fn none() -> Self {
@@ -75,13 +146,109 @@ impl CancelToken {
         Self::Flag(flag)
     }
 
-    /// Fast lock-free check (`< 2 ns`) whether this request has been superseded or aborted.
+    /// Construct a cancellation token that automatically triggers after `timeout`.
+    ///
+    /// A zero `timeout` returns an immediately cancelled single-atomic-load token.
+    pub fn with_deadline(timeout: Duration) -> Self {
+        if timeout.is_zero() {
+            return Self::Flag(Arc::new(AtomicBool::new(true)));
+        }
+
+        let Some(deadline) = Instant::now().checked_add(timeout) else {
+            return Self::new();
+        };
+
+        Self::Scoped(CancelScope(Arc::new(CancelNode {
+            cancelled: AtomicBool::new(false),
+            deadline: Some(deadline),
+            parent: Self::None,
+            children: Mutex::new(Vec::new()),
+        })))
+    }
+
+    /// Derive a child cancellation token linked to `self`.
+    ///
+    /// Cancelling `self` cascades atomically to every descendant, while cancelling the returned
+    /// child stays strictly local to the child's subtree without affecting `self` or siblings.
+    pub fn child(&self) -> Self {
+        self.child_with_optional_deadline(None)
+    }
+
+    /// Derive a child cancellation token linked to `self` that also cancels after `timeout`.
+    pub fn child_with_deadline(&self, timeout: Duration) -> Self {
+        if timeout.is_zero() {
+            return Self::Flag(Arc::new(AtomicBool::new(true)));
+        }
+
+        self.child_with_optional_deadline(Instant::now().checked_add(timeout))
+    }
+
+    fn child_with_optional_deadline(&self, deadline: Option<Instant>) -> Self {
+        if self.is_cancelled() {
+            return Self::Flag(Arc::new(AtomicBool::new(true)));
+        }
+
+        if matches!(self, Self::None) {
+            return match deadline {
+                None => Self::new(),
+                Some(dl) => Self::Scoped(CancelScope(Arc::new(CancelNode {
+                    cancelled: AtomicBool::new(false),
+                    deadline: Some(dl),
+                    parent: Self::None,
+                    children: Mutex::new(Vec::new()),
+                }))),
+            };
+        }
+
+        let node = Arc::new(CancelNode {
+            cancelled: AtomicBool::new(false),
+            deadline,
+            parent: self.clone(),
+            children: Mutex::new(Vec::new()),
+        });
+
+        if let Self::Scoped(parent_scope) = self {
+            let mut guard = parent_scope
+                .0
+                .children
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            guard.retain(|w| w.strong_count() > 0);
+            guard.push(Arc::downgrade(&node));
+
+            if parent_scope.0.cancelled.load(Ordering::Acquire) {
+                node.cancelled.store(true, Ordering::Release);
+            }
+        } else if self.is_cancelled() {
+            node.cancelled.store(true, Ordering::Release);
+        }
+
+        Self::Scoped(CancelScope(node))
+    }
+
+    /// Trigger cancellation on this token and cascade atomically to any derived [`Self::child`]
+    /// subtrees.
+    ///
+    /// Has no effect on [`Self::None`] or [`Self::Epoch`] tokens (epoch tokens are cancelled via
+    /// [`GenerationEpoch::advance`] or [`GenerationEpoch::set`]).
+    #[inline]
+    pub fn cancel(&self) {
+        match self {
+            Self::None | Self::Epoch { .. } => {}
+            Self::Flag(f) => f.store(true, Ordering::Release),
+            Self::Scoped(scope) => scope.0.cancel_subtree(),
+        }
+    }
+
+    /// Fast lock-free check (`< 2 ns` on the hot path) whether this request has been superseded,
+    /// timed out, or aborted.
     #[inline]
     pub fn is_cancelled(&self) -> bool {
         match self {
             Self::None => false,
             Self::Epoch { counter, expected } => counter.load(Ordering::Acquire) != *expected,
             Self::Flag(f) => f.load(Ordering::Acquire),
+            Self::Scoped(scope) => scope.0.is_cancelled(),
         }
     }
 }
@@ -272,10 +439,11 @@ pub struct TaskContext<'a> {
 }
 
 impl<'a> TaskContext<'a> {
-    /// Check whether this task should stop early.
+    /// Check whether this task should stop early (either from its [`CancelToken`] or from an
+    /// earlier sibling index error in a short-circuiting fallible dispatch).
     #[inline]
     pub fn is_cancelled(&self) -> bool {
-        self.cancel.is_cancelled()
+        self.cancel.is_cancelled() || is_scoped_abort_active()
     }
 
     /// Borrow the job’s signal for nested cancellation checks.
@@ -352,6 +520,12 @@ pub(super) fn ensure_arena_capacity(arena: &mut MemBuffer, req: StackReq) {
     }
 }
 
+struct ScopedAbortFrame {
+    first_err_idx: *const AtomicUsize,
+    item_idx: usize,
+    parent: *const ScopedAbortFrame,
+}
+
 thread_local! {
     static DRIVER_ARENA: RefCell<Vec<MemBuffer>> = const { RefCell::new(Vec::new()) };
     static PARALLEL_DEPTH: Cell<usize> = const { Cell::new(0) };
@@ -359,6 +533,50 @@ thread_local! {
     static THREAD_LANE_CAP: Cell<usize> = const { Cell::new(0) };
     static THREAD_AMBIENT_PRIORITY: Cell<Option<JobPriority>> = const { Cell::new(None) };
     static THREAD_AMBIENT_CANCEL: RefCell<CancelToken> = const { RefCell::new(CancelToken::None) };
+    static ACTIVE_SCOPED_ABORT: Cell<*const ScopedAbortFrame> = const { Cell::new(std::ptr::null()) };
+}
+
+#[inline]
+pub(super) fn is_scoped_abort_active() -> bool {
+    let mut cur = ACTIVE_SCOPED_ABORT.get();
+    while !cur.is_null() {
+        // SAFETY: `ACTIVE_SCOPED_ABORT` only links immutable stack frames created by
+        // `with_scoped_abort`, each unlinked via RAII before its stack frame exits.
+        let frame = unsafe { &*cur };
+        let err_idx = unsafe { &*frame.first_err_idx }.load(Ordering::Acquire);
+        if frame.item_idx >= err_idx {
+            return true;
+        }
+        cur = frame.parent;
+    }
+    false
+}
+
+/// Install a zero-allocation stack abort frame marking `item_idx` as cooperatively cancelled
+/// as soon as `first_err_idx` drops to `<= item_idx`.
+#[inline]
+pub(super) fn with_scoped_abort<R>(
+    first_err_idx: &AtomicUsize,
+    item_idx: usize,
+    f: impl FnOnce() -> R,
+) -> R {
+    let parent = ACTIVE_SCOPED_ABORT.get();
+    let frame = ScopedAbortFrame {
+        first_err_idx: first_err_idx as *const AtomicUsize,
+        item_idx,
+        parent,
+    };
+
+    struct Restore(*const ScopedAbortFrame);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            ACTIVE_SCOPED_ABORT.set(self.0);
+        }
+    }
+
+    let _restore = Restore(parent);
+    ACTIVE_SCOPED_ABORT.set(&frame);
+    f()
 }
 
 pub(super) fn prewarm_driver_arena_tls(base_bytes: usize, align: usize) {
@@ -563,10 +781,11 @@ pub fn current_ambient_cancel() -> CancelToken {
     THREAD_AMBIENT_CANCEL.with(|c| c.borrow().clone())
 }
 
-/// Fast lock-free check whether the calling thread's ambient [`CancelToken`] has been triggered.
+/// Fast lock-free check whether the calling thread's ambient [`CancelToken`] (or enclosing
+/// short-circuiting fallible dispatch) has been triggered.
 #[inline]
 pub fn is_ambient_cancelled() -> bool {
-    THREAD_AMBIENT_CANCEL.with(|c| c.borrow().is_cancelled())
+    is_scoped_abort_active() || THREAD_AMBIENT_CANCEL.with(|c| c.borrow().is_cancelled())
 }
 
 /// Execute `f` with an ambient [`JobPriority`] and [`CancelToken`] inherited by inner solver

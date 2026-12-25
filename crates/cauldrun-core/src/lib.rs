@@ -35,6 +35,8 @@ pub use coprocessor::{
 #[cfg(feature = "std")]
 pub use coprocessor::{default_matrix_governor, register_default_matrix_governor};
 
+#[cfg(feature = "alloc")]
+pub use exec::DeterministicBackend;
 pub use exec::{Cancelled, Executor, Fission, ParallelBackend};
 pub use scratch::{LANE_ALIGN, Scratch, ScratchError, fission_scratch_req_for_lanes};
 

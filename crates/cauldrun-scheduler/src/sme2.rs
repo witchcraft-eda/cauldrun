@@ -389,7 +389,10 @@ impl Sme2Governor {
 
             waiter_counter.fetch_add(1, Ordering::SeqCst);
             let _waiter_guard = WaiterGuard(waiter_counter);
-            let mut guard = self.wait_mu.lock().expect("sme2 wait mutex poisoned");
+            let mut guard = self
+                .wait_mu
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
 
             loop {
                 let (permit, cleared) = try_fn();
@@ -410,13 +413,15 @@ impl Sme2Governor {
                     if reserved {
                         let (g, _) = cv
                             .wait_timeout(guard, Duration::from_millis(5))
-                            .expect("sme2 wait mutex poisoned");
+                            .unwrap_or_else(|poisoned| poisoned.into_inner());
                         guard = g;
                         continue;
                     }
                 }
 
-                guard = cv.wait(guard).expect("sme2 wait mutex poisoned");
+                guard = cv
+                    .wait(guard)
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
             }
         }
     }

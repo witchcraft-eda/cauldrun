@@ -13,6 +13,7 @@ use super::autotune::{
 use super::context::{
     CancelToken, Cancelled, DispatchOptions, JobPriority, TaskContext, current_ambient_cancel,
     is_in_parallel_scope, with_ambient_context, with_driver_arena, with_fission_budget,
+    with_scoped_abort,
 };
 use super::worker::current_thread_lane_for;
 use super::{SyncMutPtr, WorkScheduler};
@@ -519,13 +520,15 @@ impl<'s, C> Dispatch<'s, C> {
                         cancel: &effective_cancel,
                     };
 
-                    let res = if matches!(effective_cancel, CancelToken::None) {
-                        f(i, &mut sub_ctx)
-                    } else {
-                        with_ambient_context(priority, effective_cancel.clone(), || {
+                    let res = with_scoped_abort(&first_err_idx, i, || {
+                        if matches!(effective_cancel, CancelToken::None) {
                             f(i, &mut sub_ctx)
-                        })
-                    };
+                        } else {
+                            with_ambient_context(priority, effective_cancel.clone(), || {
+                                f(i, &mut sub_ctx)
+                            })
+                        }
+                    });
 
                     if let Err(err) = res {
                         first_err_idx.fetch_min(i, Ordering::AcqRel);
@@ -606,13 +609,13 @@ impl<'s, C> Dispatch<'s, C> {
     }
 
     /// Run fallible `f(chunk_idx, chunk, &mut ctx)` across disjoint mutable chunks of `slice`
-    /// (`chunk_idx` matches `slice.chunks_mut(chunk_len).enumerate()`), returning the canonical
-    /// lowest-chunk-index `Err(E)` on failure or cancellation.
+    /// (`chunk_idx` matches `slice.chunks_mut(chunk_len).enumerate()`), stopping higher-index
+    /// chunks early on failure and returning the canonical lowest-chunk-index `Err(E)`.
     ///
     /// # Errors
     ///
     /// Returns the lowest-chunk-index error `E` from `f` or the mapped cancellation error from [`Self::on_cancel`].
-    pub fn try_for_each_chunks_mut<T, E, F>(
+    pub fn try_for_each_chunk_mut<T, E, F>(
         self,
         slice: &mut [T],
         chunk_len: usize,
@@ -761,6 +764,186 @@ impl<'s, C> Dispatch<'s, C> {
         self.try_map_index(slice.len(), |i, ctx| f(&slice[i], ctx))
     }
 
+    /// Fallible bit-identical ordered parallel reduction across `0..n` using fixed `chunk_len`
+    /// partitions.
+    ///
+    /// Every chunk `c` (`0..n.div_ceil(chunk_len)`) starts from `identity()`, folds its indices
+    /// strictly in ascending order via `fold`, and chunk accumulators are combined left-to-right
+    /// via `combine`. On `Ok`, results are bit-for-bit identical across `1..N` lanes.
+    ///
+    /// When any chunk `c` returns `Err(e)`, sibling lanes executing higher chunks `> c` observe
+    /// `ctx.is_cancelled() == true` immediately and abort early, while chunks `< c` finish so the
+    /// canonical lowest-chunk-index error is returned deterministically.
+    ///
+    /// # Errors
+    ///
+    /// Returns the lowest-chunk-index error `E` from `fold`, or the mapped cancellation error
+    /// when [`Self::on_cancel`] is attached and the active [`CancelToken`] triggers.
+    pub fn try_reduce_ordered_index<T, E, Id, Fold, Comb>(
+        self,
+        n: usize,
+        chunk_len: usize,
+        identity: Id,
+        fold: Fold,
+        combine: Comb,
+    ) -> Result<T, E>
+    where
+        T: Send,
+        E: Send,
+        C: CancelPolicy<E>,
+        Id: Fn() -> T + Sync,
+        Fold: Fn(T, usize, &mut TaskContext<'_>) -> Result<T, E> + Sync,
+        Comb: Fn(T, T) -> T,
+    {
+        let effective_cancel = self.effective_cancel();
+        if C::MAPS_CANCEL && effective_cancel.is_cancelled() {
+            self.scheduler
+                .core
+                .stats
+                .cancelled_jobs
+                .fetch_add(1, Ordering::Relaxed);
+            return Err(self
+                .cancel_policy
+                .make_cancel_err()
+                .expect("MAPS_CANCEL implies make_cancel_err returns Some"));
+        }
+
+        if n == 0 {
+            return Ok(identity());
+        }
+
+        let step = chunk_len.max(1);
+        let num_chunks = n.div_ceil(step);
+        let opts = self.resolve_opts(num_chunks);
+        let timer = AutoTuneTimer::start(self.scheduler, self.auto_tune_site, num_chunks);
+
+        if num_chunks <= 1 || self.scheduler.should_run_lanes_serially(num_chunks, &opts) {
+            let min_bytes = if is_in_parallel_scope() && opts.scratch_req.size_bytes() == 0 {
+                0
+            } else {
+                self.scheduler.core.policy.worker_arena_bytes
+            };
+
+            let res = with_ambient_context(opts.priority, effective_cancel.clone(), || {
+                with_driver_arena(min_bytes, opts.scratch_req, |arena| {
+                    let mut total: Option<T> = None;
+
+                    for chunk_idx in 0..num_chunks {
+                        let start = chunk_idx * step;
+                        let end = (start + step).min(n);
+                        let mut acc = identity();
+
+                        for i in start..end {
+                            if C::MAPS_CANCEL && effective_cancel.is_cancelled() {
+                                self.scheduler
+                                    .core
+                                    .stats
+                                    .cancelled_jobs
+                                    .fetch_add(1, Ordering::Relaxed);
+                                return Err(self
+                                    .cancel_policy
+                                    .make_cancel_err()
+                                    .expect("MAPS_CANCEL implies make_cancel_err returns Some"));
+                            }
+
+                            let mut ctx = TaskContext {
+                                stack: MemStack::new(arena),
+                                lane_id: 0,
+                                is_fast_core: true,
+                                cancel: &effective_cancel,
+                            };
+                            acc = fold(acc, i, &mut ctx)?;
+                        }
+
+                        self.scheduler
+                            .core
+                            .stats
+                            .fast_tasks
+                            .fetch_add(1, Ordering::Relaxed);
+
+                        total = Some(match total {
+                            None => acc,
+                            Some(prev) => combine(prev, acc),
+                        });
+                    }
+
+                    Ok(total.unwrap_or_else(&identity))
+                })
+            });
+
+            if res.is_ok() {
+                timer.finish_ok();
+            }
+            return res;
+        }
+
+        let cancel_policy = &self.cancel_policy;
+        let partials = self.scheduler.par_try_map_indexed(
+            num_chunks,
+            opts.with_grain(1),
+            |chunk_idx, ctx| {
+                let start = chunk_idx * step;
+                let end = (start + step).min(n);
+                let mut acc = identity();
+
+                for i in start..end {
+                    if C::MAPS_CANCEL && effective_cancel.is_cancelled() {
+                        return Err(cancel_policy
+                            .make_cancel_err()
+                            .expect("MAPS_CANCEL implies make_cancel_err returns Some"));
+                    }
+
+                    // Exit early when a strictly earlier chunk has already recorded an error.
+                    if ctx.is_cancelled() && !effective_cancel.is_cancelled() {
+                        return Ok(acc);
+                    }
+
+                    acc = fold(acc, i, ctx)?;
+                }
+
+                Ok(acc)
+            },
+        )?;
+
+        timer.finish_ok();
+        let mut iter = partials.into_iter();
+        let first = iter.next().unwrap_or_else(&identity);
+        Ok(iter.fold(first, combine))
+    }
+
+    /// Fallible bit-identical ordered parallel reduction across `slice` using fixed `chunk_len`
+    /// partitions.
+    ///
+    /// # Errors
+    ///
+    /// Returns the lowest-chunk-index error `E` from `fold`, or the mapped cancellation error
+    /// when [`Self::on_cancel`] is attached and the active [`CancelToken`] triggers.
+    pub fn try_reduce_ordered<Item, T, E, Id, Fold, Comb>(
+        self,
+        slice: &[Item],
+        chunk_len: usize,
+        identity: Id,
+        fold: Fold,
+        combine: Comb,
+    ) -> Result<T, E>
+    where
+        Item: Sync,
+        T: Send,
+        E: Send,
+        C: CancelPolicy<E>,
+        Id: Fn() -> T + Sync,
+        Fold: Fn(T, &Item, &mut TaskContext<'_>) -> Result<T, E> + Sync,
+        Comb: Fn(T, T) -> T,
+    {
+        self.try_reduce_ordered_index(
+            slice.len(),
+            chunk_len,
+            identity,
+            |acc, i, ctx| fold(acc, &slice[i], ctx),
+            combine,
+        )
+    }
+
     /// Run two heterogeneous fallible closures potentially in parallel on [`WorkScheduler`].
     ///
     /// If both branches fail, returns `left`'s error deterministically. If `on_cancel` is
@@ -819,7 +1002,7 @@ impl<'s, C> Dispatch<'s, C> {
             right: UnsafeCell<Option<FB>>,
             out_a: UnsafeCell<Option<Result<A, E>>>,
             out_b: UnsafeCell<Option<Result<B, E>>>,
-            aborted: AtomicBool,
+            first_err_idx: AtomicUsize,
         }
 
         // SAFETY: index 0 exclusively touches `left`/`out_a`, index 1 exclusively touches
@@ -831,7 +1014,7 @@ impl<'s, C> Dispatch<'s, C> {
             right: UnsafeCell::new(Some(right)),
             out_a: UnsafeCell::new(None),
             out_b: UnsafeCell::new(None),
-            aborted: AtomicBool::new(false),
+            first_err_idx: AtomicUsize::new(usize::MAX),
         };
         let state_ref = &state;
         let priority = opts.priority;
@@ -857,12 +1040,12 @@ impl<'s, C> Dispatch<'s, C> {
             self.scheduler
                 .par_for_each_with_options(2, slot_opts, |idx, _| {
                     let s = state_ref;
-                    if s.aborted.load(Ordering::Acquire) {
+                    if idx >= s.first_err_idx.load(Ordering::Acquire) {
                         return;
                     }
 
                     if C::MAPS_CANCEL && effective_cancel.is_cancelled() {
-                        s.aborted.store(true, Ordering::Release);
+                        s.first_err_idx.fetch_min(idx, Ordering::AcqRel);
                         let err = self
                             .cancel_policy
                             .make_cancel_err()
@@ -882,23 +1065,27 @@ impl<'s, C> Dispatch<'s, C> {
                     let branch_budget = if idx == 0 { left_budget } else { right_budget };
                     let run_branch = || {
                         with_fission_budget(branch_budget, || {
-                            if idx == 0 {
-                                // SAFETY: index 0 exclusively owns `left` and `out_a`.
-                                let f = unsafe { (*s.left.get()).take().expect("left closure") };
-                                let res = f();
-                                if res.is_err() {
-                                    s.aborted.store(true, Ordering::Release);
+                            with_scoped_abort(&s.first_err_idx, idx, || {
+                                if idx == 0 {
+                                    // SAFETY: index 0 exclusively owns `left` and `out_a`.
+                                    let f =
+                                        unsafe { (*s.left.get()).take().expect("left closure") };
+                                    let res = f();
+                                    if res.is_err() {
+                                        s.first_err_idx.fetch_min(0, Ordering::AcqRel);
+                                    }
+                                    unsafe { *s.out_a.get() = Some(res) };
+                                } else {
+                                    // SAFETY: index 1 exclusively owns `right` and `out_b`.
+                                    let f =
+                                        unsafe { (*s.right.get()).take().expect("right closure") };
+                                    let res = f();
+                                    if res.is_err() {
+                                        s.first_err_idx.fetch_min(1, Ordering::AcqRel);
+                                    }
+                                    unsafe { *s.out_b.get() = Some(res) };
                                 }
-                                unsafe { *s.out_a.get() = Some(res) };
-                            } else {
-                                // SAFETY: index 1 exclusively owns `right` and `out_b`.
-                                let f = unsafe { (*s.right.get()).take().expect("right closure") };
-                                let res = f();
-                                if res.is_err() {
-                                    s.aborted.store(true, Ordering::Release);
-                                }
-                                unsafe { *s.out_b.get() = Some(res) };
-                            }
+                            });
                         });
                     };
 
@@ -1542,6 +1729,49 @@ impl<'s, Init, C> LaneDispatch<'s, Init, C> {
             // and `try_for_each_index` joins all workers before returning.
             let elem = unsafe { &mut *base_ptr.as_ptr().add(i) };
             f(elem, state, ctx)
+        })
+    }
+
+    /// Fallible parallel loop over disjoint mutable chunks of `slice` with reusable per-lane
+    /// state `S`.
+    ///
+    /// # Errors
+    ///
+    /// Returns the lowest-chunk-index error `E` from `init_lane` or `f`, or the mapped
+    /// cancellation error when [`Self::on_cancel`] is attached and cancellation triggers.
+    pub fn try_for_each_chunk_mut<T, S, E, F>(
+        self,
+        slice: &mut [T],
+        chunk_len: usize,
+        f: F,
+    ) -> Result<(), E>
+    where
+        T: Send,
+        S: Send,
+        E: Send,
+        C: CancelPolicy<E>,
+        Init: Fn() -> Result<S, E> + Sync,
+        F: Fn(usize, &mut [T], &mut S, &mut TaskContext<'_>) -> Result<(), E> + Sync,
+    {
+        let len = slice.len();
+        if len == 0 {
+            return Ok(());
+        }
+
+        let step = chunk_len.max(1);
+        let num_chunks = len.div_ceil(step);
+        let base_ptr = SyncMutPtr::new(slice.as_mut_ptr());
+
+        self.try_for_each_index(num_chunks, |chunk_idx, state, ctx| {
+            let start = chunk_idx * step;
+            let end = (start + step).min(len);
+
+            // SAFETY: each `chunk_idx` in `0..num_chunks` maps to a strictly disjoint sub-slice
+            // `[start..end)` of `slice`, and all workers join before returning.
+            let chunk = unsafe {
+                std::slice::from_raw_parts_mut(base_ptr.as_ptr().add(start), end - start)
+            };
+            f(chunk_idx, chunk, state, ctx)
         })
     }
 }
