@@ -50,6 +50,12 @@ std = ["cauldrun-core/std"]
 scheduler = ["std", "dep:cauldrun-scheduler"]
 metal = ["std", "dep:cauldrun-metal"]
 full = ["scheduler", "metal"]
+trace = [
+    "std",
+    "cauldrun-core/trace",
+    "cauldrun-scheduler?/trace",
+    "cauldrun-metal?/trace",
+]
 
 [dependencies]
 cauldrun-core = { workspace = true, features = ["alloc"] }

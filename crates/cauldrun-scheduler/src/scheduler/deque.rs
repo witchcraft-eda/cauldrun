@@ -537,6 +537,11 @@ impl JobSlot {
                                         self.lane_ranges[lane_id]
                                             .store(pack_range(take_end, end), Ordering::Release);
                                     }
+                                    cauldrun_core::trace::record_instant(
+                                        cauldrun_core::trace::TraceEventKind::WorkSteal,
+                                        lane_id as u32,
+                                        v as u64,
+                                    );
                                     return Some((mid as usize, take_end as usize));
                                 }
                                 continue;
@@ -553,6 +558,11 @@ impl JobSlot {
                             )
                             .is_ok()
                         {
+                            cauldrun_core::trace::record_instant(
+                                cauldrun_core::trace::TraceEventKind::WorkSteal,
+                                lane_id as u32,
+                                v as u64,
+                            );
                             return Some((cur as usize, take_end as usize));
                         }
                     }
@@ -1292,6 +1302,12 @@ where
             }
         }
     }
+
+    let _trace_dispatch = cauldrun_core::trace::TraceSpan::enter(
+        cauldrun_core::trace::TraceEventKind::Dispatch,
+        u32::from(opts.priority == JobPriority::Interactive),
+        n as u64,
+    );
 
     let mut guard = SlotGuard {
         core,

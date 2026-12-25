@@ -271,6 +271,11 @@ impl HardwareArbiter {
         self.max_lease_expiry_ns.store(max_exp, Ordering::Release);
         self.active_lease_count.store(count, Ordering::Release);
         self.lease_pulses.fetch_add(1, Ordering::Relaxed);
+        cauldrun_core::trace::record_instant(
+            cauldrun_core::trace::TraceEventKind::InteractiveLeaseStart,
+            count as u32,
+            ttl_ms,
+        );
 
         InteractiveLease {
             client_id,
@@ -296,6 +301,14 @@ impl HardwareArbiter {
         self.max_lease_expiry_ns.store(max_exp, Ordering::Release);
         self.active_lease_count.store(count, Ordering::Release);
         drop(guard);
+
+        if removed {
+            cauldrun_core::trace::record_instant(
+                cauldrun_core::trace::TraceEventKind::InteractiveLeaseEnd,
+                count as u32,
+                0,
+            );
+        }
 
         if count == 0 {
             self.notify_governor_waiters();

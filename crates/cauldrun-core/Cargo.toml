@@ -20,6 +20,7 @@ all-features = true
 default = ["std"]
 alloc = ["dyn-stack/alloc"]
 std = ["alloc", "thiserror/std"]
+trace = ["std"]
 
 [dependencies]
 dyn-stack.workspace = true

@@ -17,6 +17,7 @@ pub mod accelerator;
 pub mod coprocessor;
 pub mod exec;
 pub mod scratch;
+pub mod trace;
 
 #[cfg(feature = "alloc")]
 pub use dyn_stack::MemBuffer;

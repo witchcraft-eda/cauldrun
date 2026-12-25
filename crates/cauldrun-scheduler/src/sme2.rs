@@ -280,6 +280,11 @@ impl Sme2Governor {
             ) {
                 Ok(_) => {
                     self.sme2_acquired.fetch_add(1, Ordering::Relaxed);
+                    cauldrun_core::trace::record_instant(
+                        cauldrun_core::trace::TraceEventKind::Sme2Acquire,
+                        (cur - 1) as u32,
+                        0,
+                    );
                     if depth == 0 {
                         REENTRANT_OWNER.with(|c| c.set((my_id, 1)));
                     }
@@ -357,6 +362,11 @@ impl Sme2Governor {
         }
 
         self.sme2_waited.fetch_add(1, Ordering::Relaxed);
+        let _wait_span = cauldrun_core::trace::TraceSpan::enter(
+            cauldrun_core::trace::TraceEventKind::Sme2Wait,
+            u32::from(priority == JobPriority::Interactive),
+            0,
+        );
         let (waiter_counter, cv) = match priority {
             JobPriority::Interactive => (&self.interactive_waiters, &self.interactive_cv),
             JobPriority::Batch => (&self.batch_waiters, &self.batch_cv),

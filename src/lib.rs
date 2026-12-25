@@ -4,6 +4,7 @@
 #![deny(missing_docs)]
 
 pub use cauldrun_core as core;
+pub use cauldrun_core::trace;
 
 #[cfg(feature = "scheduler")]
 pub use cauldrun_scheduler as scheduler;

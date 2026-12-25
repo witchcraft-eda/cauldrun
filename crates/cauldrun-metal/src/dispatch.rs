@@ -294,11 +294,18 @@ impl MetalFlight<'_> {
         #[cfg(all(target_vendor = "apple", not(miri)))]
         {
             let timing = self.inner.wait()?;
-            Ok(MetalDispatchReceipt {
+            let receipt = MetalDispatchReceipt {
                 gpu_start_s: timing.gpu_start_s,
                 gpu_end_s: timing.gpu_end_s,
                 wall_elapsed_us: timing.wall_elapsed_us,
-            })
+            };
+            cauldrun_core::trace::record_gpu_slice(
+                receipt.gpu_start_s,
+                receipt.gpu_end_s,
+                receipt.effective_elapsed_us(),
+                false,
+            );
+            Ok(receipt)
         }
 
         #[cfg(not(all(target_vendor = "apple", not(miri))))]
@@ -468,8 +475,15 @@ impl MetalContext {
         if arbiter.slice_budget(priority).is_none() {
             // SAFETY: Caller verified shader ABI, non-zero dimensions, and exclusive output buffers.
             let timing = unsafe { self.raw_device().encode_and_wait_passes(passes)? };
+            let receipt = Self::receipt_from_raw(timing);
+            cauldrun_core::trace::record_gpu_slice(
+                receipt.gpu_start_s,
+                receipt.gpu_end_s,
+                receipt.effective_elapsed_us(),
+                false,
+            );
             arbiter.record_unchunked();
-            return Ok(Self::receipt_from_raw(timing));
+            return Ok(receipt);
         }
 
         // Active `InteractiveLease` + `JobPriority::Batch`: partition passes adaptively into
@@ -521,6 +535,12 @@ impl MetalContext {
             // Wire hardware GPU slice duration directly into arbiter telemetry (falling back to
             // wall clock only when hardware timestamps are zero/unavailable).
             let elapsed_us = receipt.effective_elapsed_us();
+            cauldrun_core::trace::record_gpu_slice(
+                receipt.gpu_start_s,
+                receipt.gpu_end_s,
+                elapsed_us,
+                true,
+            );
             arbiter.record_slice(elapsed_us);
 
             let per_pass = (elapsed_us / chunk_len as u64).max(1);
@@ -851,6 +871,43 @@ mod tests {
         assert_eq!(no_gpu.gpu_elapsed_s(), None);
         assert_eq!(no_gpu.gpu_elapsed_us(), None);
         assert_eq!(no_gpu.effective_elapsed_us(), 42);
+    }
+
+    #[test]
+    fn metal_dispatch_emits_gpu_slice_trace_when_trace_feature_enabled() {
+        let Some(ctx) = MetalContext::global() else {
+            return;
+        };
+
+        let msl = r#"
+#include <metal_stdlib>
+kernel void trace_noop(device float* out [[buffer(0)]], uint gid [[thread_position_in_grid]]) {
+    if (gid == 0) { out[0] = 42.0f; }
+}
+"#;
+        let pipe = ctx
+            .get_or_compile_pipeline("cr09_trace_noop", msl, "trace_noop")
+            .expect("compile trace_noop");
+        let buf = ctx.alloc_shared::<f32>(16).expect("alloc buf");
+
+        cauldrun_core::trace::reset_trace();
+        let flight = unsafe {
+            ctx.dispatch_1d_async(&pipe, &[MetalBufferBinding::new(0, &buf)], &[], 16, 16)
+        }
+        .expect("async trace dispatch");
+        let _receipt = flight.wait().expect("wait async trace dispatch");
+
+        let events = cauldrun_core::trace::snapshot_trace_events();
+        if cauldrun_core::trace::trace_enabled() {
+            assert!(
+                events
+                    .iter()
+                    .any(|e| e.kind == cauldrun_core::trace::TraceEventKind::GpuSlice),
+                "expected GpuSlice trace event when trace feature is enabled"
+            );
+        } else {
+            assert!(events.is_empty());
+        }
     }
 
     #[test]

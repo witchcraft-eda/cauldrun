@@ -716,7 +716,14 @@ pub(super) fn worker_loop(
             break;
         }
 
-        thread::park();
+        {
+            let _park_span = cauldrun_core::trace::TraceSpan::enter(
+                cauldrun_core::trace::TraceEventKind::WorkerPark,
+                lane_id as u32,
+                u64::from(is_fast_core),
+            );
+            thread::park();
+        }
         wake_slot.parked.store(false, Ordering::Release);
     }
     if local_fast_items > 0 {

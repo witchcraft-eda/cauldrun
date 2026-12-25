@@ -16,5 +16,9 @@ workspace = true
 [package.metadata.docs.rs]
 all-features = true
 
+[features]
+default = []
+trace = ["cauldrun-core/trace"]
+
 [dependencies]
 cauldrun-core = { workspace = true, features = ["std"] }
