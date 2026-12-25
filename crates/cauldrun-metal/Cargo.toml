@@ -1,0 +1,21 @@
+[package]
+name = "cauldrun-metal"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+categories.workspace = true
+readme = "README.md"
+keywords = ["metal", "gpu", "apple-silicon", "compute", "double-single"]
+description = "Pure-Rust zero-copy Apple Metal compute runtime and double-single float2 MSL primitives"
+
+[lints]
+workspace = true
+
+[package.metadata.docs.rs]
+all-features = true
+
+[dependencies]
+cauldrun-core = { workspace = true, features = ["std"] }
+thiserror = { workspace = true, features = ["std"] }

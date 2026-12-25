@@ -1,0 +1,868 @@
+//! Machine-wide [`HardwareArbiter`] coordinating [`crate::scheduler::WorkScheduler`],
+//! [`crate::sme2::Sme2Governor`], and time-sliced GPU compute queues around live
+//! [`InteractiveLease`] tokens.
+//!
+//! When an interactive host application holds an active [`InteractiveLease`] (default
+//! `150 ms` sliding TTL refreshed during low-latency interactive requests):
+//! 1. **CPU Super-Core Reservation:** reserves `Super`-tier fast lanes exclusively for
+//!    `JobPriority::Interactive` solves while capping `JobPriority::Batch` work to the
+//!    remaining `Performance` + `Efficiency` lanes.
+//! 2. **SME2 Interactive Permit Reservation:** reserves `>= 1` [`Sme2Governor`] permit
+//!    (whenever `max_permits >= 2`) so interactive `SME2` kernels never queue behind batch
+//!    sweeps, while preserving the strict machine-wide `K_sme2*` concurrency bound.
+//! 3. **Time-Sliced `<= 2.0 ms` Metal Compute Queue:** partitions background `Batch` Metal
+//!    compute passes into `<= 2.0 ms` command-buffer slices with brief cooperative pacing
+//!    so `120 Hz` (`8.33 ms`) interactive rendering budgets suffer zero GPU starvation.
+//!
+//! When **no** [`InteractiveLease`] is active (`FullThroughputBatch` mode), the arbiter
+//! grants `100%` of CPU lanes, `100%` of `K_sme2*` permits, and unchunked single-encoder
+//! Metal command buffers to batch workloads.
+#![forbid(unsafe_code)]
+
+use crate::policy::SchedulerPolicy;
+use crate::scheduler::{CachePadded, JobPriority};
+use crate::sme2::Sme2Governor;
+use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Mutex, OnceLock, Weak};
+use std::time::{Duration, Instant};
+
+/// Default sliding TTL for an interactive activity lease (`150 ms`).
+pub const DEFAULT_INTERACTIVE_LEASE_TTL_MS: u64 = 150;
+
+/// Default maximum Metal GPU command-buffer slice duration for background batch jobs
+/// while an [`InteractiveLease`] is active (`2.0 ms` = `2,000 µs`).
+pub const DEFAULT_METAL_SLICE_BUDGET_US: u64 = 2_000;
+
+/// Default inter-slice cooperative pacing delay (`150 µs`) between background Metal slices
+/// while an [`InteractiveLease`] is active so interactive GPU work takes immediate priority.
+pub const DEFAULT_METAL_SLICE_PACE_US: u64 = 150;
+
+/// Operating mode of the machine-wide [`HardwareArbiter`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ArbiterMode {
+    /// At least one active [`InteractiveLease`] is held: reserve Super cores, `>= 1` SME2 permit,
+    /// and time-slice background Metal compute to `<= 2.0 ms`.
+    InteractiveReserved,
+    /// No active [`InteractiveLease`]: grant `100%` CPU, `K_sme2*` permits, and unchunked Metal
+    /// single-encoder dispatches to background batch jobs.
+    FullThroughputBatch,
+}
+
+impl ArbiterMode {
+    /// Return the stable snake-case name used in machine-readable reports.
+    #[inline]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::InteractiveReserved => "interactive_reserved",
+            Self::FullThroughputBatch => "full_throughput_batch",
+        }
+    }
+}
+
+/// Snapshot of one active interactive activity lease.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct InteractiveLease {
+    /// Identifier used to refresh or release this lease.
+    pub client_id: String,
+    /// Lifetime in milliseconds after each refresh.
+    pub ttl_ms: u64,
+    /// Milliseconds left at capture time, rounded up.
+    pub remaining_ms: u64,
+}
+
+/// Snapshot of [`HardwareArbiter`] state and runtime telemetry counters.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ArbiterStatsSnapshot {
+    /// Resource policy selected by the current lease state.
+    pub mode: ArbiterMode,
+    /// Number of clients with an unexpired lease.
+    pub active_interactive_leases: usize,
+    /// Milliseconds until the last current lease expires, or zero when idle.
+    pub interactive_lease_remaining_ms: u64,
+    /// Total lease acquisitions and refreshes.
+    pub interactive_lease_pulses: u64,
+    /// Fast CPU lanes configured before reservations, including the driver.
+    pub total_fast_lanes: usize,
+    /// Fast lanes reserved for interactive work.
+    pub reserved_super_lanes: usize,
+    /// Fast lanes a batch job may use, including its driver.
+    pub batch_fast_lane_cap: usize,
+    /// Configured efficiency lanes, including workers that have yet to start.
+    pub efficiency_lanes: usize,
+    /// Maximum concurrent SME2 streams.
+    pub sme2_max_permits: usize,
+    /// SME2 permits set aside for interactive work.
+    pub sme2_reserved_interactive: usize,
+    /// Unallocated SME2 permits, including any reserved for interactive work.
+    pub sme2_available_permits: usize,
+    /// Target duration of a batch Metal slice in microseconds, or zero if uncapped.
+    pub metal_slice_budget_us: u64,
+    /// Number of time-sliced Metal command buffers recorded.
+    pub metal_slices_executed: u64,
+    /// Number of Metal submissions recorded without time slicing.
+    pub metal_unchunked_dispatches: u64,
+    /// Longest recorded Metal slice in microseconds.
+    pub metal_slice_max_us: u64,
+    /// Batch dispatches subject to a CPU reservation.
+    pub batch_lane_caps_applied: u64,
+    /// Batch permit attempts that respected an interactive SME2 reservation.
+    pub batch_sme2_reservations_enforced: u64,
+}
+
+static MONO_EPOCH: OnceLock<Instant> = OnceLock::new();
+
+#[inline]
+fn now_monotonic_ns() -> u64 {
+    let base = MONO_EPOCH.get_or_init(Instant::now);
+    base.elapsed().as_nanos().min(u64::MAX as u128) as u64
+}
+
+#[derive(Clone, Copy, Debug)]
+struct LeaseEntry {
+    expires_ns: u64,
+    ttl_ms: u64,
+}
+
+#[derive(Debug)]
+enum GovernorBinding {
+    Global,
+    Local(OnceLock<Weak<Sme2Governor>>),
+}
+
+/// Process-wide (or test-isolated) hardware arbiter unifying CPU `Super`/`Perf`/`Eff`
+/// lane reservation, `Sme2Governor` interactive permit reservation, and `<= 2.0 ms`
+/// time-sliced `Metal` GPU compute scheduling.
+#[derive(Debug)]
+pub struct HardwareArbiter {
+    policy: SchedulerPolicy,
+    governor: GovernorBinding,
+    metal_slice_budget_us: AtomicU64,
+    metal_slice_pace_us: AtomicU64,
+    /// Lock-free fast-path maximum expiry timestamp (nanoseconds since `MONO_EPOCH`).
+    /// When `now_monotonic_ns() < max_lease_expiry_ns`, at least one [`InteractiveLease`] is live.
+    max_lease_expiry_ns: CachePadded<AtomicU64>,
+    active_lease_count: CachePadded<AtomicUsize>,
+    leases: Mutex<BTreeMap<String, LeaseEntry>>,
+    lease_pulses: CachePadded<AtomicU64>,
+    metal_slices_executed: CachePadded<AtomicU64>,
+    metal_unchunked_dispatches: CachePadded<AtomicU64>,
+    metal_slice_max_us: CachePadded<AtomicU64>,
+    batch_lane_caps_applied: CachePadded<AtomicU64>,
+    batch_sme2_reservations_enforced: CachePadded<AtomicU64>,
+}
+
+static GLOBAL_HARDWARE_ARBITER: OnceLock<HardwareArbiter> = OnceLock::new();
+
+impl cauldrun_core::accelerator::DeviceScheduler for HardwareArbiter {
+    fn priority(&self) -> JobPriority {
+        crate::current_ambient_priority().unwrap_or_default()
+    }
+    fn slice_budget(&self, priority: JobPriority) -> Option<Duration> {
+        self.metal_slice_budget(priority)
+    }
+    fn record_unchunked(&self) {
+        self.record_metal_unchunked()
+    }
+    fn record_slice(&self, elapsed_us: u64) {
+        self.record_metal_slice(elapsed_us)
+    }
+    fn pace(&self, priority: JobPriority, elapsed: Duration) {
+        self.pace_between_metal_slices(priority, elapsed)
+    }
+    fn in_parallel_scope(&self) -> bool {
+        crate::is_in_parallel_scope()
+    }
+    fn try_yield(&self) -> bool {
+        crate::try_yield_one_pending_task()
+    }
+}
+
+impl HardwareArbiter {
+    /// Return the process-wide singleton [`HardwareArbiter`] configured from the host's
+    /// empirical [`SchedulerPolicy`].
+    #[inline]
+    pub fn global() -> &'static Self {
+        let host = GLOBAL_HARDWARE_ARBITER.get_or_init(|| {
+            Self::new_inner(
+                SchedulerPolicy::default_for_host().clone(),
+                GovernorBinding::Global,
+            )
+        });
+        cauldrun_core::accelerator::register_device_scheduler(host);
+        host
+    }
+
+    /// Construct an isolated [`HardwareArbiter`] for deterministic unit & stress testing
+    /// without touching any process-wide singleton.
+    pub fn with_policy(policy: SchedulerPolicy) -> Self {
+        Self::new_inner(policy, GovernorBinding::Local(OnceLock::new()))
+    }
+
+    pub(crate) fn attach_governor(&self, governor: Weak<Sme2Governor>) {
+        if let GovernorBinding::Local(slot) = &self.governor {
+            let _ = slot.set(governor);
+        }
+    }
+
+    fn new_inner(policy: SchedulerPolicy, governor: GovernorBinding) -> Self {
+        Self {
+            policy,
+            governor,
+            metal_slice_budget_us: AtomicU64::new(DEFAULT_METAL_SLICE_BUDGET_US),
+            metal_slice_pace_us: AtomicU64::new(DEFAULT_METAL_SLICE_PACE_US),
+            max_lease_expiry_ns: CachePadded::new(AtomicU64::new(0)),
+            active_lease_count: CachePadded::new(AtomicUsize::new(0)),
+            leases: Mutex::new(BTreeMap::new()),
+            lease_pulses: CachePadded::new(AtomicU64::new(0)),
+            metal_slices_executed: CachePadded::new(AtomicU64::new(0)),
+            metal_unchunked_dispatches: CachePadded::new(AtomicU64::new(0)),
+            metal_slice_max_us: CachePadded::new(AtomicU64::new(0)),
+            batch_lane_caps_applied: CachePadded::new(AtomicU64::new(0)),
+            batch_sme2_reservations_enforced: CachePadded::new(AtomicU64::new(0)),
+        }
+    }
+
+    /// Underlying [`SchedulerPolicy`] bound to this arbiter.
+    #[inline]
+    pub fn policy(&self) -> &SchedulerPolicy {
+        &self.policy
+    }
+
+    /// Configure the background Metal compute slice budget while an [`InteractiveLease`] is active.
+    /// Values are clamped to `[250 µs, 2,000 µs]` to guarantee `<= 2.0 ms` frame-safe slicing.
+    pub fn set_metal_slice_budget(&self, budget: Duration) {
+        let us = (budget.as_micros() as u64).clamp(250, DEFAULT_METAL_SLICE_BUDGET_US);
+        self.metal_slice_budget_us.store(us, Ordering::Relaxed);
+    }
+
+    /// Configure the cooperative inter-slice pacing duration between background Metal slices.
+    pub fn set_metal_slice_pace(&self, pace: Duration) {
+        let us = (pace.as_micros() as u64).min(1_000);
+        self.metal_slice_pace_us.store(us, Ordering::Relaxed);
+    }
+
+    /// Pulse (or create/refresh) a sliding [`InteractiveLease`] for `client_id`.
+    ///
+    /// If `ttl` is zero, [`DEFAULT_INTERACTIVE_LEASE_TTL_MS`] (`150 ms`) is used.
+    pub fn pulse_interactive_lease(
+        &self,
+        client_id: impl Into<String>,
+        ttl: Duration,
+    ) -> InteractiveLease {
+        let client_id = client_id.into();
+        let ttl_dur = if ttl.is_zero() {
+            Duration::from_millis(DEFAULT_INTERACTIVE_LEASE_TTL_MS)
+        } else {
+            ttl
+        };
+        let ttl_ms = ttl_dur.as_millis().clamp(1, u64::MAX as u128) as u64;
+        let now = now_monotonic_ns();
+        let expires_ns = now.saturating_add(ttl_dur.as_nanos().min(u64::MAX as u128) as u64);
+
+        let mut guard = self.leases.lock().expect("arbiter lease mutex poisoned");
+        guard.retain(|_, v| v.expires_ns > now);
+        guard.insert(client_id.clone(), LeaseEntry { expires_ns, ttl_ms });
+        let max_exp = guard.values().map(|v| v.expires_ns).max().unwrap_or(0);
+        let count = guard.len();
+        self.max_lease_expiry_ns.store(max_exp, Ordering::Release);
+        self.active_lease_count.store(count, Ordering::Release);
+        self.lease_pulses.fetch_add(1, Ordering::Relaxed);
+
+        InteractiveLease {
+            client_id,
+            ttl_ms,
+            remaining_ms: ttl_ms,
+        }
+    }
+
+    /// Explicitly release a previously pulsed [`InteractiveLease`] for `client_id`.
+    ///
+    /// Returns `true` if a live lease for `client_id` was removed. If no other active leases
+    /// remain, wakes any parked `Sme2Governor` batch waiters immediately.
+    pub fn release_interactive_lease(&self, client_id: &str) -> bool {
+        let now = now_monotonic_ns();
+        let mut guard = self.leases.lock().expect("arbiter lease mutex poisoned");
+        let removed = guard.remove(client_id).is_some();
+        guard.retain(|_, v| v.expires_ns > now);
+        let max_exp = guard.values().map(|v| v.expires_ns).max().unwrap_or(0);
+        let count = guard.len();
+        self.max_lease_expiry_ns.store(max_exp, Ordering::Release);
+        self.active_lease_count.store(count, Ordering::Release);
+        drop(guard);
+
+        if count == 0 {
+            self.notify_governor_waiters();
+        }
+        removed
+    }
+
+    fn notify_governor_waiters(&self) {
+        match &self.governor {
+            GovernorBinding::Global => Sme2Governor::notify_global_if_initialized(),
+            GovernorBinding::Local(slot) => {
+                if let Some(gov) = slot.get().and_then(Weak::upgrade) {
+                    gov.notify_all_waiters();
+                }
+            }
+        }
+    }
+
+    #[cold]
+    fn clear_expired_fast_path(&self, expired_max_ns: u64, notify_governor: bool) -> bool {
+        let cleared = self
+            .max_lease_expiry_ns
+            .compare_exchange(expired_max_ns, 0, Ordering::AcqRel, Ordering::Relaxed)
+            .is_ok();
+
+        if cleared && notify_governor {
+            self.notify_governor_waiters();
+        }
+
+        cleared
+    }
+
+    /// Lock-free lease check that clears an expired fast-path timestamp without calling back into
+    /// [`Sme2Governor::notify_all_waiters`]. Returns `(is_active, just_cleared_expired_timestamp)`.
+    /// Used by [`Sme2Governor`] while holding its turnstile mutex to avoid re-entrant locking.
+    #[inline]
+    pub(crate) fn is_interactive_lease_active_no_notify(&self) -> (bool, bool) {
+        let max_exp = self.max_lease_expiry_ns.load(Ordering::Acquire);
+        if max_exp == 0 {
+            return (false, false);
+        }
+
+        if now_monotonic_ns() < max_exp {
+            (true, false)
+        } else {
+            let cleared = self.clear_expired_fast_path(max_exp, false);
+            (false, cleared)
+        }
+    }
+
+    /// Acquire an RAII [`InteractiveLeaseGuard`] that pulses an [`InteractiveLease`] immediately
+    /// and releases it automatically on `Drop`.
+    pub fn acquire_interactive_lease(
+        &self,
+        client_id: impl Into<String>,
+        ttl: Duration,
+    ) -> InteractiveLeaseGuard<'_> {
+        let cid = client_id.into();
+        let ttl = if ttl.is_zero() {
+            Duration::from_millis(DEFAULT_INTERACTIVE_LEASE_TTL_MS)
+        } else {
+            ttl
+        };
+        self.pulse_interactive_lease(cid.clone(), ttl);
+        InteractiveLeaseGuard {
+            arbiter: self,
+            client_id: cid,
+            ttl,
+        }
+    }
+
+    /// Lock-free check whether any [`InteractiveLease`] is currently active.
+    #[inline]
+    pub fn is_interactive_lease_active(&self) -> bool {
+        let max_exp = self.max_lease_expiry_ns.load(Ordering::Acquire);
+        if max_exp == 0 {
+            return false;
+        }
+
+        if now_monotonic_ns() < max_exp {
+            true
+        } else {
+            let _ = self.clear_expired_fast_path(max_exp, true);
+            false
+        }
+    }
+
+    /// Remaining milliseconds on the longest-lived active [`InteractiveLease`] (`0` if unleased).
+    #[inline]
+    pub fn interactive_lease_remaining_ms(&self) -> u64 {
+        let max_exp = self.max_lease_expiry_ns.load(Ordering::Acquire);
+        if max_exp == 0 {
+            return 0;
+        }
+
+        let now = now_monotonic_ns();
+        if now >= max_exp {
+            let _ = self.clear_expired_fast_path(max_exp, true);
+            0
+        } else {
+            (max_exp - now).div_ceil(1_000_000)
+        }
+    }
+
+    /// Current operating mode (`InteractiveReserved` vs. `FullThroughputBatch`).
+    #[inline]
+    pub fn mode(&self) -> ArbiterMode {
+        if self.is_interactive_lease_active() {
+            ArbiterMode::InteractiveReserved
+        } else {
+            ArbiterMode::FullThroughputBatch
+        }
+    }
+
+    /// List all currently active (non-expired) [`InteractiveLease`] tokens.
+    pub fn active_interactive_leases(&self) -> Vec<InteractiveLease> {
+        let now = now_monotonic_ns();
+        let mut guard = self.leases.lock().expect("arbiter lease mutex poisoned");
+        guard.retain(|_, v| v.expires_ns > now);
+        let max_exp = guard.values().map(|v| v.expires_ns).max().unwrap_or(0);
+        let count = guard.len();
+        self.max_lease_expiry_ns.store(max_exp, Ordering::Release);
+        self.active_lease_count.store(count, Ordering::Release);
+        guard
+            .iter()
+            .map(|(cid, entry)| InteractiveLease {
+                client_id: cid.clone(),
+                ttl_ms: entry.ttl_ms,
+                remaining_ms: entry.expires_ns.saturating_sub(now).div_ceil(1_000_000),
+            })
+            .collect()
+    }
+
+    /// Number of `Super`-tier fast lanes reserved exclusively for `JobPriority::Interactive`
+    /// given `policy` (`0` when no [`InteractiveLease`] is active).
+    #[inline]
+    pub fn reserved_super_lanes_for(&self, policy: &SchedulerPolicy) -> usize {
+        if !self.is_interactive_lease_active() || policy.fast_lanes <= 1 {
+            return 0;
+        }
+        let wanted = policy.super_lanes.max(1);
+        // Always leave at least 1 Performance/fast lane for batch progress so background work
+        // continues smoothly on non-Super cores without deadlocking.
+        wanted.min(policy.fast_lanes.saturating_sub(1))
+    }
+
+    /// Number of `Super`-tier fast lanes reserved for `Interactive` under this arbiter's policy.
+    #[inline]
+    pub fn reserved_super_lanes(&self) -> usize {
+        self.reserved_super_lanes_for(&self.policy)
+    }
+
+    /// Maximum `FastPool` lanes permitted for `JobPriority::Batch` under `policy`.
+    #[inline]
+    pub fn batch_fast_lane_cap_for(&self, policy: &SchedulerPolicy) -> usize {
+        let reserved = self.reserved_super_lanes_for(policy);
+        policy.fast_lanes.saturating_sub(reserved).max(1)
+    }
+
+    /// Maximum `FastPool` lanes permitted for `JobPriority::Batch` under this arbiter's policy.
+    #[inline]
+    pub fn batch_fast_lane_cap(&self) -> usize {
+        self.batch_fast_lane_cap_for(&self.policy)
+    }
+
+    /// Effective lane cap for a `WorkScheduler` job of `priority`, returning `None` when
+    /// unconstrained (`Interactive`, or `Batch` in `FullThroughputBatch` mode).
+    #[inline]
+    pub fn effective_lane_cap_for(
+        &self,
+        policy: &SchedulerPolicy,
+        priority: JobPriority,
+        fast_cores_only: bool,
+    ) -> Option<usize> {
+        if priority == JobPriority::Interactive || !self.is_interactive_lease_active() {
+            return None;
+        }
+        let batch_fast = self.batch_fast_lane_cap_for(policy);
+        if fast_cores_only {
+            Some(batch_fast)
+        } else {
+            let eff = if policy.use_ecores_for_coarse_batch {
+                policy.efficiency_lanes
+            } else {
+                0
+            };
+            Some(batch_fast.saturating_add(eff).max(1))
+        }
+    }
+
+    /// Non-notifying variant of [`Self::sme2_reserved_for_limit`] safe to call while holding
+    /// [`Sme2Governor`]'s turnstile lock. Returns `(reserved_permits, just_cleared_expired_lease)`.
+    #[inline]
+    pub(crate) fn sme2_reserved_for_limit_no_notify(&self, max_permits: usize) -> (usize, bool) {
+        let (active, cleared) = self.is_interactive_lease_active_no_notify();
+        if !active || max_permits < 2 {
+            return (0, cleared);
+        }
+        ((max_permits / 3).max(1).min(max_permits - 1), false)
+    }
+
+    /// Number of `SME2` permits reserved exclusively for `JobPriority::Interactive` given a
+    /// governor's `max_permits` (`K_sme2*`).
+    ///
+    /// Returns `>= 1` whenever an [`InteractiveLease`] is active and `max_permits >= 2`, and `0`
+    /// when unleased (granting `100%` of `K_sme2*` to batch jobs).
+    #[inline]
+    pub fn sme2_reserved_for_limit(&self, max_permits: usize) -> usize {
+        if !self.is_interactive_lease_active() || max_permits < 2 {
+            return 0;
+        }
+        (max_permits / 3).max(1).min(max_permits - 1)
+    }
+
+    /// Number of `SME2` permits reserved exclusively for `Interactive` under this arbiter's policy.
+    #[inline]
+    pub fn sme2_reserved_for_interactive(&self) -> usize {
+        self.sme2_reserved_for_limit(self.policy.max_concurrent_sme2)
+    }
+
+    /// Maximum Metal command-buffer slice duration for a compute submission of `priority`.
+    ///
+    /// - `JobPriority::Interactive` -> `None` (never throttled, single-encoder fast path).
+    /// - `JobPriority::Batch` while [`InteractiveLease`] active -> `Some(<= 2.0 ms)`.
+    /// - `JobPriority::Batch` while unleased -> `None` (`100%` unchunked single-encoder throughput).
+    #[inline]
+    pub fn metal_slice_budget(&self, priority: JobPriority) -> Option<Duration> {
+        if priority == JobPriority::Interactive || !self.is_interactive_lease_active() {
+            return None;
+        }
+        let us = self
+            .metal_slice_budget_us
+            .load(Ordering::Relaxed)
+            .clamp(250, DEFAULT_METAL_SLICE_BUDGET_US);
+        Some(Duration::from_micros(us))
+    }
+
+    /// Recommended cooperative inter-slice pacing duration between background Metal slices.
+    #[inline]
+    pub fn metal_slice_pace(&self) -> Duration {
+        Duration::from_micros(self.metal_slice_pace_us.load(Ordering::Relaxed))
+    }
+
+    /// Compute how many homogeneous batch GPU work items (e.g. batched nonlinear trials or
+    /// AMG-PCG iterations) should be coalesced into one Metal command buffer for `priority`.
+    ///
+    /// When unleased or `Interactive`, returns `total_items` (one unchunked command buffer).
+    /// When `Batch` and leased, caps each slice to fit comfortably within `<= 2.0 ms`.
+    #[inline]
+    pub fn metal_batch_stride(
+        &self,
+        total_items: usize,
+        est_us_per_item: f64,
+        priority: JobPriority,
+    ) -> usize {
+        if total_items <= 1 {
+            return total_items;
+        }
+        let Some(budget) = self.metal_slice_budget(priority) else {
+            return total_items;
+        };
+        let target_us = (budget.as_micros() as f64) * 0.75;
+        let per_item = est_us_per_item.max(1.0);
+        let stride = (target_us / per_item).floor() as usize;
+        stride.clamp(1, total_items)
+    }
+
+    /// Cooperative inter-slice yield between background Metal slices while leased so
+    /// high-refresh interactive GPU rendering never stalls behind batch compute passes.
+    #[inline]
+    pub fn pace_between_metal_slices(&self, priority: JobPriority, slice_elapsed: Duration) {
+        if priority == JobPriority::Interactive || !self.is_interactive_lease_active() {
+            return;
+        }
+        let pace = self.metal_slice_pace();
+        if !pace.is_zero() && slice_elapsed >= Duration::from_micros(250) {
+            std::thread::sleep(pace);
+        } else {
+            std::thread::yield_now();
+        }
+    }
+
+    /// Record that a `WorkScheduler` batch dispatch had its fast-lane budget capped by this arbiter.
+    #[inline]
+    pub fn record_batch_lane_cap(&self) {
+        self.batch_lane_caps_applied.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Record that a `Batch` SME2 permit attempt respected the interactive permit reservation.
+    #[inline]
+    pub fn record_batch_sme2_reservation(&self) {
+        self.batch_sme2_reservations_enforced
+            .fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Record execution of one time-sliced background Metal command buffer (duration in microseconds).
+    #[inline]
+    pub fn record_metal_slice(&self, elapsed_us: u64) {
+        self.metal_slices_executed.fetch_add(1, Ordering::Relaxed);
+        self.metal_slice_max_us
+            .fetch_max(elapsed_us, Ordering::Relaxed);
+    }
+
+    /// Record execution of an unchunked single-encoder Metal command buffer.
+    #[inline]
+    pub fn record_metal_unchunked(&self) {
+        self.metal_unchunked_dispatches
+            .fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Reset telemetry counters (useful for per-benchmark measurement phases).
+    pub fn reset_telemetry(&self) {
+        self.metal_slices_executed.store(0, Ordering::Relaxed);
+        self.metal_unchunked_dispatches.store(0, Ordering::Relaxed);
+        self.metal_slice_max_us.store(0, Ordering::Relaxed);
+        self.batch_lane_caps_applied.store(0, Ordering::Relaxed);
+        self.batch_sme2_reservations_enforced
+            .store(0, Ordering::Relaxed);
+    }
+
+    /// Snapshot current mode, active leases, resource budgets, and telemetry counters.
+    pub fn stats(&self) -> ArbiterStatsSnapshot {
+        let mode = self.mode();
+        let active_leases = if mode == ArbiterMode::InteractiveReserved {
+            self.active_interactive_leases().len()
+        } else {
+            0
+        };
+        let remaining_ms = self.interactive_lease_remaining_ms();
+        let (sme2_max, sme2_avail) = match &self.governor {
+            GovernorBinding::Global => {
+                let sme2_stats = Sme2Governor::global().stats();
+                (sme2_stats.max_permits, sme2_stats.available_permits)
+            }
+            GovernorBinding::Local(slot) => match slot.get().and_then(Weak::upgrade) {
+                Some(gov) => {
+                    let sme2_stats = gov.stats();
+                    (sme2_stats.max_permits, sme2_stats.available_permits)
+                }
+                None => (
+                    self.policy.max_concurrent_sme2,
+                    self.policy.max_concurrent_sme2,
+                ),
+            },
+        };
+        ArbiterStatsSnapshot {
+            mode,
+            active_interactive_leases: active_leases,
+            interactive_lease_remaining_ms: remaining_ms,
+            interactive_lease_pulses: self.lease_pulses.load(Ordering::Relaxed),
+            total_fast_lanes: self.policy.fast_lanes,
+            reserved_super_lanes: self.reserved_super_lanes(),
+            batch_fast_lane_cap: self.batch_fast_lane_cap(),
+            efficiency_lanes: self.policy.efficiency_lanes,
+            sme2_max_permits: sme2_max,
+            sme2_reserved_interactive: self.sme2_reserved_for_limit(sme2_max),
+            sme2_available_permits: sme2_avail,
+            metal_slice_budget_us: self
+                .metal_slice_budget(JobPriority::Batch)
+                .map(|d| d.as_micros() as u64)
+                .unwrap_or(0),
+            metal_slices_executed: self.metal_slices_executed.load(Ordering::Relaxed),
+            metal_unchunked_dispatches: self.metal_unchunked_dispatches.load(Ordering::Relaxed),
+            metal_slice_max_us: self.metal_slice_max_us.load(Ordering::Relaxed),
+            batch_lane_caps_applied: self.batch_lane_caps_applied.load(Ordering::Relaxed),
+            batch_sme2_reservations_enforced: self
+                .batch_sme2_reservations_enforced
+                .load(Ordering::Relaxed),
+        }
+    }
+}
+
+/// RAII handle holding an active [`InteractiveLease`] on a [`HardwareArbiter`].
+#[derive(Debug)]
+pub struct InteractiveLeaseGuard<'a> {
+    arbiter: &'a HardwareArbiter,
+    client_id: String,
+    ttl: Duration,
+}
+
+impl InteractiveLeaseGuard<'_> {
+    /// Slide the lease expiration window forward by `self.ttl`.
+    #[inline]
+    pub fn refresh(&self) -> InteractiveLease {
+        self.arbiter
+            .pulse_interactive_lease(self.client_id.clone(), self.ttl)
+    }
+
+    /// Return the identifier for the lease held by this guard.
+    #[inline]
+    pub fn client_id(&self) -> &str {
+        &self.client_id
+    }
+}
+
+impl Drop for InteractiveLeaseGuard<'_> {
+    fn drop(&mut self) {
+        self.arbiter.release_interactive_lease(&self.client_id);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::topology::{HardwareTopology, PerfLevel, PerfTierKind};
+
+    fn m6_policy() -> SchedulerPolicy {
+        let topo = HardwareTopology::from_levels(
+            "Apple M6",
+            12,
+            vec![
+                PerfLevel {
+                    index: 0,
+                    name: "Super".into(),
+                    kind: PerfTierKind::Super,
+                    physical_cpus: 2,
+                    logical_cpus: 2,
+                    cpus_per_l2: 2,
+                    l2_cache_bytes: 20 * 1024 * 1024,
+                    l1d_cache_bytes: 128 * 1024,
+                    l1i_cache_bytes: 192 * 1024,
+                },
+                PerfLevel {
+                    index: 1,
+                    name: "Performance".into(),
+                    kind: PerfTierKind::Performance,
+                    physical_cpus: 4,
+                    logical_cpus: 4,
+                    cpus_per_l2: 4,
+                    l2_cache_bytes: 20 * 1024 * 1024,
+                    l1d_cache_bytes: 64 * 1024,
+                    l1i_cache_bytes: 128 * 1024,
+                },
+                PerfLevel {
+                    index: 2,
+                    name: "Efficiency".into(),
+                    kind: PerfTierKind::Efficiency,
+                    physical_cpus: 6,
+                    logical_cpus: 6,
+                    cpus_per_l2: 6,
+                    l2_cache_bytes: 8 * 1024 * 1024,
+                    l1d_cache_bytes: 96 * 1024,
+                    l1i_cache_bytes: 160 * 1024,
+                },
+            ],
+            true,
+            true,
+            true,
+        );
+        SchedulerPolicy::from_hardware_base(&topo)
+    }
+
+    #[test]
+    fn interactive_lease_transitions_between_interactive_reserved_and_full_batch() {
+        let arbiter = HardwareArbiter::with_policy(m6_policy());
+        assert_eq!(arbiter.mode(), ArbiterMode::FullThroughputBatch);
+        assert_eq!(arbiter.reserved_super_lanes(), 0);
+        assert_eq!(arbiter.batch_fast_lane_cap(), 6);
+        assert_eq!(arbiter.sme2_reserved_for_interactive(), 0);
+        assert_eq!(arbiter.metal_slice_budget(JobPriority::Batch), None);
+        assert_eq!(
+            arbiter.metal_batch_stride(2048, 25.0, JobPriority::Batch),
+            2048
+        );
+
+        {
+            let guard = arbiter.acquire_interactive_lease(
+                "interactive-client-1",
+                Duration::from_millis(DEFAULT_INTERACTIVE_LEASE_TTL_MS),
+            );
+            assert!(arbiter.is_interactive_lease_active());
+            assert!(arbiter.interactive_lease_remaining_ms() > 0);
+            assert_eq!(arbiter.mode(), ArbiterMode::InteractiveReserved);
+            assert_eq!(arbiter.reserved_super_lanes(), 2);
+            assert_eq!(arbiter.batch_fast_lane_cap(), 4);
+            assert_eq!(arbiter.sme2_reserved_for_interactive(), 1);
+            assert_eq!(
+                arbiter.effective_lane_cap_for(arbiter.policy(), JobPriority::Interactive, true),
+                None
+            );
+            assert_eq!(
+                arbiter.effective_lane_cap_for(arbiter.policy(), JobPriority::Batch, true),
+                Some(4)
+            );
+            assert_eq!(
+                arbiter.effective_lane_cap_for(arbiter.policy(), JobPriority::Batch, false),
+                Some(10)
+            );
+            assert_eq!(arbiter.metal_slice_budget(JobPriority::Interactive), None);
+            assert_eq!(
+                arbiter.metal_slice_budget(JobPriority::Batch),
+                Some(Duration::from_micros(DEFAULT_METAL_SLICE_BUDGET_US))
+            );
+            let stride = arbiter.metal_batch_stride(2048, 25.0, JobPriority::Batch);
+            assert!(
+                stride > 0 && stride <= 60,
+                "expected <= 1.5ms stride, got {stride}"
+            );
+            let refreshed = guard.refresh();
+            assert_eq!(refreshed.ttl_ms, 150);
+            let st = arbiter.stats();
+            assert_eq!(st.active_interactive_leases, 1);
+            assert!(st.interactive_lease_remaining_ms > 0);
+            assert!(st.interactive_lease_pulses >= 2);
+        }
+
+        assert!(!arbiter.is_interactive_lease_active());
+        assert_eq!(arbiter.mode(), ArbiterMode::FullThroughputBatch);
+        assert_eq!(arbiter.reserved_super_lanes(), 0);
+        assert_eq!(arbiter.sme2_reserved_for_interactive(), 0);
+        assert_eq!(arbiter.metal_slice_budget(JobPriority::Batch), None);
+        assert_eq!(
+            arbiter.metal_batch_stride(2048, 25.0, JobPriority::Batch),
+            2048
+        );
+    }
+
+    #[test]
+    fn multi_client_leases_and_natural_ttl_expiry() {
+        let arbiter = HardwareArbiter::with_policy(m6_policy());
+        arbiter.pulse_interactive_lease("client-a", Duration::from_millis(25));
+        arbiter.pulse_interactive_lease("client-b", Duration::from_millis(120));
+        assert_eq!(arbiter.active_interactive_leases().len(), 2);
+        assert!(arbiter.release_interactive_lease("client-a"));
+        assert_eq!(arbiter.mode(), ArbiterMode::InteractiveReserved);
+        assert_eq!(arbiter.active_interactive_leases().len(), 1);
+
+        assert!(arbiter.release_interactive_lease("client-b"));
+        assert_eq!(arbiter.mode(), ArbiterMode::FullThroughputBatch);
+
+        arbiter.pulse_interactive_lease("client-c", Duration::from_millis(25));
+        assert_eq!(arbiter.mode(), ArbiterMode::InteractiveReserved);
+        assert_ne!(arbiter.max_lease_expiry_ns.load(Ordering::Acquire), 0);
+        std::thread::sleep(Duration::from_millis(40));
+        assert_eq!(arbiter.mode(), ArbiterMode::FullThroughputBatch);
+        assert_eq!(
+            arbiter.max_lease_expiry_ns.load(Ordering::Acquire),
+            0,
+            "expired lease fast-path timestamp should reset to 0 lazily"
+        );
+        assert!(arbiter.active_interactive_leases().is_empty());
+    }
+
+    #[test]
+    fn natural_ttl_expiry_lazily_wakes_bound_governor_batch_waiter() {
+        let mut policy = m6_policy();
+        policy.fast_lanes = 2;
+        policy.efficiency_lanes = 0;
+        policy.max_concurrent_sme2 = 2;
+        let sched = crate::WorkScheduler::with_policy(policy);
+        let arbiter = sched.arbiter();
+        let gov = sched.sme2_governor();
+
+        arbiter.pulse_interactive_lease("ttl-client", Duration::from_millis(20));
+        // Hold 1 of 2 permits so `available == 1 == reserved` blocks Batch until lease expires.
+        let _held = gov
+            .try_acquire_for(JobPriority::Interactive)
+            .expect("interactive permit");
+
+        std::thread::scope(|s| {
+            let (tx_done, rx_done) = std::sync::mpsc::channel();
+            s.spawn(move || {
+                let _p = gov.acquire_or_yield_for(JobPriority::Batch);
+                tx_done.send(()).unwrap();
+            });
+
+            std::thread::sleep(Duration::from_millis(30));
+
+            assert!(!arbiter.is_interactive_lease_active());
+            assert_eq!(arbiter.max_lease_expiry_ns.load(Ordering::Acquire), 0);
+            rx_done
+                .recv_timeout(Duration::from_secs(1))
+                .expect("batch waiter should wake once expired lease clears");
+        });
+    }
+}

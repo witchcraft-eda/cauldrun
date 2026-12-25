@@ -1,0 +1,434 @@
+//! Singleton [`MetalContext`], MSL pipeline compilation cache, and [`MetalPipeline`] handles.
+#![deny(unsafe_op_in_unsafe_fn)]
+
+use super::{MetalError, MetalPod, SharedMetalBuffer};
+use std::sync::Arc;
+
+#[cfg(all(target_vendor = "apple", not(miri)))]
+mod imp {
+    use super::*;
+    use crate::ffi::{DeviceInfo, RawDevice, RawPipeline};
+    use crate::{allocation_size, metal_disabled_by_env};
+    use std::collections::HashMap;
+    use std::sync::{OnceLock, RwLock};
+
+    type PipelineKey = (String, Arc<str>, String, bool);
+
+    /// Cached compiled `MTLComputePipelineState` handle.
+    pub struct MetalPipeline {
+        inner: RawPipeline,
+    }
+
+    impl MetalPipeline {
+        #[inline]
+        pub(crate) fn raw_pipeline(&self) -> &RawPipeline {
+            &self.inner
+        }
+
+        /// Maximum number of threads in one group for this pipeline.
+        #[inline]
+        pub fn max_threads_per_threadgroup(&self) -> usize {
+            self.inner.max_threads_per_threadgroup
+        }
+
+        /// Number of threads executing together in a SIMD group.
+        #[inline]
+        pub fn thread_execution_width(&self) -> usize {
+            self.inner.thread_execution_width
+        }
+
+        /// Choose a valid 1D threadgroup width (`<= max_threads_per_threadgroup`, multiple of SIMD width).
+        #[inline]
+        pub fn recommended_1d_threadgroup(&self, total_threads: usize) -> usize {
+            let max_tg = self.inner.max_threads_per_threadgroup.clamp(1, 256);
+            let simd = self.inner.thread_execution_width.max(32);
+            if total_threads <= simd {
+                simd.min(max_tg)
+            } else if total_threads <= max_tg {
+                let rounded = total_threads.div_ceil(simd) * simd;
+                rounded.min(max_tg)
+            } else {
+                max_tg
+            }
+        }
+    }
+
+    /// Global singleton Metal device, command queue, and pipeline cache.
+    pub struct MetalContext {
+        raw: RawDevice,
+        info: DeviceInfo,
+        pipelines: RwLock<HashMap<PipelineKey, Arc<MetalPipeline>>>,
+    }
+
+    static METAL_SINGLETON: OnceLock<Option<MetalContext>> = OnceLock::new();
+
+    impl MetalContext {
+        fn probe_uma() -> bool {
+            if metal_disabled_by_env() {
+                return false;
+            }
+            METAL_SINGLETON
+                .get_or_init(Self::init_device)
+                .as_ref()
+                .is_some_and(Self::has_unified_memory)
+        }
+
+        /// Return the global Metal context if Apple Metal is available and not disabled by
+        /// `CAULDRUN_DISABLE_METAL=1`.
+        #[inline]
+        pub fn global() -> Option<&'static Self> {
+            // Always register the UMA probe (even when Metal is disabled by env or
+            // `MTLCreateSystemDefaultDevice()` returns null on headless macOS VMs) so
+            // `cauldrun_core::accelerator::unified_memory_available()` accurately reports `false`.
+            cauldrun_core::accelerator::register_metal_uma_probe(Self::probe_uma);
+            if metal_disabled_by_env() {
+                return None;
+            }
+            METAL_SINGLETON.get_or_init(Self::init_device).as_ref()
+        }
+
+        /// True if Metal GPU execution is available and enabled.
+        #[inline]
+        pub fn is_available() -> bool {
+            Self::global().is_some()
+        }
+
+        fn init_device() -> Option<Self> {
+            let (raw, info) = RawDevice::system_default()?;
+            Some(Self {
+                raw,
+                info,
+                pipelines: RwLock::new(HashMap::new()),
+            })
+        }
+
+        #[inline]
+        pub(crate) fn raw_device(&self) -> &RawDevice {
+            &self.raw
+        }
+
+        /// Name reported by the selected device.
+        #[inline]
+        pub fn device_name(&self) -> &str {
+            &self.info.name
+        }
+
+        /// Whether the device shares physical memory with the CPU.
+        #[inline]
+        pub fn has_unified_memory(&self) -> bool {
+            self.info.unified_memory
+        }
+
+        /// Recommended working-set limit in bytes reported by the device.
+        #[inline]
+        pub fn recommended_max_working_set_size(&self) -> u64 {
+            self.info.recommended_max_working_set_bytes
+        }
+
+        #[inline]
+        pub(crate) fn max_threadgroup_memory_bytes(&self) -> usize {
+            self.info.max_threadgroup_memory_bytes
+        }
+
+        /// Allocate a `16 KiB`-page-aligned `MTLResourceStorageModeShared` buffer.
+        ///
+        /// # Errors
+        ///
+        /// Returns [`MetalError::InvalidArgument`] on size overflow or
+        /// [`MetalError::AllocationFailed`] if Metal fails to allocate the buffer.
+        pub fn alloc_shared_bytes(
+            &self,
+            min_bytes: usize,
+        ) -> Result<SharedMetalBuffer, MetalError> {
+            let aligned = allocation_size(min_bytes)?;
+            let raw_buf = self.raw.alloc_shared_buffer(aligned)?;
+            Ok(SharedMetalBuffer::from_raw(raw_buf, min_bytes))
+        }
+
+        /// Allocate a `16 KiB`-page-aligned shared buffer sized for at least `len` elements of `T`.
+        ///
+        /// # Errors
+        ///
+        /// Returns [`MetalError::InvalidArgument`] on byte-length overflow or propagates errors
+        /// from [`Self::alloc_shared_bytes`].
+        pub fn alloc_shared<T: Copy>(&self, len: usize) -> Result<SharedMetalBuffer, MetalError> {
+            let bytes = len.checked_mul(std::mem::size_of::<T>()).ok_or_else(|| {
+                MetalError::InvalidArgument {
+                    message: "allocation element count overflow".into(),
+                }
+            })?;
+            self.alloc_shared_bytes(bytes)
+        }
+
+        /// Allocate a `16 KiB`-page-aligned shared buffer and copy `data` into it.
+        ///
+        /// Empty slices still allocate a minimal zero-initialized buffer so callers can bind the
+        /// returned handle unconditionally to Metal compute arguments.
+        ///
+        /// # Errors
+        ///
+        /// Returns [`MetalError::InvalidArgument`] or [`MetalError::AllocationFailed`] if
+        /// allocation or copying fails.
+        pub fn upload_shared<T: MetalPod>(
+            &self,
+            data: &[T],
+        ) -> Result<SharedMetalBuffer, MetalError> {
+            let mut buf = self.alloc_shared::<T>(data.len().max(1))?;
+            if !data.is_empty() {
+                buf.write_slice(data)?;
+            }
+            Ok(buf)
+        }
+
+        /// Compile (or fetch from cache) a Metal compute pipeline from inline MSL source.
+        ///
+        /// # Errors
+        ///
+        /// Returns [`MetalError::CompileFailed`] or [`MetalError::FunctionNotFound`] if the MSL
+        /// library or compute pipeline state cannot be compiled.
+        pub fn get_or_compile_pipeline(
+            &self,
+            cache_key: &str,
+            msl_source: &str,
+            fn_name: &str,
+        ) -> Result<Arc<MetalPipeline>, MetalError> {
+            let key = (
+                cache_key.to_owned(),
+                Arc::from(msl_source),
+                fn_name.to_owned(),
+                true,
+            );
+            if let Ok(guard) = self.pipelines.read()
+                && let Some(p) = guard.get(&key)
+            {
+                return Ok(Arc::clone(p));
+            }
+            let lib = self.raw.compile_library(fn_name, msl_source, true)?;
+            let raw_pipe = self.raw.create_compute_pipeline(&lib, fn_name)?;
+            let pipe = Arc::new(MetalPipeline { inner: raw_pipe });
+            if let Ok(mut guard) = self.pipelines.write() {
+                let entry = guard.entry(key).or_insert_with(|| Arc::clone(&pipe));
+                return Ok(Arc::clone(entry));
+            }
+            Ok(pipe)
+        }
+
+        /// Compile (or fetch from cache) multiple kernel entry points from ONE shared MSL library
+        /// source (minimizing `newLibraryWithSource` invocations), with `fast_math = true`.
+        ///
+        /// # Errors
+        ///
+        /// Returns [`MetalError::CompileFailed`] or [`MetalError::FunctionNotFound`] if compilation
+        /// or kernel lookup fails.
+        pub fn compile_library_kernels(
+            &self,
+            cache_prefix: &str,
+            msl_source: &str,
+            fn_names: &[&str],
+        ) -> Result<Vec<Arc<MetalPipeline>>, MetalError> {
+            self.compile_library_kernels_with_options(cache_prefix, msl_source, fn_names, true)
+        }
+
+        /// Compile (or fetch from cache) multiple kernel entry points from ONE shared MSL library
+        /// source with explicit `MTLCompileOptions.fastMathEnabled` control (`fast_math = false`
+        /// preserves strict IEEE-754 rounding required by Knuth/Dekker `ds_float2` transforms).
+        ///
+        /// # Errors
+        ///
+        /// Returns [`MetalError::CompileFailed`] or [`MetalError::FunctionNotFound`] if compilation
+        /// or kernel lookup fails.
+        pub fn compile_library_kernels_with_options(
+            &self,
+            cache_prefix: &str,
+            msl_source: &str,
+            fn_names: &[&str],
+            fast_math: bool,
+        ) -> Result<Vec<Arc<MetalPipeline>>, MetalError> {
+            let source: Arc<str> = Arc::from(msl_source);
+            let key_for = |name: &str| {
+                (
+                    cache_prefix.to_owned(),
+                    Arc::clone(&source),
+                    name.to_owned(),
+                    fast_math,
+                )
+            };
+            if let Ok(guard) = self.pipelines.read() {
+                let mut cached = Vec::with_capacity(fn_names.len());
+                let mut all_hit = true;
+                for &name in fn_names {
+                    let key = key_for(name);
+                    if let Some(p) = guard.get(&key) {
+                        cached.push(Arc::clone(p));
+                    } else {
+                        all_hit = false;
+                        break;
+                    }
+                }
+                if all_hit {
+                    return Ok(cached);
+                }
+            }
+
+            let lib = self
+                .raw
+                .compile_library(cache_prefix, msl_source, fast_math)?;
+            let mut out = Vec::with_capacity(fn_names.len());
+            for &fn_name in fn_names {
+                let raw_pipe = self.raw.create_compute_pipeline(&lib, fn_name)?;
+                out.push(Arc::new(MetalPipeline { inner: raw_pipe }));
+            }
+
+            if let Ok(mut guard) = self.pipelines.write() {
+                for (&fn_name, pipe) in fn_names.iter().zip(out.iter_mut()) {
+                    let key = key_for(fn_name);
+                    let entry = guard.entry(key).or_insert_with(|| Arc::clone(pipe));
+                    *pipe = Arc::clone(entry);
+                }
+            }
+            Ok(out)
+        }
+    }
+}
+
+#[cfg(not(all(target_vendor = "apple", not(miri))))]
+mod imp {
+    use super::*;
+
+    /// Cross-platform fallback stub for [`MetalPipeline`] on non-Apple or Miri targets.
+    pub struct MetalPipeline;
+
+    impl MetalPipeline {
+        /// Maximum number of threads in one group for this pipeline.
+        #[inline]
+        pub fn max_threads_per_threadgroup(&self) -> usize {
+            0
+        }
+
+        /// Number of threads executing together in a SIMD group.
+        #[inline]
+        pub fn thread_execution_width(&self) -> usize {
+            0
+        }
+
+        /// Return a single lane on targets without Metal.
+        #[inline]
+        pub fn recommended_1d_threadgroup(&self, _total_threads: usize) -> usize {
+            1
+        }
+    }
+
+    /// Cross-platform fallback stub for [`MetalContext`] on non-Apple or Miri targets.
+    pub struct MetalContext;
+
+    impl MetalContext {
+        /// Return `None` on targets without Metal.
+        #[inline]
+        pub fn global() -> Option<&'static Self> {
+            cauldrun_core::accelerator::register_metal_uma_probe(|| false);
+            None
+        }
+
+        /// Return `false` on targets without Metal.
+        #[inline]
+        pub fn is_available() -> bool {
+            false
+        }
+
+        /// Name reported by the selected device.
+        #[inline]
+        pub fn device_name(&self) -> &str {
+            ""
+        }
+
+        /// Whether the device shares physical memory with the CPU.
+        #[inline]
+        pub fn has_unified_memory(&self) -> bool {
+            false
+        }
+
+        /// Recommended working-set limit in bytes reported by the device.
+        #[inline]
+        pub fn recommended_max_working_set_size(&self) -> u64 {
+            0
+        }
+
+        /// Byte-buffer allocation is unavailable on this target.
+        ///
+        /// # Errors
+        ///
+        /// Always returns [`MetalError::Unavailable`].
+        pub fn alloc_shared_bytes(
+            &self,
+            _min_bytes: usize,
+        ) -> Result<SharedMetalBuffer, MetalError> {
+            Err(MetalError::Unavailable)
+        }
+
+        /// Typed buffer allocation is unavailable on this target.
+        ///
+        /// # Errors
+        ///
+        /// Always returns [`MetalError::Unavailable`].
+        pub fn alloc_shared<T: Copy>(&self, _len: usize) -> Result<SharedMetalBuffer, MetalError> {
+            Err(MetalError::Unavailable)
+        }
+
+        /// Typed buffer upload is unavailable on this target.
+        ///
+        /// # Errors
+        ///
+        /// Always returns [`MetalError::Unavailable`].
+        pub fn upload_shared<T: MetalPod>(
+            &self,
+            _data: &[T],
+        ) -> Result<SharedMetalBuffer, MetalError> {
+            Err(MetalError::Unavailable)
+        }
+
+        /// Pipeline compilation is unavailable on this target.
+        ///
+        /// # Errors
+        ///
+        /// Always returns [`MetalError::Unavailable`].
+        pub fn get_or_compile_pipeline(
+            &self,
+            _cache_key: &str,
+            _msl_source: &str,
+            _fn_name: &str,
+        ) -> Result<Arc<MetalPipeline>, MetalError> {
+            Err(MetalError::Unavailable)
+        }
+
+        /// Library compilation is unavailable on this target.
+        ///
+        /// # Errors
+        ///
+        /// Always returns [`MetalError::Unavailable`].
+        pub fn compile_library_kernels(
+            &self,
+            _cache_prefix: &str,
+            _msl_source: &str,
+            _fn_names: &[&str],
+        ) -> Result<Vec<Arc<MetalPipeline>>, MetalError> {
+            Err(MetalError::Unavailable)
+        }
+
+        /// Library compilation is unavailable on this target.
+        ///
+        /// # Errors
+        ///
+        /// Always returns [`MetalError::Unavailable`].
+        pub fn compile_library_kernels_with_options(
+            &self,
+            _cache_prefix: &str,
+            _msl_source: &str,
+            _fn_names: &[&str],
+            _fast_math: bool,
+        ) -> Result<Vec<Arc<MetalPipeline>>, MetalError> {
+            Err(MetalError::Unavailable)
+        }
+    }
+}
+
+pub use imp::{MetalContext, MetalPipeline};

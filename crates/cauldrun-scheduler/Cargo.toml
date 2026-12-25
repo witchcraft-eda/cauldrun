@@ -1,0 +1,20 @@
+[package]
+name = "cauldrun-scheduler"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+categories.workspace = true
+readme = "README.md"
+keywords = ["scheduler", "work-stealing", "threadpool", "numa", "apple-silicon"]
+description = "Topology-aware QoS work-stealing scheduler, SME2 permit governor, and interactive hardware arbiter"
+
+[lints]
+workspace = true
+
+[package.metadata.docs.rs]
+all-features = true
+
+[dependencies]
+cauldrun-core = { workspace = true, features = ["std"] }

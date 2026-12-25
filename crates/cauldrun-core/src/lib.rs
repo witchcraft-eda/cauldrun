@@ -1,0 +1,43 @@
+//! Core zero-allocation execution traits, scratch arenas, and hardware arbitration interfaces.
+//!
+//! `cauldrun-core` is strictly `#![forbid(unsafe_code)]` and `no_std + alloc` compatible (enable
+//! the `std` feature, on by default, for process-wide governor/scheduler registration and
+//! `CAULDRUN_DISABLE_METAL` environment probing).
+#![no_std]
+#![forbid(unsafe_code)]
+#![deny(missing_docs)]
+
+#[cfg(feature = "alloc")]
+extern crate alloc;
+
+#[cfg(feature = "std")]
+extern crate std;
+
+pub mod accelerator;
+pub mod coprocessor;
+pub mod exec;
+pub mod scratch;
+
+#[cfg(feature = "alloc")]
+pub use dyn_stack::MemBuffer;
+pub use dyn_stack::{MemStack, StackReq};
+
+pub use accelerator::{DeviceScheduler, JobPriority};
+#[cfg(feature = "std")]
+pub use accelerator::{
+    device_scheduler, metal_disabled_by_env, register_device_scheduler, register_metal_uma_probe,
+    unified_memory_available,
+};
+
+pub use coprocessor::{
+    CoprocessorThresholds, KernelPreference, MatrixUnitGovernor, MatrixUnitLease,
+};
+#[cfg(feature = "std")]
+pub use coprocessor::{default_matrix_governor, register_default_matrix_governor};
+
+pub use exec::{Cancelled, Executor, Fission, ParallelBackend};
+pub use scratch::{LANE_ALIGN, Scratch, ScratchError, fission_scratch_req_for_lanes};
+
+#[cfg(all(doctest, feature = "alloc"))]
+#[doc = include_str!("../README.md")]
+mod readme {}

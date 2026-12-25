@@ -1,0 +1,129 @@
+//! Verify zero heap allocations inside steady-state `WorkScheduler::par_for_each_indexed`
+//! with persistent per-worker 128-byte-aligned `MemStack` arenas.
+use cauldrun_scheduler::{
+    HardwareTopology, JobPriority, LANE_ALIGN, PerfLevel, PerfTierKind, SchedulerPolicy, StackReq,
+    WorkScheduler,
+};
+use std::alloc::{GlobalAlloc, Layout, System};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst};
+
+struct Counter;
+static TRACK: AtomicBool = AtomicBool::new(false);
+static ALLOCATIONS: AtomicUsize = AtomicUsize::new(0);
+static FIRST_SIZE: AtomicUsize = AtomicUsize::new(0);
+static FIRST_ALIGN: AtomicUsize = AtomicUsize::new(0);
+
+#[global_allocator]
+static ALLOCATOR: Counter = Counter;
+
+unsafe impl GlobalAlloc for Counter {
+    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+        if TRACK.load(SeqCst) && ALLOCATIONS.fetch_add(1, SeqCst) == 0 {
+            FIRST_SIZE.store(layout.size(), SeqCst);
+            FIRST_ALIGN.store(layout.align(), SeqCst);
+        }
+        unsafe { System.alloc(layout) }
+    }
+
+    unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
+        if TRACK.load(SeqCst) {
+            ALLOCATIONS.fetch_add(1, SeqCst);
+        }
+        unsafe { System.alloc_zeroed(layout) }
+    }
+
+    unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, size: usize) -> *mut u8 {
+        if TRACK.load(SeqCst) {
+            ALLOCATIONS.fetch_add(1, SeqCst);
+        }
+        unsafe { System.realloc(ptr, layout, size) }
+    }
+
+    unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+        unsafe { System.dealloc(ptr, layout) }
+    }
+}
+
+#[test]
+fn work_scheduler_steady_state_par_for_each_is_zero_allocation() {
+    let topo = HardwareTopology::from_levels(
+        "AllocTest",
+        4,
+        vec![PerfLevel {
+            index: 0,
+            name: "Performance".into(),
+            kind: PerfTierKind::Performance,
+            physical_cpus: 4,
+            logical_cpus: 4,
+            cpus_per_l2: 4,
+            l2_cache_bytes: 8 * 1024 * 1024,
+            l1d_cache_bytes: 64 * 1024,
+            l1i_cache_bytes: 128 * 1024,
+        }],
+        false,
+        false,
+        false,
+    );
+    let mut policy = SchedulerPolicy::from_hardware_base(&topo);
+    policy.worker_arena_bytes = 256 * 1024;
+    let scheduler = WorkScheduler::with_policy(policy);
+    scheduler.prewarm_driver_arena(StackReq::new_aligned::<f64>(64, LANE_ALIGN));
+
+    // Warm up workers once before tracking allocations.
+    scheduler.par_for_each_indexed(16, JobPriority::Interactive, |_, ctx| {
+        let _ = ctx.stack.make_aligned_uninit::<f64>(64, LANE_ALIGN);
+    });
+
+    let total = AtomicUsize::new(0);
+    ALLOCATIONS.store(0, SeqCst);
+    TRACK.store(true, SeqCst);
+    for _ in 0..8 {
+        scheduler.par_for_each_indexed(32, JobPriority::Interactive, |i, ctx| {
+            assert_eq!(ctx.stack.as_ptr() as usize % LANE_ALIGN, 0);
+            let (vals, _) = ctx.stack.make_aligned_uninit::<f64>(64, LANE_ALIGN);
+            vals[0].write(i as f64);
+            total.fetch_add(i + 1, SeqCst);
+        });
+
+        scheduler.par_for_each_indexed(32, JobPriority::Batch, |i, ctx| {
+            assert_eq!(ctx.stack.as_ptr() as usize % LANE_ALIGN, 0);
+            let (vals, _) = ctx.stack.make_aligned_uninit::<f64>(64, LANE_ALIGN);
+            vals[0].write(i as f64);
+            total.fetch_add(i + 1, SeqCst);
+        });
+
+        let mut scratch_items = [0usize; 16];
+        scheduler
+            .interactive()
+            .try_for_each_mut(&mut scratch_items, |slot, _| -> Result<(), ()> {
+                *slot = 1;
+                Ok(())
+            })
+            .unwrap();
+
+        let mut auto_items = [0usize; 16];
+        scheduler
+            .auto()
+            .try_for_each_mut(&mut auto_items, |slot, _| -> Result<(), ()> {
+                *slot = 1;
+                Ok(())
+            })
+            .unwrap();
+
+        let (a, b) = scheduler.interactive().join(|| 1usize, || 2usize);
+        total.fetch_add(
+            a + b + scratch_items.iter().sum::<usize>() + auto_items.iter().sum::<usize>(),
+            SeqCst,
+        );
+    }
+    TRACK.store(false, SeqCst);
+
+    assert_eq!(
+        ALLOCATIONS.load(SeqCst),
+        0,
+        "unexpected alloc: first_size={}, first_align={}",
+        FIRST_SIZE.load(SeqCst),
+        FIRST_ALIGN.load(SeqCst)
+    );
+    assert_eq!(total.load(SeqCst), 16 * (1..=32).sum::<usize>() + 8 * 35);
+}

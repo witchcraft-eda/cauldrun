@@ -1,0 +1,74 @@
+[workspace]
+members = [".", "crates/*"]
+resolver = "3"
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.100.1"
+license = "AGPL-3.0-or-later"
+repository = "https://github.com/witchcraft-eda/cauldrun"
+categories = ["concurrency", "hardware-support", "science"]
+
+[workspace.dependencies]
+cauldrun-core = { path = "crates/cauldrun-core", version = "0.1.0", default-features = false }
+cauldrun-scheduler = { path = "crates/cauldrun-scheduler", version = "0.1.0" }
+cauldrun-metal = { path = "crates/cauldrun-metal", version = "0.1.0" }
+dyn-stack = { version = "0.13.2", default-features = false }
+thiserror = { version = "2", default-features = false }
+
+[workspace.lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+missing_docs = "deny"
+
+[workspace.lints.clippy]
+missing_errors_doc = "deny"
+
+[package]
+name = "cauldrun"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+categories.workspace = true
+readme = "README.md"
+exclude = [".github/"]
+keywords = ["scheduler", "work-stealing", "metal", "concurrency", "numa"]
+description = "Zero-allocation parallel execution, topology-aware work-stealing scheduler, and Apple Metal compute runtime"
+
+[lints]
+workspace = true
+
+[package.metadata.docs.rs]
+all-features = true
+
+[features]
+default = ["scheduler"]
+core = []
+std = ["cauldrun-core/std"]
+scheduler = ["std", "dep:cauldrun-scheduler"]
+metal = ["std", "dep:cauldrun-metal"]
+full = ["scheduler", "metal"]
+
+[dependencies]
+cauldrun-core = { workspace = true, features = ["alloc"] }
+cauldrun-scheduler = { workspace = true, optional = true }
+cauldrun-metal = { workspace = true, optional = true }
+
+[[example]]
+name = "work_scheduler"
+required-features = ["scheduler"]
+
+[[example]]
+name = "hardware_arbiter"
+required-features = ["scheduler"]
+
+[[example]]
+name = "metal_compute"
+required-features = ["metal"]
+
+[[bench]]
+name = "runtime_bench"
+harness = false
+required-features = ["full"]

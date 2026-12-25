@@ -1,0 +1,728 @@
+//! Ambient execution context, priority lanes, cooperative [`CancelToken`] / [`GenerationEpoch`],
+//! [`DispatchOptions`], [`TaskContext`], and thread-local scratch arena management.
+#![deny(unsafe_op_in_unsafe_fn)]
+
+use super::autotune::LocalityPolicy;
+use cauldrun_core::{LANE_ALIGN, MemBuffer, MemStack, StackReq};
+use std::cell::{Cell, RefCell};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+
+/// Cache-line-padded (`128 B` on Apple Silicon) wrapper preventing false sharing across cores.
+#[repr(align(128))]
+#[derive(Debug, Default)]
+pub struct CachePadded<T>(pub T);
+
+impl<T> CachePadded<T> {
+    /// Wrap a value with 128-byte alignment.
+    #[inline]
+    pub const fn new(val: T) -> Self {
+        Self(val)
+    }
+}
+
+impl<T> std::ops::Deref for CachePadded<T> {
+    type Target = T;
+    #[inline]
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl<T> std::ops::DerefMut for CachePadded<T> {
+    #[inline]
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.0
+    }
+}
+
+pub use cauldrun_core::Cancelled;
+pub use cauldrun_core::accelerator::JobPriority;
+
+/// Cooperative cancellation signal checked between tasks and inside inner solver loops.
+#[derive(Clone, Debug, Default)]
+pub enum CancelToken {
+    /// Never cancelled (zero atomic overhead).
+    #[default]
+    None,
+    /// Cancelled once `epoch_counter.load(Acquire) != expected_epoch`.
+    Epoch {
+        /// Shared generation updated by the publisher.
+        counter: Arc<AtomicU64>,
+        /// Generation for which this token remains valid.
+        expected: u64,
+    },
+    /// Cancelled once `flag.load(Acquire)` becomes `true`.
+    Flag(Arc<AtomicBool>),
+}
+
+impl CancelToken {
+    /// Construct a non-cancellable token.
+    #[inline]
+    pub const fn none() -> Self {
+        Self::None
+    }
+
+    /// Construct an epoch-matched token (cancelled when `counter != expected`).
+    #[inline]
+    pub fn epoch(counter: Arc<AtomicU64>, expected: u64) -> Self {
+        Self::Epoch { counter, expected }
+    }
+
+    /// Construct a boolean-flag cancellation token.
+    #[inline]
+    pub fn flag(flag: Arc<AtomicBool>) -> Self {
+        Self::Flag(flag)
+    }
+
+    /// Fast lock-free check (`< 2 ns`) whether this request has been superseded or aborted.
+    #[inline]
+    pub fn is_cancelled(&self) -> bool {
+        match self {
+            Self::None => false,
+            Self::Epoch { counter, expected } => counter.load(Ordering::Acquire) != *expected,
+            Self::Flag(f) => f.load(Ordering::Acquire),
+        }
+    }
+}
+
+/// Monotonic generation counter for instant cooperative cancellation of superseded interactive solves.
+#[derive(Clone, Debug)]
+pub struct GenerationEpoch {
+    counter: Arc<AtomicU64>,
+}
+
+impl Default for GenerationEpoch {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl GenerationEpoch {
+    /// Start a shared generation counter at zero.
+    pub fn new() -> Self {
+        Self {
+            counter: Arc::new(AtomicU64::new(0)),
+        }
+    }
+
+    /// Advance to a new generation epoch (`< 20 ns` atomic store/fetch_add), immediately
+    /// cancelling all tokens minted for earlier epochs.
+    #[inline]
+    pub fn advance(&self) -> u64 {
+        self.counter.fetch_add(1, Ordering::AcqRel).wrapping_add(1)
+    }
+
+    /// Explicitly publish the latest interactive epoch (e.g. from a host or C-ABI boundary).
+    #[inline]
+    pub fn set(&self, latest_epoch: u64) {
+        self.counter.store(latest_epoch, Ordering::Release);
+    }
+
+    /// Read the current generation epoch.
+    #[inline]
+    pub fn current(&self) -> u64 {
+        self.counter.load(Ordering::Acquire)
+    }
+
+    /// Mint a [`CancelToken`] valid only while the epoch remains `expected`.
+    #[inline]
+    pub fn token_for(&self, expected: u64) -> CancelToken {
+        CancelToken::Epoch {
+            counter: Arc::clone(&self.counter),
+            expected,
+        }
+    }
+
+    /// Mint a [`CancelToken`] valid for the current epoch.
+    #[inline]
+    pub fn token_current(&self) -> CancelToken {
+        self.token_for(self.current())
+    }
+}
+
+/// Dispatch tuning options for [`super::WorkScheduler::par_for_each_with_options`] and
+/// [`super::WorkScheduler::par_map_indexed_cancellable`].
+#[derive(Clone, Debug)]
+pub struct DispatchOptions {
+    /// Queue priority for this dispatch.
+    pub priority: JobPriority,
+    /// Cancellation signal. A missing signal inherits ambient cancellation.
+    pub cancel: CancelToken,
+    /// Estimated work per item in microseconds (guides policy-gated E-core assistance).
+    pub est_task_us: u64,
+    /// Work-stealing grain size (`1` for coarse/skewed tasks; larger for tiny <1us items).
+    pub grain: usize,
+    /// Minimum per-worker scratch requirement ensured on [`TaskContext::stack`].
+    pub scratch_req: StackReq,
+    /// Optional lane cap (`None` uses full eligible pool; `Some(1)` forces serial inline).
+    pub max_lanes: Option<usize>,
+    /// Explicitly prohibit `Efficiency` cores even on `Batch` priority.
+    pub fast_cores_only: bool,
+    /// Cache/NUMA locality placement policy enforced across worker wakeup and stealing.
+    pub locality: LocalityPolicy,
+}
+
+impl Default for DispatchOptions {
+    fn default() -> Self {
+        Self {
+            priority: JobPriority::Batch,
+            cancel: CancelToken::None,
+            est_task_us: 0,
+            grain: 1,
+            scratch_req: StackReq::EMPTY,
+            max_lanes: None,
+            fast_cores_only: false,
+            locality: LocalityPolicy::Auto,
+        }
+    }
+}
+
+impl DispatchOptions {
+    /// Build a high-priority dispatch restricted to fast cores.
+    pub fn interactive() -> Self {
+        Self {
+            priority: JobPriority::Interactive,
+            fast_cores_only: true,
+            ..Self::default()
+        }
+    }
+
+    /// Build a throughput dispatch with an estimated duration per item in microseconds.
+    pub fn batch(est_task_us: u64) -> Self {
+        Self {
+            priority: JobPriority::Batch,
+            est_task_us,
+            ..Self::default()
+        }
+    }
+
+    /// Set the cooperative cancellation signal for this dispatch.
+    pub fn with_cancel(mut self, cancel: CancelToken) -> Self {
+        self.cancel = cancel;
+        self
+    }
+
+    /// Set how many items to claim at once, with a minimum of one.
+    pub fn with_grain(mut self, grain: usize) -> Self {
+        self.grain = grain.max(1);
+        self
+    }
+
+    /// Request per-worker scratch. The scheduler grows worker arenas as needed,
+    /// which can allocate on the first job that requires more space.
+    pub fn with_scratch(mut self, req: StackReq) -> Self {
+        self.scratch_req = req;
+        self
+    }
+
+    /// Cap concurrent lanes, including the driver. Zero and one both run inline.
+    pub fn with_max_lanes(mut self, max_lanes: usize) -> Self {
+        self.max_lanes = Some(max_lanes.max(1));
+        self
+    }
+
+    /// Exclude efficiency workers from this dispatch.
+    pub fn fast_only(mut self) -> Self {
+        self.fast_cores_only = true;
+        self
+    }
+
+    /// Enforce a cache/NUMA locality placement policy across worker wakeups and stealing.
+    pub fn with_locality(mut self, locality: LocalityPolicy) -> Self {
+        self.locality = locality;
+        self
+    }
+
+    /// Build fast-tier dispatch options inheriting the current thread's ambient priority
+    /// (defaulting to [`JobPriority::Batch`]) and ambient [`CancelToken`].
+    pub fn from_ambient_fast() -> Self {
+        let priority = current_ambient_priority().unwrap_or(JobPriority::Batch);
+        let cancel = current_ambient_cancel();
+        Self {
+            priority,
+            cancel,
+            fast_cores_only: true,
+            ..Self::default()
+        }
+    }
+
+    /// Build batch dispatch options inheriting the calling thread's ambient priority & cancel
+    /// token: runs on `Lane 0 Interactive` (`fast_cores_only`) if ambient priority is `Interactive`,
+    /// otherwise `Lane 1 Batch` with `est_task_us`.
+    pub fn from_ambient_batch(est_task_us: u64) -> Self {
+        if current_ambient_priority() == Some(JobPriority::Interactive) {
+            Self::interactive().with_cancel(current_ambient_cancel())
+        } else {
+            Self::batch(est_task_us).with_cancel(current_ambient_cancel())
+        }
+    }
+}
+
+/// Per-task execution context passed to every parallel worker invocation.
+pub struct TaskContext<'a> {
+    /// Worker's persistent 128-byte-aligned scratch stack (`0` allocations in steady state).
+    pub stack: &'a mut MemStack,
+    /// Stable worker lane identifier (`0` for driver lane, `1..=fast_bg` for `FastPool`,
+    /// `fast_lanes..` for `ThroughputPool`).
+    pub lane_id: usize,
+    /// True if running on the calling thread or a `FastPool` (`Super`/`Performance`) worker.
+    pub is_fast_core: bool,
+    pub(super) cancel: &'a CancelToken,
+}
+
+impl<'a> TaskContext<'a> {
+    /// Check whether this task should stop early.
+    #[inline]
+    pub fn is_cancelled(&self) -> bool {
+        self.cancel.is_cancelled()
+    }
+
+    /// Borrow the job’s signal for nested cancellation checks.
+    #[inline]
+    pub fn cancel_token(&self) -> &CancelToken {
+        self.cancel
+    }
+}
+
+/// Live atomic telemetry counters exposed by [`super::WorkScheduler::stats`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SchedulerStatsSnapshot {
+    /// Items executed by fast workers or the calling thread.
+    pub fast_tasks: u64,
+    /// Items executed by efficiency workers.
+    pub ecore_tasks: u64,
+    /// Interactive dispatches accepted for execution.
+    pub interactive_jobs: u64,
+    /// Batch dispatches accepted for execution.
+    pub batch_jobs: u64,
+    /// Jobs that observed cancellation before or during dispatch.
+    pub cancelled_jobs: u64,
+    /// Recorded acquisitions of SME2 execution permits.
+    pub sme2_permits_acquired: u64,
+    /// Kernels sent to NEON while SME2 was unavailable.
+    pub neon_spillovers: u64,
+    /// Batched solves recorded by SME2 kernels.
+    pub sme2_batched_solves: u64,
+}
+
+#[derive(Debug, Default)]
+pub(super) struct SchedulerStats {
+    pub(super) fast_tasks: CachePadded<AtomicU64>,
+    pub(super) ecore_tasks: CachePadded<AtomicU64>,
+    pub(super) interactive_jobs: CachePadded<AtomicU64>,
+    pub(super) batch_jobs: CachePadded<AtomicU64>,
+    pub(super) cancelled_jobs: CachePadded<AtomicU64>,
+    pub(super) sme2_permits_acquired: CachePadded<AtomicU64>,
+    pub(super) neon_spillovers: CachePadded<AtomicU64>,
+    pub(super) sme2_batched_solves: CachePadded<AtomicU64>,
+}
+
+impl SchedulerStats {
+    pub(super) fn snapshot(&self) -> SchedulerStatsSnapshot {
+        SchedulerStatsSnapshot {
+            fast_tasks: self.fast_tasks.load(Ordering::Relaxed),
+            ecore_tasks: self.ecore_tasks.load(Ordering::Relaxed),
+            interactive_jobs: self.interactive_jobs.load(Ordering::Relaxed),
+            batch_jobs: self.batch_jobs.load(Ordering::Relaxed),
+            cancelled_jobs: self.cancelled_jobs.load(Ordering::Relaxed),
+            sme2_permits_acquired: self.sme2_permits_acquired.load(Ordering::Relaxed),
+            neon_spillovers: self.neon_spillovers.load(Ordering::Relaxed),
+            sme2_batched_solves: self.sme2_batched_solves.load(Ordering::Relaxed),
+        }
+    }
+}
+
+#[inline]
+pub(super) fn ensure_arena_capacity(arena: &mut MemBuffer, req: StackReq) {
+    if req.size_bytes() == 0 {
+        return;
+    }
+    let aligned_req =
+        StackReq::new_aligned::<u8>(req.size_bytes(), req.align_bytes().max(LANE_ALIGN));
+    let check = MemStack::new(arena);
+    if !check.can_hold(aligned_req) {
+        let prev_align = if arena.is_empty() {
+            LANE_ALIGN
+        } else {
+            (1usize << arena.as_ptr().addr().trailing_zeros()).clamp(LANE_ALIGN, 4096)
+        };
+        let grown = aligned_req.or(StackReq::new_aligned::<u8>(arena.len(), prev_align));
+        *arena = MemBuffer::new(grown);
+    }
+}
+
+thread_local! {
+    static DRIVER_ARENA: RefCell<Vec<MemBuffer>> = const { RefCell::new(Vec::new()) };
+    static PARALLEL_DEPTH: Cell<usize> = const { Cell::new(0) };
+    static FISSION_BUDGET_LANES: Cell<usize> = const { Cell::new(0) };
+    static THREAD_LANE_CAP: Cell<usize> = const { Cell::new(0) };
+    static THREAD_AMBIENT_PRIORITY: Cell<Option<JobPriority>> = const { Cell::new(None) };
+    static THREAD_AMBIENT_CANCEL: RefCell<CancelToken> = const { RefCell::new(CancelToken::None) };
+}
+
+pub(super) fn prewarm_driver_arena_tls(base_bytes: usize, align: usize) {
+    DRIVER_ARENA.with(|cell| {
+        let mut vec = cell.borrow_mut();
+        let req = StackReq::new_aligned::<u8>(base_bytes, align);
+        match vec.last_mut() {
+            Some(buf) => ensure_arena_capacity(buf, req),
+            None => vec.push(MemBuffer::new(req)),
+        }
+    });
+}
+
+pub(super) fn with_driver_arena<R>(
+    min_alloc_bytes: usize,
+    req: StackReq,
+    f: impl FnOnce(&mut MemBuffer) -> R,
+) -> R {
+    // Fission already has caller-owned storage. Even reading DRIVER_ARENA
+    // can allocate to register its thread-local destructor on first use.
+    if min_alloc_bytes == 0 && req.size_bytes() == 0 {
+        let align = req.align_bytes().max(LANE_ALIGN);
+        return f(&mut MemBuffer::new(StackReq::new_aligned::<u8>(0, align)));
+    }
+
+    let popped = DRIVER_ARENA.with(|cell| cell.borrow_mut().pop());
+    let arena = match popped {
+        Some(mut buf) => {
+            ensure_arena_capacity(&mut buf, req);
+            buf
+        }
+        None => {
+            let bytes = min_alloc_bytes.max(req.size_bytes()).max(LANE_ALIGN);
+            let align = req.align_bytes().max(LANE_ALIGN);
+            MemBuffer::new(StackReq::new_aligned::<u8>(bytes, align))
+        }
+    };
+    struct ReturnGuard {
+        buf: Option<MemBuffer>,
+    }
+    impl Drop for ReturnGuard {
+        fn drop(&mut self) {
+            if let Some(b) = self.buf.take() {
+                DRIVER_ARENA.with(|cell| cell.borrow_mut().push(b));
+            }
+        }
+    }
+    let mut guard = ReturnGuard { buf: Some(arena) };
+    f(guard.buf.as_mut().expect("active driver arena"))
+}
+
+pub(super) struct AmbientContextGuard {
+    prev_priority: Option<JobPriority>,
+    prev_cancel: Option<CancelToken>,
+}
+
+impl AmbientContextGuard {
+    #[inline]
+    pub(super) fn install(priority: JobPriority, cancel: CancelToken) -> Self {
+        let prev_priority = THREAD_AMBIENT_PRIORITY.with(|p| p.replace(Some(priority)));
+        let prev_cancel = THREAD_AMBIENT_CANCEL.with(|c| c.replace(cancel));
+        Self {
+            prev_priority,
+            prev_cancel: Some(prev_cancel),
+        }
+    }
+}
+
+impl Drop for AmbientContextGuard {
+    fn drop(&mut self) {
+        THREAD_AMBIENT_PRIORITY.with(|p| p.set(self.prev_priority));
+        if let Some(tok) = self.prev_cancel.take() {
+            THREAD_AMBIENT_CANCEL.with(|c| *c.borrow_mut() = tok);
+        }
+    }
+}
+
+/// Touch thread-local cancel storage eagerly during worker/scheduler setup so
+/// steady-state zero-allocation dispatches never pay first-touch TLS registration.
+#[inline]
+pub(super) fn touch_ambient_tls() {
+    let _ = THREAD_AMBIENT_CANCEL.with(|c| c.borrow().is_cancelled());
+}
+
+#[inline]
+pub(crate) fn current_fission_budget() -> usize {
+    FISSION_BUDGET_LANES.with(Cell::get)
+}
+
+/// Active lane budget for the calling thread when inside a nested [`super::WorkScheduler`]
+/// parallel scope (`None` at top level, `Some(k)` with `k >= 1` inside a parallel callback).
+#[inline]
+pub fn current_nested_lane_budget() -> Option<usize> {
+    if is_in_parallel_scope() {
+        Some(current_fission_budget().max(1))
+    } else {
+        None
+    }
+}
+
+pub(crate) fn with_fission_budget<R>(lanes: usize, f: impl FnOnce() -> R) -> R {
+    let prev = FISSION_BUDGET_LANES.with(|c| c.replace(lanes));
+    struct Restore(usize);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            FISSION_BUDGET_LANES.with(|c| c.set(self.0));
+        }
+    }
+    let _guard = Restore(prev);
+    f()
+}
+
+pub(super) struct ParallelDepthGuard;
+
+impl ParallelDepthGuard {
+    #[inline]
+    pub(super) fn enter() -> Self {
+        PARALLEL_DEPTH.with(|d| d.set(d.get() + 1));
+        Self
+    }
+}
+
+impl Drop for ParallelDepthGuard {
+    #[inline]
+    fn drop(&mut self) {
+        PARALLEL_DEPTH.with(|d| d.set(d.get().saturating_sub(1)));
+    }
+}
+
+/// Returns `true` when the calling thread is already executing inside an active
+/// [`super::WorkScheduler`] parallel scope (preventing nested oversubscription).
+#[inline]
+pub fn is_in_parallel_scope() -> bool {
+    PARALLEL_DEPTH.with(|d| d.get() > 0)
+}
+
+static GLOBAL_LANE_CAP: AtomicUsize = AtomicUsize::new(0);
+
+/// Configure a process-wide maximum lane cap for [`super::WorkScheduler`] (`None` or `Some(0)` clears it).
+#[inline]
+pub fn set_global_lane_cap(max_lanes: Option<usize>) {
+    GLOBAL_LANE_CAP.store(max_lanes.unwrap_or(0), Ordering::Relaxed);
+}
+
+/// Read the active process-wide lane cap set via [`set_global_lane_cap`] (`None` if uncapped).
+#[inline]
+pub fn global_lane_cap() -> Option<usize> {
+    match GLOBAL_LANE_CAP.load(Ordering::Relaxed) {
+        0 => None,
+        n => Some(n),
+    }
+}
+
+/// Returns the active lane cap for the calling thread, honoring thread-local [`with_lane_cap`]
+/// (which overrides or narrows) and process-wide [`set_global_lane_cap`].
+#[inline]
+pub fn current_lane_cap() -> Option<usize> {
+    let tls = THREAD_LANE_CAP.with(|c| c.get());
+    if tls > 0 {
+        Some(tls)
+    } else {
+        global_lane_cap()
+    }
+}
+
+/// Temporarily cap the maximum number of lanes used by [`super::WorkScheduler`] on this thread.
+///
+/// Passing `max_lanes = 1` forces strictly sequential inline execution.
+pub fn with_lane_cap<R>(max_lanes: usize, f: impl FnOnce() -> R) -> R {
+    let cap = max_lanes.max(1);
+    let prev = THREAD_LANE_CAP.with(|c| {
+        let old = c.get();
+        c.set(cap);
+        old
+    });
+    struct Restore(usize);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            THREAD_LANE_CAP.with(|c| c.set(self.0));
+        }
+    }
+    let _guard = Restore(prev);
+    f()
+}
+
+/// Shorthand for `with_lane_cap(1, f)`, forcing all inner [`super::WorkScheduler`] dispatches on
+/// this thread to run inline sequentially.
+#[inline]
+pub fn with_serial_scope<R>(f: impl FnOnce() -> R) -> R {
+    with_lane_cap(1, f)
+}
+
+/// Returns the ambient [`JobPriority`] installed on this thread via [`with_ambient_context`].
+#[inline]
+pub fn current_ambient_priority() -> Option<JobPriority> {
+    THREAD_AMBIENT_PRIORITY.with(|p| p.get())
+}
+
+/// Returns a clone of the ambient [`CancelToken`] installed on this thread via [`with_ambient_context`].
+#[inline]
+pub fn current_ambient_cancel() -> CancelToken {
+    THREAD_AMBIENT_CANCEL.with(|c| c.borrow().clone())
+}
+
+/// Fast lock-free check whether the calling thread's ambient [`CancelToken`] has been triggered.
+#[inline]
+pub fn is_ambient_cancelled() -> bool {
+    THREAD_AMBIENT_CANCEL.with(|c| c.borrow().is_cancelled())
+}
+
+/// Execute `f` with an ambient [`JobPriority`] and [`CancelToken`] inherited by inner solver
+/// dispatches.
+pub fn with_ambient_context<R>(
+    priority: JobPriority,
+    cancel: CancelToken,
+    f: impl FnOnce() -> R,
+) -> R {
+    let prev_prio = THREAD_AMBIENT_PRIORITY.with(|p| {
+        let old = p.get();
+        p.set(Some(priority));
+        old
+    });
+    let prev_cancel = THREAD_AMBIENT_CANCEL.with(|c| c.replace(cancel));
+    struct Restore(Option<JobPriority>, Option<CancelToken>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            THREAD_AMBIENT_PRIORITY.with(|p| p.set(self.0));
+            if let Some(tok) = self.1.take() {
+                THREAD_AMBIENT_CANCEL.with(|c| *c.borrow_mut() = tok);
+            }
+        }
+    }
+    let _guard = Restore(prev_prio, Some(prev_cancel));
+    f()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::scheduler::WorkScheduler;
+    use crate::scheduler::tests::test_policy;
+    use std::thread;
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn with_lane_cap_forces_serial_and_restores_on_exit() {
+        let scheduler = WorkScheduler::with_policy(test_policy(4, 0));
+        assert_eq!(scheduler.effective_fast_lanes(), 4);
+        let lanes_seen = with_lane_cap(1, || {
+            assert_eq!(scheduler.effective_fast_lanes(), 1);
+            assert!(scheduler.fast_executor().is_seq());
+            let mut data = vec![0usize; 64];
+            let max_lane = AtomicUsize::new(0);
+            scheduler
+                .par_chunks_mut(
+                    &mut data,
+                    4,
+                    DispatchOptions::interactive(),
+                    |base, chunk, ctx| {
+                        max_lane.fetch_max(ctx.lane_id, Ordering::Relaxed);
+                        for (k, v) in chunk.iter_mut().enumerate() {
+                            *v = base + k;
+                        }
+                    },
+                )
+                .unwrap();
+            assert_eq!(data, (0..64).collect::<Vec<_>>());
+            max_lane.load(Ordering::Relaxed)
+        });
+        assert_eq!(
+            lanes_seen, 0,
+            "with_lane_cap(1) must execute strictly on driver lane 0"
+        );
+        assert_eq!(scheduler.effective_fast_lanes(), 4);
+    }
+
+    #[test]
+    fn cancel_token_aborts_inflight_job_within_one_task_boundary() {
+        let scheduler = Arc::new(WorkScheduler::with_policy(test_policy(4, 0)));
+        let epoch = GenerationEpoch::new();
+        let e1 = epoch.advance();
+        let token = epoch.token_for(e1);
+        let executed = Arc::new(AtomicUsize::new(0));
+
+        let ex_clone = Arc::clone(&executed);
+        let ep_clone = epoch.clone();
+        let res = scheduler.par_map_indexed_cancellable(
+            200,
+            DispatchOptions::interactive().with_cancel(token),
+            move |i, ctx| {
+                let count = ex_clone.fetch_add(1, Ordering::AcqRel);
+                if count >= 4 {
+                    ep_clone.advance();
+                }
+                let t = Instant::now();
+                while t.elapsed() < Duration::from_micros(200) && !ctx.is_cancelled() {
+                    std::hint::spin_loop();
+                }
+                i * 2
+            },
+        );
+        assert_eq!(res, Err(Cancelled));
+        let ran = executed.load(Ordering::Acquire);
+        assert!(
+            ran < 32,
+            "CancelToken should abort promptly within ~1 task boundary per lane, but ran {ran}/200 items"
+        );
+    }
+
+    #[test]
+    fn par_try_map_indexed_honors_pre_and_midflight_ambient_cancellation() {
+        let scheduler = WorkScheduler::with_policy(test_policy(4, 0));
+        let epoch = GenerationEpoch::new();
+        let stale = epoch.token_for(1);
+        epoch.set(2);
+
+        let pre_runs = AtomicUsize::new(0);
+        let res: Result<Vec<usize>, &'static str> =
+            with_ambient_context(JobPriority::Batch, stale, || {
+                scheduler.par_try_map_indexed(
+                    16,
+                    DispatchOptions::from_ambient_batch(10_000)
+                        .fast_only()
+                        .with_grain(1),
+                    |i, ctx| {
+                        pre_runs.fetch_add(1, Ordering::Relaxed);
+                        assert!(ctx.is_cancelled());
+                        assert!(is_ambient_cancelled());
+                        if ctx.is_cancelled() {
+                            return Err("cancelled");
+                        }
+                        Ok(i)
+                    },
+                )
+            });
+        assert_eq!(res, Err("cancelled"));
+        assert_eq!(pre_runs.load(Ordering::Relaxed), 1);
+
+        let live_epoch = GenerationEpoch::new();
+        let live_tok = live_epoch.token_for(1);
+        live_epoch.set(1);
+        let worker_saw_ambient_cancel = AtomicBool::new(false);
+        let res2: Result<Vec<usize>, &'static str> =
+            with_ambient_context(JobPriority::Batch, live_tok, || {
+                scheduler.par_try_map_indexed(
+                    64,
+                    DispatchOptions::from_ambient_batch(10_000)
+                        .fast_only()
+                        .with_grain(1),
+                    |i, ctx| {
+                        if i == 3 {
+                            live_epoch.set(2);
+                        }
+                        if ctx.is_cancelled() || is_ambient_cancelled() {
+                            assert!(ctx.is_cancelled() && is_ambient_cancelled());
+                            worker_saw_ambient_cancel.store(true, Ordering::Relaxed);
+                            return Err("midflight_cancelled");
+                        }
+                        thread::sleep(Duration::from_millis(1));
+                        Ok(i)
+                    },
+                )
+            });
+        assert_eq!(res2, Err("midflight_cancelled"));
+        assert!(worker_saw_ambient_cancel.load(Ordering::Relaxed));
+    }
+}

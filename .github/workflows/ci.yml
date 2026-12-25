@@ -1,0 +1,58 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - name: Check formatting
+        run: cargo fmt --all --check
+      - name: Clippy (all targets and features)
+        run: cargo clippy --workspace --all-targets --all-features -- -D warnings
+      - name: Check cauldrun-core under no_std + alloc
+        run: cargo check -p cauldrun-core --no-default-features --features alloc
+      - name: Test facade without default features
+        run: cargo test -p cauldrun --no-default-features
+      - name: Test workspace (default features)
+        run: cargo test --workspace
+      - name: Test workspace (all features)
+        run: cargo test --workspace --all-features
+      - name: Test workspace examples (all features)
+        run: cargo test --workspace --examples --all-features
+      - name: Test Metal disable fallback via CAULDRUN_DISABLE_METAL=1
+        env:
+          CAULDRUN_DISABLE_METAL: "1"
+        run: cargo test -p cauldrun-metal --all-features
+      - name: Test Apple Silicon Metal GPU under MTL_DEBUG_LAYER=1
+        if: runner.os == 'macOS'
+        env:
+          MTL_DEBUG_LAYER: "1"
+        run: cargo test -p cauldrun-metal --all-features
+      - name: Verify zero-warning rustdoc (docs.rs parity)
+        env:
+          RUSTDOCFLAGS: "-D warnings"
+        run: cargo doc --no-deps --workspace --all-features
+
+  msrv:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.100.1
+      - run: cargo check --workspace --all-targets --all-features
+      - run: cargo test --workspace --all-features
