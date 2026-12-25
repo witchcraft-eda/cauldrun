@@ -1,9 +1,10 @@
 //! Quarantined Objective-C and `Metal.framework` FFI layer (`#[cfg(all(target_vendor = "apple", not(miri)))]`).
 //!
 //! All `unsafe extern "C"` symbols (`MTLCreateSystemDefaultDevice`, `objc_getClass`,
-//! `sel_registerName`, `objc_msgSend`, `objc_autoreleasePoolPush`, `objc_autoreleasePoolPop`)
-//! and raw Objective-C message sends live exclusively in this module. Sibling modules
-//! (`context`, `buffer`, `arena`, `dispatch`) interact only through typed RAII handles.
+//! `sel_registerName`, `objc_msgSend`, `objc_autoreleasePoolPush`, `objc_autoreleasePoolPop`,
+//! `dispatch_data_create`, `dispatch_release`, `sysctlbyname`) and raw Objective-C message sends
+//! live exclusively in this module. Sibling modules (`context`, `buffer`, `arena`, `dispatch`)
+//! interact only through typed RAII handles.
 //!
 //! ## Objective-C `objc_msgSend` ABI Invariants
 //! `objc_msgSend` is NOT a variadic C function: on arm64 and x86_64 Apple ABIs, every call site
@@ -15,7 +16,10 @@
 #[cfg(all(target_vendor = "apple", not(miri)))]
 mod apple {
     use super::super::{MetalDispatchSpec, MetalError, MtlSize};
-    use std::ffi::{CStr, CString, c_char, c_void};
+    use std::ffi::{CStr, CString, c_char, c_int, c_void};
+    use std::path::Path;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::time::Instant;
 
     type Id = *mut c_void;
     type Sel = *mut c_void;
@@ -24,6 +28,11 @@ mod apple {
     const MTL_RESOURCE_STORAGE_MODE_SHARED: usize = 0;
     const MTL_COMMAND_BUFFER_STATUS_COMPLETED: usize = 4;
     const MTL_COMMAND_BUFFER_STATUS_ERROR: usize = 5;
+    const MTL_BARRIER_SCOPE_BUFFERS: usize = 1;
+    const MTL_PIPELINE_OPTION_NONE: usize = 0;
+    const MTL_PIPELINE_OPTION_FAIL_ON_BINARY_ARCHIVE_MISS: usize = 1 << 2;
+
+    static TMP_ARCHIVE_SEQ: AtomicU64 = AtomicU64::new(0);
 
     unsafe extern "C" {
         fn MTLCreateSystemDefaultDevice() -> Id;
@@ -32,6 +41,20 @@ mod apple {
         fn objc_msgSend();
         fn objc_autoreleasePoolPush() -> *mut c_void;
         fn objc_autoreleasePoolPop(pool: *mut c_void);
+        fn dispatch_data_create(
+            buffer: *const c_void,
+            size: usize,
+            queue: *mut c_void,
+            destructor: *const c_void,
+        ) -> *mut c_void;
+        fn dispatch_release(object: *mut c_void);
+        fn sysctlbyname(
+            name: *const c_char,
+            oldp: *mut c_void,
+            oldlenp: *mut usize,
+            newp: *mut c_void,
+            newlen: usize,
+        ) -> c_int;
     }
 
     /// Scoped Objective-C `@autoreleasepool` guard balanced on the current thread.
@@ -50,6 +73,31 @@ mod apple {
         fn drop(&mut self) {
             // SAFETY: Matches the pool token returned by `objc_autoreleasePoolPush`.
             unsafe { objc_autoreleasePoolPop(self.0) };
+        }
+    }
+
+    /// RAII guard for a `+1` retained Objective-C object handle inside FFI helper routines.
+    struct OwnedId(Id);
+
+    impl OwnedId {
+        #[inline]
+        fn as_raw(&self) -> Id {
+            self.0
+        }
+
+        #[inline]
+        fn into_raw(mut self) -> Id {
+            let raw = self.0;
+            self.0 = std::ptr::null_mut();
+            raw
+        }
+    }
+
+    impl Drop for OwnedId {
+        #[inline]
+        fn drop(&mut self) {
+            // SAFETY: Releases owned `+1` reference when still non-null.
+            unsafe { objc_release(self.0) };
         }
     }
 
@@ -101,6 +149,15 @@ mod apple {
     }
 
     #[inline]
+    unsafe fn msg_f64(obj: Id, s: Sel) -> f64 {
+        // SAFETY: `CFTimeInterval` (`double` / `f64`) returns in FP register (`d0` on arm64,
+        // `xmm0` on x86_64) via standard non-variadic `objc_msgSend`.
+        let f: unsafe extern "C" fn(Id, Sel) -> f64 =
+            unsafe { std::mem::transmute(objc_msgSend as *const ()) };
+        unsafe { f(obj, s) }
+    }
+
+    #[inline]
     unsafe fn msg_ptr(obj: Id, s: Sel) -> *mut c_void {
         // SAFETY: Transmutes `objc_msgSend` to exact `(Id, Sel) -> *mut c_void` ABI.
         let f: unsafe extern "C" fn(Id, Sel) -> *mut c_void =
@@ -129,11 +186,13 @@ mod apple {
         let cstr = CString::new(s).map_err(|_| MetalError::InvalidArgument {
             message: "interior NUL byte in Metal string".into(),
         })?;
+
         // SAFETY: Queries `NSString` class from Objective-C runtime with a static CStr literal.
         let cls = unsafe { objc_getClass(c"NSString".as_ptr()) };
         if cls.is_null() {
             return Err(MetalError::Unavailable);
         }
+
         // SAFETY: `+[NSString stringWithUTF8String:]` takes `(Class, Sel, *const c_char) -> Id`.
         let f: unsafe extern "C" fn(Class, Sel, *const c_char) -> Id =
             unsafe { std::mem::transmute(objc_msgSend as *const ()) };
@@ -143,7 +202,36 @@ mod apple {
                 message: "failed to construct NSString".into(),
             });
         }
+
         Ok(ptr)
+    }
+
+    /// Create an autoreleased `NSURL*` from a filesystem path. Caller must hold an [`AutoreleasePool`].
+    unsafe fn file_url_for_path(path: &Path) -> Result<Id, MetalError> {
+        let Some(path_str) = path.to_str() else {
+            return Err(MetalError::InvalidArgument {
+                message: "Metal binary archive path must be valid UTF-8".into(),
+            });
+        };
+
+        let path_ns = unsafe { nsstring(path_str)? };
+        // SAFETY: Queries `NSURL` class from Objective-C runtime.
+        let cls = unsafe { objc_getClass(c"NSURL".as_ptr()) };
+        if cls.is_null() {
+            return Err(MetalError::Unavailable);
+        }
+
+        // SAFETY: `+[NSURL fileURLWithPath:]` takes `(Class, Sel, Id) -> Id`.
+        let f: unsafe extern "C" fn(Class, Sel, Id) -> Id =
+            unsafe { std::mem::transmute(objc_msgSend as *const ()) };
+        let url = unsafe { f(cls, sel(b"fileURLWithPath:\0"), path_ns) };
+        if url.is_null() {
+            return Err(MetalError::InvalidArgument {
+                message: "failed to construct NSURL for Metal archive path".into(),
+            });
+        }
+
+        Ok(url)
     }
 
     /// Extract UTF-8 string from an `NSString*` (or empty string if null).
@@ -151,6 +239,7 @@ mod apple {
         if ns.is_null() {
             return String::new();
         }
+
         // SAFETY: `-[NSString UTF8String]` takes `(Id, Sel) -> *const c_char`.
         let f: unsafe extern "C" fn(Id, Sel) -> *const c_char =
             unsafe { std::mem::transmute(objc_msgSend as *const ()) };
@@ -158,6 +247,7 @@ mod apple {
         if cptr.is_null() {
             return String::new();
         }
+
         // SAFETY: `UTF8String` returns a NUL-terminated buffer valid within the enclosing pool.
         unsafe { CStr::from_ptr(cptr) }
             .to_string_lossy()
@@ -169,6 +259,7 @@ mod apple {
         if err.is_null() {
             return "unknown Metal error".into();
         }
+
         // SAFETY: `-[NSError localizedDescription]` returns an `NSString*`.
         let desc = unsafe { msg_id(err, sel(b"localizedDescription\0")) };
         let s = unsafe { nsstring_to_string(desc) };
@@ -179,6 +270,61 @@ mod apple {
         }
     }
 
+    /// Query the Apple OS build string (`kern.osversion`) used to invalidate binary archives
+    /// automatically across macOS / Metal compiler upgrades.
+    fn os_build_version() -> String {
+        let mut len: usize = 0;
+        // SAFETY: Queries required buffer size for `kern.osversion` string.
+        let rc = unsafe {
+            sysctlbyname(
+                c"kern.osversion".as_ptr(),
+                std::ptr::null_mut(),
+                &mut len,
+                std::ptr::null_mut(),
+                0,
+            )
+        };
+        if rc != 0 || len == 0 || len > 256 {
+            return String::new();
+        }
+
+        let mut buf = vec![0u8; len];
+        // SAFETY: Reads `kern.osversion` into `buf` with bounded length `len`.
+        let rc = unsafe {
+            sysctlbyname(
+                c"kern.osversion".as_ptr(),
+                buf.as_mut_ptr().cast::<c_void>(),
+                &mut len,
+                std::ptr::null_mut(),
+                0,
+            )
+        };
+        if rc != 0 {
+            return String::new();
+        }
+
+        if let Some(nul) = buf.iter().position(|&b| b == 0) {
+            buf.truncate(nul);
+        }
+        String::from_utf8_lossy(&buf).into_owned()
+    }
+
+    /// Query hardware `GPUStartTime` and `GPUEndTime` (`CFTimeInterval` seconds) from a completed
+    /// `MTLCommandBuffer`, falling back to `(0.0, 0.0)` if unavailable.
+    #[inline]
+    unsafe fn query_gpu_timestamps(cmd: Id) -> (f64, f64) {
+        // SAFETY: Checks optional selectors before calling `GPUStartTime` / `GPUEndTime`.
+        unsafe {
+            let sel_start = sel(b"GPUStartTime\0");
+            let sel_end = sel(b"GPUEndTime\0");
+            if responds_to_selector(cmd, sel_start) && responds_to_selector(cmd, sel_end) {
+                (msg_f64(cmd, sel_start), msg_f64(cmd, sel_end))
+            } else {
+                (0.0, 0.0)
+            }
+        }
+    }
+
     /// Wait for a committed `MTLCommandBuffer` while cooperatively yielding CPU cycles to
     /// pending `WorkScheduler` tasks so interactive CPU work never starves behind GPU batches.
     #[inline]
@@ -186,11 +332,12 @@ mod apple {
         struct WaitOnDrop(Id);
         impl Drop for WaitOnDrop {
             fn drop(&mut self) {
-                // SAFETY: `self.0` was committed inside the enclosing autorelease pool; waiting
-                // even on unwind keeps borrowed buffers valid until GPU completion.
+                // SAFETY: `self.0` was committed; waiting even on unwind keeps borrowed buffers
+                // valid until GPU completion.
                 unsafe { msg_void(self.0, sel(b"waitUntilCompleted\0")) };
             }
         }
+
         let _wait = WaitOnDrop(cmd);
         if cauldrun_core::accelerator::device_scheduler().in_parallel_scope() {
             // SAFETY: Queries `-[MTLCommandBuffer status]` (`NSUInteger`).
@@ -203,11 +350,211 @@ mod apple {
         }
     }
 
+    /// Encode `passes` into one serial `MTLComputeCommandEncoder` on `cmd` and call `endEncoding`.
+    ///
+    /// # Safety
+    /// Caller guarantees valid `cmd` (`MTLCommandBuffer`), shader ABI, bounds, alignment,
+    /// non-zero grid/threadgroup dimensions, and buffer lifetimes covering GPU execution.
+    unsafe fn encode_passes_into_cmd(
+        cmd: Id,
+        passes: &[MetalDispatchSpec<'_>],
+    ) -> Result<(), MetalError> {
+        // SAFETY: Look up `MTLComputeCommandEncoder` selectors and transmute `objc_msgSend`
+        // to each exact non-variadic Objective-C method signature.
+        let (
+            sel_enc,
+            sel_set_pso,
+            sel_set_buf,
+            sel_set_bytes,
+            sel_set_tgmem,
+            sel_barrier,
+            sel_disp_threads,
+            sel_disp_groups,
+            sel_end,
+            fn_set_pso,
+            fn_set_buf,
+            fn_set_bytes,
+            fn_set_tgmem,
+            fn_barrier,
+            fn_dispatch,
+        ) = unsafe {
+            let fn_set_pso: unsafe extern "C" fn(Id, Sel, Id) =
+                std::mem::transmute(objc_msgSend as *const ());
+            let fn_set_buf: unsafe extern "C" fn(Id, Sel, Id, usize, usize) =
+                std::mem::transmute(objc_msgSend as *const ());
+            let fn_set_bytes: unsafe extern "C" fn(Id, Sel, *const c_void, usize, usize) =
+                std::mem::transmute(objc_msgSend as *const ());
+            let fn_set_tgmem: unsafe extern "C" fn(Id, Sel, usize, usize) =
+                std::mem::transmute(objc_msgSend as *const ());
+            let fn_barrier: unsafe extern "C" fn(Id, Sel, usize) =
+                std::mem::transmute(objc_msgSend as *const ());
+            let fn_dispatch: unsafe extern "C" fn(Id, Sel, MtlSize, MtlSize) =
+                std::mem::transmute(objc_msgSend as *const ());
+
+            (
+                sel(b"computeCommandEncoder\0"),
+                sel(b"setComputePipelineState:\0"),
+                sel(b"setBuffer:offset:atIndex:\0"),
+                sel(b"setBytes:length:atIndex:\0"),
+                sel(b"setThreadgroupMemoryLength:atIndex:\0"),
+                sel(b"memoryBarrierWithScope:\0"),
+                sel(b"dispatchThreads:threadsPerThreadgroup:\0"),
+                sel(b"dispatchThreadgroups:threadsPerThreadgroup:\0"),
+                sel(b"endEncoding\0"),
+                fn_set_pso,
+                fn_set_buf,
+                fn_set_bytes,
+                fn_set_tgmem,
+                fn_barrier,
+                fn_dispatch,
+            )
+        };
+
+        // Encode all passes into ONE serial `MTLComputeCommandEncoder`.
+        let enc = unsafe { msg_id(cmd, sel_enc) };
+        if enc.is_null() {
+            return Err(MetalError::ExecutionFailed {
+                message: "failed to create MTLComputeCommandEncoder".into(),
+            });
+        }
+
+        let has_memory_barrier = unsafe { responds_to_selector(enc, sel_barrier) };
+        let mut last_pso: Id = std::ptr::null_mut();
+
+        for pass in passes {
+            let pso_raw = pass.pipeline.raw_pipeline().raw;
+
+            // SAFETY: Caller guarantees valid pipeline, buffer/bytes/threadgroup bindings,
+            // and non-zero dispatch dimensions.
+            unsafe {
+                if pass.memory_barrier && has_memory_barrier {
+                    fn_barrier(enc, sel_barrier, MTL_BARRIER_SCOPE_BUFFERS);
+                }
+
+                if pso_raw != last_pso {
+                    fn_set_pso(enc, sel_set_pso, pso_raw);
+                    last_pso = pso_raw;
+                }
+
+                for b in pass.buffers {
+                    fn_set_buf(
+                        enc,
+                        sel_set_buf,
+                        b.buffer.raw_buffer().raw,
+                        b.offset,
+                        b.index,
+                    );
+                }
+
+                for c in pass.bytes {
+                    fn_set_bytes(
+                        enc,
+                        sel_set_bytes,
+                        c.bytes.as_ptr().cast(),
+                        c.bytes.len(),
+                        c.index,
+                    );
+                }
+
+                for &(idx, len) in pass.threadgroup_mem {
+                    fn_set_tgmem(enc, sel_set_tgmem, len, idx);
+                }
+
+                let disp_sel = if pass.dispatch_by_threadgroups {
+                    sel_disp_groups
+                } else {
+                    sel_disp_threads
+                };
+                fn_dispatch(enc, disp_sel, pass.grid, pass.threadgroup);
+            }
+        }
+
+        // SAFETY: Finalizes compute encoder before command buffer commit.
+        unsafe { msg_void(enc, sel_end) };
+        Ok(())
+    }
+
     pub(crate) struct DeviceInfo {
         pub(crate) name: String,
+        pub(crate) os_build: String,
         pub(crate) unified_memory: bool,
         pub(crate) recommended_max_working_set_bytes: u64,
         pub(crate) max_threadgroup_memory_bytes: usize,
+    }
+
+    /// Raw GPU and wall-clock timing collected from a completed `MTLCommandBuffer`.
+    #[derive(Clone, Copy, Debug, Default)]
+    pub(crate) struct RawTiming {
+        pub(crate) gpu_start_s: f64,
+        pub(crate) gpu_end_s: f64,
+        pub(crate) wall_elapsed_us: u64,
+    }
+
+    /// Retained in-flight `MTLCommandBuffer` committed asynchronously.
+    ///
+    /// Waiting on drop ensures borrowed resources never outlive the GPU execution window even
+    /// when a caller returns early or unwinds on panic.
+    pub(crate) struct RawFlight {
+        cmd: Id,
+        submitted_at: Instant,
+        waited: bool,
+    }
+
+    // SAFETY: `MTLCommandBuffer` status queries, `waitUntilCompleted`, and `release` are
+    // documented thread-safe in Apple Metal.
+    unsafe impl Send for RawFlight {}
+    unsafe impl Sync for RawFlight {}
+
+    impl RawFlight {
+        #[inline]
+        pub(crate) fn is_complete(&self) -> bool {
+            // SAFETY: `self.cmd` is a `+1` retained committed `MTLCommandBuffer`.
+            let status = unsafe { msg_usize(self.cmd, sel(b"status\0")) };
+            status >= MTL_COMMAND_BUFFER_STATUS_COMPLETED
+        }
+
+        pub(crate) fn wait(mut self) -> Result<RawTiming, MetalError> {
+            let _pool = AutoreleasePool::push();
+            self.waited = true;
+
+            // SAFETY: Blocks cooperatively until the retained committed command buffer completes.
+            unsafe { wait_command_buffer_cooperative(self.cmd) };
+
+            let wall_elapsed_us = self
+                .submitted_at
+                .elapsed()
+                .as_micros()
+                .min(u64::MAX as u128) as u64;
+
+            // SAFETY: Queries completion status and optional error/timestamps on completed cmd.
+            let status = unsafe { msg_usize(self.cmd, sel(b"status\0")) };
+            if status == MTL_COMMAND_BUFFER_STATUS_ERROR {
+                let message = unsafe { nserror_description(msg_id(self.cmd, sel(b"error\0"))) };
+                return Err(MetalError::ExecutionFailed { message });
+            }
+
+            let (gpu_start_s, gpu_end_s) = unsafe { query_gpu_timestamps(self.cmd) };
+
+            Ok(RawTiming {
+                gpu_start_s,
+                gpu_end_s,
+                wall_elapsed_us,
+            })
+        }
+    }
+
+    impl Drop for RawFlight {
+        fn drop(&mut self) {
+            let _pool = AutoreleasePool::push();
+            if !self.waited {
+                // SAFETY: Drains in-flight GPU work before releasing command buffer or allowing
+                // caller-borrowed buffers to drop or be mutated.
+                unsafe { wait_command_buffer_cooperative(self.cmd) };
+                self.waited = true;
+            }
+            // SAFETY: Releases the `+1` retained `MTLCommandBuffer`.
+            unsafe { objc_release(self.cmd) };
+        }
     }
 
     /// Retained `MTLLibrary` handle released automatically on drop.
@@ -218,7 +565,7 @@ mod apple {
     impl Drop for RawLibrary {
         fn drop(&mut self) {
             let _pool = AutoreleasePool::push();
-            // SAFETY: `self.raw` is a `+1` retained `MTLLibrary` returned by `newLibraryWithSource`.
+            // SAFETY: `self.raw` is a `+1` retained `MTLLibrary`.
             unsafe { objc_release(self.raw) };
         }
     }
@@ -233,6 +580,25 @@ mod apple {
     // SAFETY: `MTLComputePipelineState` is thread-safe and immutable after creation.
     unsafe impl Send for RawPipeline {}
     unsafe impl Sync for RawPipeline {}
+
+    impl RawPipeline {
+        unsafe fn from_owned_pso(pso: OwnedId) -> Self {
+            let raw = pso.into_raw();
+            // SAFETY: Queries read-only `NSUInteger` properties on `MTLComputePipelineState`.
+            let (max_threads_per_threadgroup, thread_execution_width) = unsafe {
+                (
+                    msg_usize(raw, sel(b"maxTotalThreadsPerThreadgroup\0")),
+                    msg_usize(raw, sel(b"threadExecutionWidth\0")),
+                )
+            };
+
+            Self {
+                raw,
+                max_threads_per_threadgroup,
+                thread_execution_width,
+            }
+        }
+    }
 
     impl Drop for RawPipeline {
         fn drop(&mut self) {
@@ -308,12 +674,14 @@ mod apple {
             if device.is_null() {
                 return None;
             }
+
             // SAFETY: `-[MTLDevice newCommandQueue]` returns `+1` `id<MTLCommandQueue>` or null.
             let queue = unsafe { msg_id(device, sel(b"newCommandQueue\0")) };
             if queue.is_null() {
                 unsafe { objc_release(device) };
                 return None;
             }
+
             // SAFETY: Standard read-only `MTLDevice` property selectors, guarded with
             // `respondsToSelector:` for optional/versioned properties so missing selectors
             // never throw an Objective-C `NSInvalidArgumentException`.
@@ -336,6 +704,7 @@ mod apple {
                 } else {
                     32 * 1024
                 };
+
                 (
                     nsstring_to_string(name_ns),
                     unified_memory,
@@ -343,10 +712,14 @@ mod apple {
                     max_tg_mem,
                 )
             };
+
+            let os_build = os_build_version();
+
             Some((
                 Self { device, queue },
                 DeviceInfo {
                     name,
+                    os_build,
                     unified_memory,
                     recommended_max_working_set_bytes,
                     max_threadgroup_memory_bytes,
@@ -364,6 +737,7 @@ mod apple {
                     bytes: aligned_bytes,
                 });
             }
+
             // SAFETY: `-[MTLDevice newBufferWithLength:options:]` signature is `(Id, Sel, usize, usize) -> Id`.
             let new_buf: unsafe extern "C" fn(Id, Sel, usize, usize) -> Id =
                 unsafe { std::mem::transmute(objc_msgSend as *const ()) };
@@ -380,6 +754,7 @@ mod apple {
                     bytes: aligned_bytes,
                 });
             }
+
             // SAFETY: `-[MTLBuffer contents]` returns the shared CPU pointer for `StorageModeShared`.
             let ptr = unsafe { msg_ptr(raw, sel(b"contents\0")) }.cast::<u8>();
             if ptr.is_null() || !(ptr as usize).is_multiple_of(cauldrun_core::LANE_ALIGN) {
@@ -388,9 +763,11 @@ mod apple {
                     bytes: aligned_bytes,
                 });
             }
+
             // SAFETY: Freshly allocated exclusively owned `aligned_bytes` region; zero-initialize
             // full page capacity so every `MetalPod` borrow observes initialized memory.
             unsafe { ptr.write_bytes(0, aligned_bytes) };
+
             Ok(RawSharedBuffer {
                 raw,
                 ptr,
@@ -408,6 +785,7 @@ mod apple {
             // SAFETY: `AutoreleasePool` is active on this stack frame.
             let src_ns = unsafe { nsstring(msl_source)? };
             let mut opts_obj: Id = std::ptr::null_mut();
+
             if !fast_math {
                 // SAFETY: Allocates `MTLCompileOptions` and sets `fastMathEnabled = NO` (`0i8`).
                 unsafe {
@@ -425,6 +803,8 @@ mod apple {
                     }
                 }
             }
+
+            let _opts_guard = OwnedId(opts_obj);
             let mut err_obj: Id = std::ptr::null_mut();
             // SAFETY: `-[MTLDevice newLibraryWithSource:options:error:]` takes `(Id, Sel, Id, Id, *mut Id) -> Id`.
             let new_lib: unsafe extern "C" fn(Id, Sel, Id, Id, *mut Id) -> Id =
@@ -434,11 +814,11 @@ mod apple {
                     self.device,
                     sel(b"newLibraryWithSource:options:error:\0"),
                     src_ns,
-                    opts_obj,
+                    _opts_guard.as_raw(),
                     &mut err_obj,
                 )
             };
-            unsafe { objc_release(opts_obj) };
+
             if lib.is_null() {
                 let message = unsafe { nserror_description(err_obj) };
                 return Err(MetalError::CompileFailed {
@@ -446,6 +826,64 @@ mod apple {
                     message,
                 });
             }
+
+            Ok(RawLibrary { raw: lib })
+        }
+
+        pub(crate) fn load_library_from_bytes(
+            &self,
+            kernel_label: &str,
+            metallib_bytes: &[u8],
+        ) -> Result<RawLibrary, MetalError> {
+            if metallib_bytes.is_empty() {
+                return Err(MetalError::InvalidArgument {
+                    message: "metallib byte buffer must not be empty".into(),
+                });
+            }
+
+            let _pool = AutoreleasePool::push();
+
+            // SAFETY: `dispatch_data_create` with `NULL` queue and `NULL`
+            // (`DISPATCH_DATA_DESTRUCTOR_DEFAULT`) copies `metallib_bytes` into a GCD-managed
+            // `dispatch_data_t` object, released immediately after `newLibraryWithData:error:`.
+            let data = unsafe {
+                dispatch_data_create(
+                    metallib_bytes.as_ptr().cast::<c_void>(),
+                    metallib_bytes.len(),
+                    std::ptr::null_mut(),
+                    std::ptr::null(),
+                )
+            };
+            if data.is_null() {
+                return Err(MetalError::CompileFailed {
+                    kernel: kernel_label.into(),
+                    message: "dispatch_data_create returned null".into(),
+                });
+            }
+
+            let mut err_obj: Id = std::ptr::null_mut();
+            // SAFETY: `-[MTLDevice newLibraryWithData:error:]` takes `(Id, Sel, *mut c_void, *mut Id) -> Id`.
+            let new_lib: unsafe extern "C" fn(Id, Sel, *mut c_void, *mut Id) -> Id =
+                unsafe { std::mem::transmute(objc_msgSend as *const ()) };
+            let lib = unsafe {
+                new_lib(
+                    self.device,
+                    sel(b"newLibraryWithData:error:\0"),
+                    data,
+                    &mut err_obj,
+                )
+            };
+            // SAFETY: Releases the GCD `dispatch_data_t` created above.
+            unsafe { dispatch_release(data) };
+
+            if lib.is_null() {
+                let message = unsafe { nserror_description(err_obj) };
+                return Err(MetalError::CompileFailed {
+                    kernel: kernel_label.into(),
+                    message,
+                });
+            }
+
             Ok(RawLibrary { raw: lib })
         }
 
@@ -455,7 +893,330 @@ mod apple {
             fn_name: &str,
         ) -> Result<RawPipeline, MetalError> {
             let _pool = AutoreleasePool::push();
-            // SAFETY: `AutoreleasePool` is active on this stack frame.
+            let func = self.lookup_function(lib, fn_name)?;
+
+            let mut pso_err: Id = std::ptr::null_mut();
+            // SAFETY: `-[MTLDevice newComputePipelineStateWithFunction:error:]` takes `(Id, Sel, Id, *mut Id) -> Id`.
+            let new_pso: unsafe extern "C" fn(Id, Sel, Id, *mut Id) -> Id =
+                unsafe { std::mem::transmute(objc_msgSend as *const ()) };
+            let raw = unsafe {
+                new_pso(
+                    self.device,
+                    sel(b"newComputePipelineStateWithFunction:error:\0"),
+                    func.as_raw(),
+                    &mut pso_err,
+                )
+            };
+            if raw.is_null() {
+                let message = unsafe { nserror_description(pso_err) };
+                return Err(MetalError::CompileFailed {
+                    kernel: fn_name.into(),
+                    message,
+                });
+            }
+
+            // SAFETY: `raw` is a newly created `+1` `MTLComputePipelineState`.
+            Ok(unsafe { RawPipeline::from_owned_pso(OwnedId(raw)) })
+        }
+
+        /// Create compute pipelines for `fn_names` backed by an on-disk `MTLBinaryArchive` at
+        /// `archive_path`. Returns `(pipelines, true)` on a verified binary-archive cache hit, or
+        /// `(pipelines, false)` when pipelines were compiled and serialized into a fresh archive.
+        pub(crate) fn create_compute_pipelines_cached(
+            &self,
+            lib: &RawLibrary,
+            fn_names: &[&str],
+            archive_path: &Path,
+        ) -> Result<(Vec<RawPipeline>, bool), MetalError> {
+            let _pool = AutoreleasePool::push();
+
+            let mut funcs = Vec::with_capacity(fn_names.len());
+            for &fn_name in fn_names {
+                funcs.push(self.lookup_function(lib, fn_name)?);
+            }
+
+            // SAFETY: Probes optional macOS 11+ `MTLBinaryArchive` classes and selectors.
+            let (arch_desc_cls, pso_desc_cls, ns_array_cls, supported) = unsafe {
+                let arch_desc_cls = objc_getClass(c"MTLBinaryArchiveDescriptor".as_ptr());
+                let pso_desc_cls = objc_getClass(c"MTLComputePipelineDescriptor".as_ptr());
+                let ns_array_cls = objc_getClass(c"NSArray".as_ptr());
+                let has_new_arch = responds_to_selector(
+                    self.device,
+                    sel(b"newBinaryArchiveWithDescriptor:error:\0"),
+                );
+                let has_new_pso = responds_to_selector(
+                    self.device,
+                    sel(b"newComputePipelineStateWithDescriptor:options:reflection:error:\0"),
+                );
+                let ok = !arch_desc_cls.is_null()
+                    && !pso_desc_cls.is_null()
+                    && !ns_array_cls.is_null()
+                    && has_new_arch
+                    && has_new_pso;
+                (arch_desc_cls, pso_desc_cls, ns_array_cls, ok)
+            };
+
+            if !supported {
+                let mut out = Vec::with_capacity(fn_names.len());
+                for &fn_name in fn_names {
+                    out.push(self.create_compute_pipeline(lib, fn_name)?);
+                }
+                return Ok((out, false));
+            }
+
+            // SAFETY: Transmutes `objc_msgSend` for binary-archive and pipeline-descriptor calls.
+            let (
+                fn_set_id,
+                fn_new_arch,
+                fn_array_with_obj,
+                fn_new_pso_desc,
+                fn_add_fn,
+                fn_serialize,
+            ) = unsafe {
+                let fn_set_id: unsafe extern "C" fn(Id, Sel, Id) =
+                    std::mem::transmute(objc_msgSend as *const ());
+                let fn_new_arch: unsafe extern "C" fn(Id, Sel, Id, *mut Id) -> Id =
+                    std::mem::transmute(objc_msgSend as *const ());
+                let fn_array_with_obj: unsafe extern "C" fn(Class, Sel, Id) -> Id =
+                    std::mem::transmute(objc_msgSend as *const ());
+                let fn_new_pso_desc: unsafe extern "C" fn(
+                    Id,
+                    Sel,
+                    Id,
+                    usize,
+                    *mut Id,
+                    *mut Id,
+                ) -> Id = std::mem::transmute(objc_msgSend as *const ());
+                let fn_add_fn: unsafe extern "C" fn(Id, Sel, Id, *mut Id) -> i8 =
+                    std::mem::transmute(objc_msgSend as *const ());
+                let fn_serialize: unsafe extern "C" fn(Id, Sel, Id, *mut Id) -> i8 =
+                    std::mem::transmute(objc_msgSend as *const ());
+
+                (
+                    fn_set_id,
+                    fn_new_arch,
+                    fn_array_with_obj,
+                    fn_new_pso_desc,
+                    fn_add_fn,
+                    fn_serialize,
+                )
+            };
+
+            // 1. Try loading an existing archive and strictly verifying hits via
+            //    `MTLPipelineOptionFailOnBinaryArchiveMiss`.
+            if archive_path.is_file()
+                && let Ok(url) = unsafe { file_url_for_path(archive_path) }
+            {
+                let loaded_arch = unsafe {
+                    let allocd = msg_id(arch_desc_cls, sel(b"alloc\0"));
+                    let desc = OwnedId(if allocd.is_null() {
+                        std::ptr::null_mut()
+                    } else {
+                        msg_id(allocd, sel(b"init\0"))
+                    });
+
+                    if !desc.as_raw().is_null() {
+                        fn_set_id(desc.as_raw(), sel(b"setUrl:\0"), url);
+                        let mut err: Id = std::ptr::null_mut();
+                        let arch = fn_new_arch(
+                            self.device,
+                            sel(b"newBinaryArchiveWithDescriptor:error:\0"),
+                            desc.as_raw(),
+                            &mut err,
+                        );
+                        OwnedId(arch)
+                    } else {
+                        OwnedId(std::ptr::null_mut())
+                    }
+                };
+
+                if !loaded_arch.as_raw().is_null() {
+                    let arch_array = unsafe {
+                        fn_array_with_obj(
+                            ns_array_cls,
+                            sel(b"arrayWithObject:\0"),
+                            loaded_arch.as_raw(),
+                        )
+                    };
+
+                    if !arch_array.is_null() {
+                        let mut hit_pipes = Vec::with_capacity(fn_names.len());
+                        let mut all_hit = true;
+
+                        for func in &funcs {
+                            let pso_raw = unsafe {
+                                let allocd = msg_id(pso_desc_cls, sel(b"alloc\0"));
+                                let pso_desc = OwnedId(if allocd.is_null() {
+                                    std::ptr::null_mut()
+                                } else {
+                                    msg_id(allocd, sel(b"init\0"))
+                                });
+
+                                if pso_desc.as_raw().is_null() {
+                                    std::ptr::null_mut()
+                                } else {
+                                    fn_set_id(
+                                        pso_desc.as_raw(),
+                                        sel(b"setComputeFunction:\0"),
+                                        func.as_raw(),
+                                    );
+                                    fn_set_id(
+                                        pso_desc.as_raw(),
+                                        sel(b"setBinaryArchives:\0"),
+                                        arch_array,
+                                    );
+                                    let mut pso_err: Id = std::ptr::null_mut();
+                                    fn_new_pso_desc(
+                                        self.device,
+                                        sel(b"newComputePipelineStateWithDescriptor:options:reflection:error:\0"),
+                                        pso_desc.as_raw(),
+                                        MTL_PIPELINE_OPTION_FAIL_ON_BINARY_ARCHIVE_MISS,
+                                        std::ptr::null_mut(),
+                                        &mut pso_err,
+                                    )
+                                }
+                            };
+
+                            if pso_raw.is_null() {
+                                all_hit = false;
+                                break;
+                            }
+
+                            hit_pipes
+                                .push(unsafe { RawPipeline::from_owned_pso(OwnedId(pso_raw)) });
+                        }
+
+                        if all_hit {
+                            return Ok((hit_pipes, true));
+                        }
+                    }
+                }
+            }
+
+            // 2. Cache miss (or stale/corrupt file): compile pipelines and populate a fresh archive.
+            let fresh_arch = unsafe {
+                let allocd = msg_id(arch_desc_cls, sel(b"alloc\0"));
+                let desc = OwnedId(if allocd.is_null() {
+                    std::ptr::null_mut()
+                } else {
+                    msg_id(allocd, sel(b"init\0"))
+                });
+
+                if !desc.as_raw().is_null() {
+                    let mut err: Id = std::ptr::null_mut();
+                    let arch = fn_new_arch(
+                        self.device,
+                        sel(b"newBinaryArchiveWithDescriptor:error:\0"),
+                        desc.as_raw(),
+                        &mut err,
+                    );
+                    OwnedId(arch)
+                } else {
+                    OwnedId(std::ptr::null_mut())
+                }
+            };
+
+            let mut out = Vec::with_capacity(fn_names.len());
+            let mut added_any = false;
+
+            for (&fn_name, func) in fn_names.iter().zip(funcs.iter()) {
+                let (pso_raw, pso_err) = unsafe {
+                    let allocd = msg_id(pso_desc_cls, sel(b"alloc\0"));
+                    let pso_desc = OwnedId(if allocd.is_null() {
+                        std::ptr::null_mut()
+                    } else {
+                        msg_id(allocd, sel(b"init\0"))
+                    });
+
+                    if pso_desc.as_raw().is_null() {
+                        (std::ptr::null_mut(), std::ptr::null_mut())
+                    } else {
+                        fn_set_id(
+                            pso_desc.as_raw(),
+                            sel(b"setComputeFunction:\0"),
+                            func.as_raw(),
+                        );
+
+                        if !fresh_arch.as_raw().is_null() {
+                            let mut add_err: Id = std::ptr::null_mut();
+                            let added = fn_add_fn(
+                                fresh_arch.as_raw(),
+                                sel(b"addComputePipelineFunctionsWithDescriptor:error:\0"),
+                                pso_desc.as_raw(),
+                                &mut add_err,
+                            );
+                            if added != 0 {
+                                added_any = true;
+                            }
+                        }
+
+                        let mut pso_err: Id = std::ptr::null_mut();
+                        let pso = fn_new_pso_desc(
+                            self.device,
+                            sel(b"newComputePipelineStateWithDescriptor:options:reflection:error:\0"),
+                            pso_desc.as_raw(),
+                            MTL_PIPELINE_OPTION_NONE,
+                            std::ptr::null_mut(),
+                            &mut pso_err,
+                        );
+                        (pso, pso_err)
+                    }
+                };
+
+                if pso_raw.is_null() {
+                    let message = unsafe { nserror_description(pso_err) };
+                    return Err(MetalError::CompileFailed {
+                        kernel: fn_name.into(),
+                        message,
+                    });
+                }
+
+                out.push(unsafe { RawPipeline::from_owned_pso(OwnedId(pso_raw)) });
+            }
+
+            // Best-effort atomic serialization into `archive_path` (temp file + rename).
+            if added_any
+                && !fresh_arch.as_raw().is_null()
+                && let Some(parent) = archive_path.parent()
+                && std::fs::create_dir_all(parent).is_ok()
+            {
+                let seq = TMP_ARCHIVE_SEQ.fetch_add(1, Ordering::Relaxed);
+                let tmp_name = format!(
+                    ".{}.tmp.{}.{seq}",
+                    archive_path
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .unwrap_or("archive"),
+                    std::process::id(),
+                );
+                let tmp_path = parent.join(tmp_name);
+
+                if let Ok(tmp_url) = unsafe { file_url_for_path(&tmp_path) } {
+                    let mut ser_err: Id = std::ptr::null_mut();
+                    let ok = unsafe {
+                        fn_serialize(
+                            fresh_arch.as_raw(),
+                            sel(b"serializeToURL:error:\0"),
+                            tmp_url,
+                            &mut ser_err,
+                        ) != 0
+                    };
+
+                    if ok {
+                        if std::fs::rename(&tmp_path, archive_path).is_err() {
+                            let _ = std::fs::remove_file(&tmp_path);
+                        }
+                    } else {
+                        let _ = std::fs::remove_file(&tmp_path);
+                    }
+                }
+            }
+
+            Ok((out, false))
+        }
+
+        fn lookup_function(&self, lib: &RawLibrary, fn_name: &str) -> Result<OwnedId, MetalError> {
+            // SAFETY: Caller holds an active `AutoreleasePool`.
             let fn_ns = unsafe { nsstring(fn_name)? };
             // SAFETY: `-[MTLLibrary newFunctionWithName:]` takes `(Id, Sel, Id) -> Id`.
             let new_fn: unsafe extern "C" fn(Id, Sel, Id) -> Id =
@@ -467,43 +1228,13 @@ mod apple {
                 });
             }
 
-            let mut pso_err: Id = std::ptr::null_mut();
-            // SAFETY: `-[MTLDevice newComputePipelineStateWithFunction:error:]` takes `(Id, Sel, Id, *mut Id) -> Id`.
-            let new_pso: unsafe extern "C" fn(Id, Sel, Id, *mut Id) -> Id =
-                unsafe { std::mem::transmute(objc_msgSend as *const ()) };
-            let raw = unsafe {
-                new_pso(
-                    self.device,
-                    sel(b"newComputePipelineStateWithFunction:error:\0"),
-                    func,
-                    &mut pso_err,
-                )
-            };
-            unsafe { objc_release(func) };
-            if raw.is_null() {
-                let message = unsafe { nserror_description(pso_err) };
-                return Err(MetalError::CompileFailed {
-                    kernel: fn_name.into(),
-                    message,
-                });
-            }
-
-            // SAFETY: Queries read-only `NSUInteger` properties on `MTLComputePipelineState`.
-            let (max_threads_per_threadgroup, thread_execution_width) = unsafe {
-                (
-                    msg_usize(raw, sel(b"maxTotalThreadsPerThreadgroup\0")),
-                    msg_usize(raw, sel(b"threadExecutionWidth\0")),
-                )
-            };
-            Ok(RawPipeline {
-                raw,
-                max_threads_per_threadgroup,
-                thread_execution_width,
-            })
+            Ok(OwnedId(func))
         }
 
-        pub(crate) fn dispatch_empty_noop(&self) -> Result<(), MetalError> {
+        pub(crate) fn dispatch_empty_noop(&self) -> Result<RawTiming, MetalError> {
             let _pool = AutoreleasePool::push();
+            let t0 = Instant::now();
+
             // SAFETY: `commandBufferWithUnretainedReferences` returns an autoreleased `MTLCommandBuffer`.
             let cmd =
                 unsafe { msg_id(self.queue, sel(b"commandBufferWithUnretainedReferences\0")) };
@@ -512,21 +1243,31 @@ mod apple {
                     message: "failed to allocate MTLCommandBuffer".into(),
                 });
             }
+
             // SAFETY: Commits empty command buffer and blocks until GPU completion.
             let status = unsafe {
                 msg_void(cmd, sel(b"commit\0"));
                 wait_command_buffer_cooperative(cmd);
                 msg_usize(cmd, sel(b"status\0"))
             };
+            let wall_elapsed_us = t0.elapsed().as_micros().min(u64::MAX as u128) as u64;
+
             if status == MTL_COMMAND_BUFFER_STATUS_ERROR {
                 let message = unsafe { nserror_description(msg_id(cmd, sel(b"error\0"))) };
                 return Err(MetalError::ExecutionFailed { message });
             }
-            Ok(())
+
+            let (gpu_start_s, gpu_end_s) = unsafe { query_gpu_timestamps(cmd) };
+
+            Ok(RawTiming {
+                gpu_start_s,
+                gpu_end_s,
+                wall_elapsed_us,
+            })
         }
 
         /// Encode `passes` into a single serial `MTLComputeCommandEncoder` + `MTLCommandBuffer`
-        /// and synchronously wait for completion.
+        /// and synchronously wait for completion, returning hardware GPU and wall-clock timings.
         ///
         /// # Safety
         /// Caller must uphold the shader ABI, buffer bounds, alignment, non-zero grid/threadgroup
@@ -534,8 +1275,10 @@ mod apple {
         pub(crate) unsafe fn encode_and_wait_passes(
             &self,
             passes: &[MetalDispatchSpec<'_>],
-        ) -> Result<(), MetalError> {
+        ) -> Result<RawTiming, MetalError> {
             let _pool = AutoreleasePool::push();
+            let t0 = Instant::now();
+
             // SAFETY: Allocates an autoreleased command buffer within `_pool`.
             let cmd =
                 unsafe { msg_id(self.queue, sel(b"commandBufferWithUnretainedReferences\0")) };
@@ -545,115 +1288,75 @@ mod apple {
                 });
             }
 
-            // SAFETY: Look up `MTLComputeCommandEncoder` selectors and transmute `objc_msgSend`
-            // to each exact non-variadic Objective-C method signature.
-            let (
-                sel_enc,
-                sel_set_pso,
-                sel_set_buf,
-                sel_set_bytes,
-                sel_set_tgmem,
-                sel_disp_threads,
-                sel_disp_groups,
-                sel_end,
-                fn_set_pso,
-                fn_set_buf,
-                fn_set_bytes,
-                fn_set_tgmem,
-                fn_dispatch,
-            ) = unsafe {
-                let fn_set_pso: unsafe extern "C" fn(Id, Sel, Id) =
-                    std::mem::transmute(objc_msgSend as *const ());
-                let fn_set_buf: unsafe extern "C" fn(Id, Sel, Id, usize, usize) =
-                    std::mem::transmute(objc_msgSend as *const ());
-                let fn_set_bytes: unsafe extern "C" fn(Id, Sel, *const c_void, usize, usize) =
-                    std::mem::transmute(objc_msgSend as *const ());
-                let fn_set_tgmem: unsafe extern "C" fn(Id, Sel, usize, usize) =
-                    std::mem::transmute(objc_msgSend as *const ());
-                let fn_dispatch: unsafe extern "C" fn(Id, Sel, MtlSize, MtlSize) =
-                    std::mem::transmute(objc_msgSend as *const ());
-                (
-                    sel(b"computeCommandEncoder\0"),
-                    sel(b"setComputePipelineState:\0"),
-                    sel(b"setBuffer:offset:atIndex:\0"),
-                    sel(b"setBytes:length:atIndex:\0"),
-                    sel(b"setThreadgroupMemoryLength:atIndex:\0"),
-                    sel(b"dispatchThreads:threadsPerThreadgroup:\0"),
-                    sel(b"dispatchThreadgroups:threadsPerThreadgroup:\0"),
-                    sel(b"endEncoding\0"),
-                    fn_set_pso,
-                    fn_set_buf,
-                    fn_set_bytes,
-                    fn_set_tgmem,
-                    fn_dispatch,
-                )
-            };
+            // SAFETY: Caller verified dispatch contracts for all passes.
+            unsafe { encode_passes_into_cmd(cmd, passes)? };
 
-            // Encode all passes into ONE serial `MTLComputeCommandEncoder` (Apple Metal guarantees
-            // sequential memory visibility between consecutive dispatches within a default serial
-            // compute encoder without full encoder-teardown GPU pipeline flushes).
-            let enc = unsafe { msg_id(cmd, sel_enc) };
-            if enc.is_null() {
-                return Err(MetalError::ExecutionFailed {
-                    message: "failed to create MTLComputeCommandEncoder".into(),
-                });
-            }
-
-            let mut last_pso: Id = std::ptr::null_mut();
-            for pass in passes {
-                let pso_raw = pass.pipeline.raw_pipeline().raw;
-                // SAFETY: Caller guarantees valid pipeline, buffer/bytes/threadgroup bindings,
-                // and non-zero dispatch dimensions; `cmd` waits synchronously before returning.
-                unsafe {
-                    if pso_raw != last_pso {
-                        fn_set_pso(enc, sel_set_pso, pso_raw);
-                        last_pso = pso_raw;
-                    }
-                    for b in pass.buffers {
-                        fn_set_buf(
-                            enc,
-                            sel_set_buf,
-                            b.buffer.raw_buffer().raw,
-                            b.offset,
-                            b.index,
-                        );
-                    }
-                    for c in pass.bytes {
-                        fn_set_bytes(
-                            enc,
-                            sel_set_bytes,
-                            c.bytes.as_ptr().cast(),
-                            c.bytes.len(),
-                            c.index,
-                        );
-                    }
-                    for &(idx, len) in pass.threadgroup_mem {
-                        fn_set_tgmem(enc, sel_set_tgmem, len, idx);
-                    }
-                    let disp_sel = if pass.dispatch_by_threadgroups {
-                        sel_disp_groups
-                    } else {
-                        sel_disp_threads
-                    };
-                    fn_dispatch(enc, disp_sel, pass.grid, pass.threadgroup);
-                }
-            }
-
-            // SAFETY: Finalizes encoder, commits command buffer, and waits until GPU completes.
+            // SAFETY: Commits command buffer and waits until GPU completes.
             let status = unsafe {
-                msg_void(enc, sel_end);
                 msg_void(cmd, sel(b"commit\0"));
                 wait_command_buffer_cooperative(cmd);
                 msg_usize(cmd, sel(b"status\0"))
             };
+            let wall_elapsed_us = t0.elapsed().as_micros().min(u64::MAX as u128) as u64;
+
             if status == MTL_COMMAND_BUFFER_STATUS_ERROR {
                 let message = unsafe { nserror_description(msg_id(cmd, sel(b"error\0"))) };
                 return Err(MetalError::ExecutionFailed { message });
             }
-            Ok(())
+
+            let (gpu_start_s, gpu_end_s) = unsafe { query_gpu_timestamps(cmd) };
+
+            Ok(RawTiming {
+                gpu_start_s,
+                gpu_end_s,
+                wall_elapsed_us,
+            })
+        }
+
+        /// Encode `passes` into one retained `MTLCommandBuffer`, commit immediately without
+        /// blocking, and return a [`RawFlight`] completion handle.
+        ///
+        /// Uses `-[MTLCommandQueue commandBuffer]` (retained resource references) so even if a
+        /// caller leaks the returned [`RawFlight`] via `std::mem::forget`, Metal keeps referenced
+        /// buffers and pipelines alive until GPU completion.
+        ///
+        /// # Safety
+        /// Caller must uphold the shader ABI, buffer bounds, alignment, non-zero grid/threadgroup
+        /// dimensions, and exclusive access to written buffers until the returned [`RawFlight`]
+        /// finishes waiting.
+        pub(crate) unsafe fn encode_and_commit_async(
+            &self,
+            passes: &[MetalDispatchSpec<'_>],
+        ) -> Result<RawFlight, MetalError> {
+            let _pool = AutoreleasePool::push();
+            let submitted_at = Instant::now();
+
+            // SAFETY: `-[MTLCommandQueue commandBuffer]` returns an autoreleased `MTLCommandBuffer`
+            // with retained references to bound buffers and pipelines.
+            let cmd = unsafe { msg_id(self.queue, sel(b"commandBuffer\0")) };
+            if cmd.is_null() {
+                return Err(MetalError::ExecutionFailed {
+                    message: "failed to allocate MTLCommandBuffer".into(),
+                });
+            }
+
+            if !passes.is_empty() {
+                // SAFETY: Caller verified dispatch contracts for all passes.
+                unsafe { encode_passes_into_cmd(cmd, passes)? };
+            }
+
+            // SAFETY: Retain `+1` before committing so `cmd` outlives `_pool`.
+            let retained = unsafe { msg_id(cmd, sel(b"retain\0")) };
+            unsafe { msg_void(retained, sel(b"commit\0")) };
+
+            Ok(RawFlight {
+                cmd: retained,
+                submitted_at,
+                waited: false,
+            })
         }
     }
 }
 
 #[cfg(all(target_vendor = "apple", not(miri)))]
-pub(super) use apple::{DeviceInfo, RawDevice, RawPipeline, RawSharedBuffer};
+pub(super) use apple::{DeviceInfo, RawDevice, RawFlight, RawPipeline, RawSharedBuffer, RawTiming};

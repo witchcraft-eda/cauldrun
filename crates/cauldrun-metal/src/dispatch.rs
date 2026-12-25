@@ -1,8 +1,10 @@
-//! Metal compute command-batch dispatch, [`MtlSize`], [`MetalDispatchSpec`], and
+//! Metal compute command-batch dispatch, [`MtlSize`], [`MetalDispatchSpec`],
+//! [`MetalDispatchReceipt`], asynchronous [`MetalFlight`], and
 //! [`cauldrun_core::accelerator::DeviceScheduler`] interactive-lease GPU time-slicing.
 #![deny(unsafe_op_in_unsafe_fn)]
 
 use super::{MetalBufferBinding, MetalBytesBinding, MetalContext, MetalError, MetalPipeline};
+use std::marker::PhantomData;
 
 /// Maximum inline constant payload accepted by `-[MTLComputeCommandEncoder setBytes:length:atIndex:]`.
 const MAX_SET_BYTES_LEN: usize = 4096;
@@ -30,6 +32,7 @@ fn validate_dispatch_pass(
             message: "zero Metal dispatch dimension".into(),
         });
     }
+
     let tg_threads = pass
         .threadgroup
         .width
@@ -46,6 +49,7 @@ fn validate_dispatch_pass(
             ),
         });
     }
+
     for b in pass.buffers {
         if b.index >= MAX_BUFFER_ARG_INDEX {
             return Err(MetalError::InvalidArgument {
@@ -67,6 +71,7 @@ fn validate_dispatch_pass(
             });
         }
     }
+
     for c in pass.bytes {
         if c.index >= MAX_BUFFER_ARG_INDEX {
             return Err(MetalError::InvalidArgument {
@@ -85,6 +90,7 @@ fn validate_dispatch_pass(
             });
         }
     }
+
     let mut total_tg_mem = 0usize;
     for &(idx, len) in pass.threadgroup_mem {
         if idx >= MAX_BUFFER_ARG_INDEX {
@@ -115,6 +121,7 @@ fn validate_dispatch_pass(
             });
         }
     }
+
     Ok(())
 }
 
@@ -152,6 +159,48 @@ impl MtlSize {
     }
 }
 
+/// Hardware GPU and wall-clock timing receipt returned after a Metal command buffer finishes.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct MetalDispatchReceipt {
+    /// Hardware GPU start timestamp in seconds (`MTLCommandBuffer.GPUStartTime`), or `0.0`.
+    pub gpu_start_s: f64,
+    /// Hardware GPU end timestamp in seconds (`MTLCommandBuffer.GPUEndTime`), or `0.0`.
+    pub gpu_end_s: f64,
+    /// Host wall-clock duration from command submission to completion in microseconds.
+    pub wall_elapsed_us: u64,
+}
+
+impl MetalDispatchReceipt {
+    /// Hardware GPU execution duration in seconds, if valid timestamps were reported.
+    #[inline]
+    pub fn gpu_elapsed_s(&self) -> Option<f64> {
+        if self.gpu_start_s > 0.0 && self.gpu_end_s >= self.gpu_start_s {
+            let delta = self.gpu_end_s - self.gpu_start_s;
+            delta.is_finite().then_some(delta)
+        } else {
+            None
+        }
+    }
+
+    /// Hardware GPU execution duration in microseconds, if valid timestamps were reported.
+    #[inline]
+    pub fn gpu_elapsed_us(&self) -> Option<u64> {
+        self.gpu_elapsed_s().map(|s| {
+            let us = (s * 1e6).round();
+            us.clamp(0.0, u64::MAX as f64) as u64
+        })
+    }
+
+    /// Best-available execution duration in microseconds: prefers non-zero hardware GPU
+    /// timestamps and falls back to `wall_elapsed_us` when timestamps are unavailable.
+    #[inline]
+    pub fn effective_elapsed_us(&self) -> u64 {
+        self.gpu_elapsed_us()
+            .filter(|&us| us > 0)
+            .unwrap_or(self.wall_elapsed_us)
+    }
+}
+
 /// One compute pass recorded into a Metal command batch. Raw dispatch requires
 /// the caller to verify the shader contract and exclusive access to outputs.
 ///
@@ -177,17 +226,112 @@ pub struct MetalDispatchSpec<'a> {
     pub grid: MtlSize,
     /// Number of threads along each axis of a single group.
     pub threadgroup: MtlSize,
+    /// If `true`, emit `memoryBarrierWithScope:MTLBarrierScopeBuffers` before dispatching this
+    /// pass inside the current serial compute command encoder.
+    pub memory_barrier: bool,
+}
+
+impl<'a> MetalDispatchSpec<'a> {
+    /// Return a copy of this dispatch spec with an intra-encoder buffer memory barrier enabled.
+    #[inline]
+    pub const fn with_memory_barrier(mut self) -> Self {
+        self.memory_barrier = true;
+        self
+    }
+}
+
+/// RAII handle to an asynchronously committed Metal command buffer.
+///
+/// While a [`MetalFlight`] is live, every pipeline and [`crate::SharedMetalBuffer`] bound to it
+/// remains immutably borrowed for `'a`, preventing concurrent CPU mutation or premature deallocation
+/// while the GPU executes. Dropping a [`MetalFlight`] without calling [`Self::wait`] still waits
+/// for GPU completion before releasing the command buffer, making early returns and unwinds sound.
+///
+/// ```compile_fail
+/// use cauldrun_metal::{MetalBufferBinding, MetalContext, MetalPipeline, SharedMetalBuffer};
+///
+/// fn cannot_mutate_while_in_flight(
+///     ctx: &MetalContext,
+///     pipe: &MetalPipeline,
+///     buf: &mut SharedMetalBuffer,
+/// ) {
+///     let flight = unsafe {
+///         ctx.dispatch_1d_async(pipe, &[MetalBufferBinding::new(0, buf)], &[], 64, 64)
+///     }.unwrap();
+///     // Must fail to compile: `buf` is still borrowed by `flight`.
+///     let _ = buf.as_mut_slice::<f32>(64);
+///     let _ = flight.wait();
+/// }
+/// ```
+pub struct MetalFlight<'a> {
+    #[cfg(all(target_vendor = "apple", not(miri)))]
+    inner: crate::ffi::RawFlight,
+    _borrow: PhantomData<&'a ()>,
+}
+
+impl MetalFlight<'_> {
+    /// Non-blocking check returning `true` once the GPU command buffer has finished executing.
+    #[inline]
+    pub fn is_complete(&self) -> bool {
+        #[cfg(all(target_vendor = "apple", not(miri)))]
+        {
+            self.inner.is_complete()
+        }
+
+        #[cfg(not(all(target_vendor = "apple", not(miri))))]
+        {
+            true
+        }
+    }
+
+    /// Block cooperatively until the GPU command buffer completes and return its timing receipt.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MetalError::ExecutionFailed`] if the GPU command buffer failed during execution,
+    /// or [`MetalError::Unavailable`] on non-Apple targets.
+    pub fn wait(self) -> Result<MetalDispatchReceipt, MetalError> {
+        #[cfg(all(target_vendor = "apple", not(miri)))]
+        {
+            let timing = self.inner.wait()?;
+            Ok(MetalDispatchReceipt {
+                gpu_start_s: timing.gpu_start_s,
+                gpu_end_s: timing.gpu_end_s,
+                wall_elapsed_us: timing.wall_elapsed_us,
+            })
+        }
+
+        #[cfg(not(all(target_vendor = "apple", not(miri))))]
+        {
+            Err(MetalError::Unavailable)
+        }
+    }
+}
+
+#[cfg(not(all(target_vendor = "apple", not(miri))))]
+impl Drop for MetalFlight<'_> {
+    #[inline]
+    fn drop(&mut self) {}
 }
 
 #[cfg(all(target_vendor = "apple", not(miri)))]
 impl MetalContext {
+    fn receipt_from_raw(timing: crate::ffi::RawTiming) -> MetalDispatchReceipt {
+        MetalDispatchReceipt {
+            gpu_start_s: timing.gpu_start_s,
+            gpu_end_s: timing.gpu_end_s,
+            wall_elapsed_us: timing.wall_elapsed_us,
+        }
+    }
+
     /// Submit an empty command buffer and wait for completion (measures raw dispatch floor).
     ///
     /// # Errors
     ///
     /// Returns [`MetalError::ExecutionFailed`] if command buffer submission or completion fails.
     pub fn dispatch_empty_noop(&self) -> Result<(), MetalError> {
-        self.raw_device().dispatch_empty_noop()
+        let _ = self.raw_device().dispatch_empty_noop()?;
+        Ok(())
     }
 
     /// Encode and synchronously execute a sequence of compute passes, automatically honoring
@@ -215,6 +359,33 @@ impl MetalContext {
         let prio = cauldrun_core::accelerator::device_scheduler().priority();
         // SAFETY: The caller upholds the dispatch contract for every pass.
         unsafe { self.execute_batch_with_priority(passes, prio) }
+    }
+
+    /// Encode and synchronously execute a sequence of compute passes, returning a hardware
+    /// GPU + wall-clock [`MetalDispatchReceipt`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MetalError::InvalidArgument`] if pre-dispatch validation fails, or
+    /// [`MetalError::ExecutionFailed`] if GPU submission or execution fails.
+    ///
+    /// # Safety
+    /// Match the shader ABI, buffer bounds, alignment, grid and threadgroup sizes.
+    /// Ensure race-free in-bounds kernel accesses and exclusive access to each
+    /// written buffer (no live CPU slices or concurrent users) until return.
+    pub unsafe fn execute_batch_timed(
+        &self,
+        passes: &[MetalDispatchSpec<'_>],
+    ) -> Result<MetalDispatchReceipt, MetalError> {
+        let prio = cauldrun_core::accelerator::device_scheduler().priority();
+        // SAFETY: The caller upholds the dispatch contract for every pass.
+        unsafe {
+            self.execute_batch_with_arbiter_timed(
+                passes,
+                prio,
+                cauldrun_core::accelerator::device_scheduler(),
+            )
+        }
     }
 
     /// Execute `passes` under explicit [`cauldrun_core::accelerator::JobPriority`] using the global arbiter.
@@ -260,9 +431,35 @@ impl MetalContext {
         priority: cauldrun_core::accelerator::JobPriority,
         arbiter: &dyn cauldrun_core::accelerator::DeviceScheduler,
     ) -> Result<(), MetalError> {
+        // SAFETY: The caller upholds the dispatch contract for every pass.
+        let _ = unsafe { self.execute_batch_with_arbiter_timed(passes, priority, arbiter)? };
+        Ok(())
+    }
+
+    /// Execute `passes` under explicit [`cauldrun_core::accelerator::JobPriority`] and
+    /// [`cauldrun_core::accelerator::DeviceScheduler`], returning aggregated hardware GPU and
+    /// wall-clock timing telemetry.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MetalError::InvalidArgument`] if pre-dispatch validation fails, or
+    /// [`MetalError::ExecutionFailed`] if GPU submission or execution fails.
+    ///
+    /// # Safety
+    /// Match the shader ABI, buffer bounds, alignment, grid and threadgroup sizes.
+    /// Ensure race-free in-bounds kernel accesses and exclusive access to each
+    /// written buffer (no live CPU slices or concurrent users) until return.
+    pub unsafe fn execute_batch_with_arbiter_timed(
+        &self,
+        passes: &[MetalDispatchSpec<'_>],
+        priority: cauldrun_core::accelerator::JobPriority,
+        arbiter: &dyn cauldrun_core::accelerator::DeviceScheduler,
+    ) -> Result<MetalDispatchReceipt, MetalError> {
         if passes.is_empty() {
-            return self.dispatch_empty_noop();
+            let timing = self.raw_device().dispatch_empty_noop()?;
+            return Ok(Self::receipt_from_raw(timing));
         }
+
         let max_tg_mem = self.max_threadgroup_memory_bytes();
         for pass in passes {
             validate_dispatch_pass(pass, max_tg_mem)?;
@@ -270,49 +467,112 @@ impl MetalContext {
 
         if arbiter.slice_budget(priority).is_none() {
             // SAFETY: Caller verified shader ABI, non-zero dimensions, and exclusive output buffers.
-            unsafe { self.raw_device().encode_and_wait_passes(passes)? };
+            let timing = unsafe { self.raw_device().encode_and_wait_passes(passes)? };
             arbiter.record_unchunked();
-            return Ok(());
+            return Ok(Self::receipt_from_raw(timing));
         }
 
         // Active `InteractiveLease` + `JobPriority::Batch`: partition passes adaptively into
-        // `<= 2.0 ms` GPU command buffers with brief cooperative inter-slice pacing.
+        // `<= 2.0 ms` GPU command buffers using hardware GPU timestamps for slice telemetry.
         let mut idx = 0usize;
         let mut est_pass_us = 0u64;
+        let mut agg_gpu_start = 0.0_f64;
+        let mut agg_gpu_end = 0.0_f64;
+        let mut agg_wall_us = 0u64;
+
         while idx < passes.len() {
             let remaining = passes.len() - idx;
             let Some(budget) = arbiter.slice_budget(priority) else {
                 // Lease expired or released mid-batch -> immediately coalesce remaining passes.
                 // SAFETY: Caller verified shader ABI and exclusive output buffers across `passes`.
-                unsafe { self.raw_device().encode_and_wait_passes(&passes[idx..])? };
+                let timing = unsafe { self.raw_device().encode_and_wait_passes(&passes[idx..])? };
+                let receipt = Self::receipt_from_raw(timing);
+                if agg_gpu_start == 0.0 && receipt.gpu_start_s > 0.0 {
+                    agg_gpu_start = receipt.gpu_start_s;
+                }
+                if receipt.gpu_end_s > agg_gpu_end {
+                    agg_gpu_end = receipt.gpu_end_s;
+                }
+                agg_wall_us = agg_wall_us.saturating_add(receipt.wall_elapsed_us);
                 arbiter.record_unchunked();
                 break;
             };
+
             let target_us = ((budget.as_micros() as u64) * 3 / 4).max(250);
             let chunk_len = target_us
                 .checked_div(est_pass_us)
-                .map_or(1, |passes| (passes as usize).clamp(1, remaining));
-            let t0 = std::time::Instant::now();
+                .map_or(1, |count| (count as usize).clamp(1, remaining));
+
             // SAFETY: Caller verified shader ABI and exclusive output buffers across `passes`.
-            unsafe {
+            let timing = unsafe {
                 self.raw_device()
                     .encode_and_wait_passes(&passes[idx..idx + chunk_len])?
             };
-            let elapsed = t0.elapsed();
-            let elapsed_us = elapsed.as_micros().min(u64::MAX as u128) as u64;
+            let receipt = Self::receipt_from_raw(timing);
+
+            if agg_gpu_start == 0.0 && receipt.gpu_start_s > 0.0 {
+                agg_gpu_start = receipt.gpu_start_s;
+            }
+            if receipt.gpu_end_s > agg_gpu_end {
+                agg_gpu_end = receipt.gpu_end_s;
+            }
+            agg_wall_us = agg_wall_us.saturating_add(receipt.wall_elapsed_us);
+
+            // Wire hardware GPU slice duration directly into arbiter telemetry (falling back to
+            // wall clock only when hardware timestamps are zero/unavailable).
+            let elapsed_us = receipt.effective_elapsed_us();
             arbiter.record_slice(elapsed_us);
+
             let per_pass = (elapsed_us / chunk_len as u64).max(1);
             est_pass_us = if est_pass_us == 0 {
                 per_pass
             } else {
                 (est_pass_us + per_pass) / 2
             };
+
             idx += chunk_len;
             if idx < passes.len() {
-                arbiter.pace(priority, elapsed);
+                arbiter.pace(priority, std::time::Duration::from_micros(elapsed_us));
             }
         }
-        Ok(())
+
+        Ok(MetalDispatchReceipt {
+            gpu_start_s: agg_gpu_start,
+            gpu_end_s: agg_gpu_end,
+            wall_elapsed_us: agg_wall_us,
+        })
+    }
+
+    /// Encode and commit a sequence of compute passes asynchronously, returning a [`MetalFlight`]
+    /// handle that keeps all bound pipelines and buffers borrowed until completion.
+    ///
+    /// Enables CPU↔GPU overlap (such as double-buffered CPU `FP64` verification on batch `k` while
+    /// the GPU computes batch `k + 1` over Unified Memory).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MetalError::InvalidArgument`] if pre-dispatch validation fails, or
+    /// [`MetalError::ExecutionFailed`] if command buffer creation or encoding fails.
+    ///
+    /// # Safety
+    /// Match the shader ABI, buffer bounds, alignment, grid and threadgroup sizes.
+    /// Ensure race-free in-bounds kernel accesses and no conflicting concurrent writes across
+    /// overlapping flights until the returned [`MetalFlight`] completes.
+    pub unsafe fn dispatch_batch_async<'a>(
+        &'a self,
+        passes: &[MetalDispatchSpec<'a>],
+    ) -> Result<MetalFlight<'a>, MetalError> {
+        let max_tg_mem = self.max_threadgroup_memory_bytes();
+        for pass in passes {
+            validate_dispatch_pass(pass, max_tg_mem)?;
+        }
+
+        // SAFETY: Caller verified shader ABI, dimensions, and exclusive output access until wait.
+        let inner = unsafe { self.raw_device().encode_and_commit_async(passes)? };
+        Ok(MetalFlight {
+            inner,
+            _borrow: PhantomData,
+        })
     }
 
     /// Convenience 1D single-pass dispatch (`dispatchThreads:threadsPerThreadgroup:`).
@@ -339,6 +599,7 @@ impl MetalContext {
         } else {
             threadgroup_threads.min(pipeline.max_threads_per_threadgroup())
         };
+
         // SAFETY: The caller guarantees valid bindings and exclusive outputs.
         unsafe {
             self.execute_batch(&[MetalDispatchSpec {
@@ -349,8 +610,61 @@ impl MetalContext {
                 dispatch_by_threadgroups: false,
                 grid: MtlSize::new_1d(grid_threads),
                 threadgroup: MtlSize::new_1d(tg.max(1)),
+                memory_barrier: false,
             }])
         }
+    }
+
+    /// Convenience asynchronous 1D single-pass dispatch returning a [`MetalFlight`].
+    ///
+    /// Unlike [`Self::dispatch_batch_async`], the outer `buffers` slice and `bytes` slice may be
+    /// temporary because inline bytes are copied during encoding, while every bound
+    /// [`crate::SharedMetalBuffer`] inside `buffers` remains borrowed for `'a` until the returned
+    /// [`MetalFlight`] completes.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MetalError::InvalidArgument`] if pre-dispatch validation fails, or
+    /// [`MetalError::ExecutionFailed`] if GPU submission fails.
+    ///
+    /// # Safety
+    /// Match the shader ABI, buffer bounds, alignment, grid and threadgroup sizes.
+    /// Ensure race-free in-bounds kernel accesses and exclusive access to written buffers until
+    /// the returned [`MetalFlight`] completes.
+    pub unsafe fn dispatch_1d_async<'a>(
+        &'a self,
+        pipeline: &'a MetalPipeline,
+        buffers: &[MetalBufferBinding<'a>],
+        bytes: &[MetalBytesBinding<'_>],
+        grid_threads: usize,
+        threadgroup_threads: usize,
+    ) -> Result<MetalFlight<'a>, MetalError> {
+        let tg = if threadgroup_threads == 0 {
+            pipeline.recommended_1d_threadgroup(grid_threads)
+        } else {
+            threadgroup_threads.min(pipeline.max_threads_per_threadgroup())
+        };
+
+        let pass = MetalDispatchSpec {
+            pipeline,
+            buffers,
+            bytes,
+            threadgroup_mem: &[],
+            dispatch_by_threadgroups: false,
+            grid: MtlSize::new_1d(grid_threads),
+            threadgroup: MtlSize::new_1d(tg.max(1)),
+            memory_barrier: false,
+        };
+        validate_dispatch_pass(&pass, self.max_threadgroup_memory_bytes())?;
+
+        // SAFETY: Encoding copies all buffer handles, inline bytes, and pipeline pointers into the
+        // committed command buffer before return; `'a` ties `MetalFlight` to `self`, `pipeline`,
+        // and every `SharedMetalBuffer` referenced by `buffers`.
+        let inner = unsafe { self.raw_device().encode_and_commit_async(&[pass])? };
+        Ok(MetalFlight {
+            inner,
+            _borrow: PhantomData,
+        })
     }
 }
 
@@ -379,6 +693,23 @@ impl MetalContext {
         &self,
         _passes: &[MetalDispatchSpec<'_>],
     ) -> Result<(), MetalError> {
+        Err(MetalError::Unavailable)
+    }
+
+    /// Timed batch execution is unavailable on this target.
+    ///
+    /// # Errors
+    ///
+    /// Always returns [`MetalError::Unavailable`].
+    ///
+    /// # Safety
+    /// Match the shader ABI, buffer bounds, alignment, grid and threadgroup sizes.
+    /// Ensure race-free in-bounds kernel accesses and exclusive access to each
+    /// written buffer (no live CPU slices or concurrent users) until return.
+    pub unsafe fn execute_batch_timed(
+        &self,
+        _passes: &[MetalDispatchSpec<'_>],
+    ) -> Result<MetalDispatchReceipt, MetalError> {
         Err(MetalError::Unavailable)
     }
 
@@ -419,6 +750,42 @@ impl MetalContext {
         Err(MetalError::Unavailable)
     }
 
+    /// Timed arbiter-scheduled batch execution is unavailable on this target.
+    ///
+    /// # Errors
+    ///
+    /// Always returns [`MetalError::Unavailable`].
+    ///
+    /// # Safety
+    /// Match the shader ABI, buffer bounds, alignment, grid and threadgroup sizes.
+    /// Ensure race-free in-bounds kernel accesses and exclusive access to each
+    /// written buffer (no live CPU slices or concurrent users) until return.
+    pub unsafe fn execute_batch_with_arbiter_timed(
+        &self,
+        _passes: &[MetalDispatchSpec<'_>],
+        _priority: cauldrun_core::accelerator::JobPriority,
+        _arbiter: &dyn cauldrun_core::accelerator::DeviceScheduler,
+    ) -> Result<MetalDispatchReceipt, MetalError> {
+        Err(MetalError::Unavailable)
+    }
+
+    /// Asynchronous batch dispatch is unavailable on this target.
+    ///
+    /// # Errors
+    ///
+    /// Always returns [`MetalError::Unavailable`].
+    ///
+    /// # Safety
+    /// Match the shader ABI, buffer bounds, alignment, grid and threadgroup sizes.
+    /// Ensure race-free in-bounds kernel accesses and exclusive access to written buffers until
+    /// completion.
+    pub unsafe fn dispatch_batch_async<'a>(
+        &'a self,
+        _passes: &[MetalDispatchSpec<'a>],
+    ) -> Result<MetalFlight<'a>, MetalError> {
+        Err(MetalError::Unavailable)
+    }
+
     /// 1D dispatch is unavailable on this target.
     ///
     /// # Errors
@@ -439,11 +806,52 @@ impl MetalContext {
     ) -> Result<(), MetalError> {
         Err(MetalError::Unavailable)
     }
+
+    /// Asynchronous 1D dispatch is unavailable on this target.
+    ///
+    /// # Errors
+    ///
+    /// Always returns [`MetalError::Unavailable`].
+    ///
+    /// # Safety
+    /// Match the shader ABI, buffer bounds, alignment, grid and threadgroup sizes.
+    /// Ensure race-free in-bounds kernel accesses and exclusive access to written buffers until
+    /// completion.
+    pub unsafe fn dispatch_1d_async<'a>(
+        &'a self,
+        _pipeline: &'a MetalPipeline,
+        _buffers: &[MetalBufferBinding<'a>],
+        _bytes: &[MetalBytesBinding<'_>],
+        _grid_threads: usize,
+        _threadgroup_threads: usize,
+    ) -> Result<MetalFlight<'a>, MetalError> {
+        Err(MetalError::Unavailable)
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn receipt_prefers_hardware_timestamps_and_falls_back_cleanly() {
+        let with_gpu = MetalDispatchReceipt {
+            gpu_start_s: 100.001_000,
+            gpu_end_s: 100.001_250,
+            wall_elapsed_us: 900,
+        };
+        assert_eq!(with_gpu.gpu_elapsed_us(), Some(250));
+        assert_eq!(with_gpu.effective_elapsed_us(), 250);
+
+        let no_gpu = MetalDispatchReceipt {
+            gpu_start_s: 0.0,
+            gpu_end_s: 0.0,
+            wall_elapsed_us: 42,
+        };
+        assert_eq!(no_gpu.gpu_elapsed_s(), None);
+        assert_eq!(no_gpu.gpu_elapsed_us(), None);
+        assert_eq!(no_gpu.effective_elapsed_us(), 42);
+    }
 
     #[test]
     fn execute_batch_validates_set_bytes_tgmem_threadgroup_and_buffer_offsets() {
@@ -487,6 +895,7 @@ kernel void dummy_copy(
                 dispatch_by_threadgroups: false,
                 grid: MtlSize::new_1d(16),
                 threadgroup: MtlSize::new_1d(16),
+                memory_barrier: false,
             }])
         }
         .unwrap_err();
@@ -502,6 +911,7 @@ kernel void dummy_copy(
                 dispatch_by_threadgroups: false,
                 grid: MtlSize::new_1d(16),
                 threadgroup: MtlSize::new_1d(16),
+                memory_barrier: false,
             }])
         }
         .unwrap_err();
@@ -517,6 +927,7 @@ kernel void dummy_copy(
                 dispatch_by_threadgroups: false,
                 grid: MtlSize::new_1d(16),
                 threadgroup: MtlSize::new_1d(16),
+                memory_barrier: false,
             }])
         }
         .unwrap_err();
@@ -532,6 +943,7 @@ kernel void dummy_copy(
                 dispatch_by_threadgroups: false,
                 grid: MtlSize::new_1d(16),
                 threadgroup: MtlSize::new_1d(16),
+                memory_barrier: false,
             }])
         }
         .unwrap_err();
@@ -548,6 +960,7 @@ kernel void dummy_copy(
                 dispatch_by_threadgroups: false,
                 grid: MtlSize::new_1d(16),
                 threadgroup: MtlSize::new_1d(max_tg + 1),
+                memory_barrier: false,
             }])
         }
         .unwrap_err();
@@ -567,6 +980,7 @@ kernel void dummy_copy(
                     height: 32,
                     depth: 2,
                 },
+                memory_barrier: false,
             }])
         }
         .unwrap_err();
@@ -590,6 +1004,7 @@ kernel void dummy_copy(
                     dispatch_by_threadgroups: false,
                     grid: MtlSize::new_1d(16),
                     threadgroup: MtlSize::new_1d(16),
+                    memory_barrier: false,
                 }])
             }
             .unwrap_err();
@@ -609,6 +1024,7 @@ kernel void dummy_copy(
                 dispatch_by_threadgroups: false,
                 grid: MtlSize::new_1d(16),
                 threadgroup: MtlSize::new_1d(16),
+                memory_barrier: false,
             }])
         }
         .unwrap_err();

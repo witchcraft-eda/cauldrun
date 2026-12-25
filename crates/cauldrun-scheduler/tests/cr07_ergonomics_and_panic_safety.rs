@@ -82,23 +82,31 @@ fn fallible_combinators_short_circuit_siblings_and_preserve_canonical_error() {
 
     // 1. `try_for_each_index` cancels in-flight higher-index siblings via `ctx.is_cancelled()`
     //    and `is_ambient_cancelled()` while letting lower indices finish for determinism.
+    let higher_entered = AtomicBool::new(false);
     let sibling_saw_abort = AtomicBool::new(false);
     let err = sched
         .interactive()
         .grain(1)
         .try_for_each_index(32, |i, ctx| -> Result<(), usize> {
             if i == 2 {
+                let wait_start = Instant::now();
+                while !higher_entered.load(Ordering::Acquire)
+                    && wait_start.elapsed() < Duration::from_millis(200)
+                {
+                    thread::yield_now();
+                }
                 return Err(2);
             }
 
             if i > 2 {
+                higher_entered.store(true, Ordering::Release);
                 let t0 = Instant::now();
-                while t0.elapsed() < Duration::from_millis(20) {
+                while t0.elapsed() < Duration::from_millis(200) {
                     if ctx.is_cancelled() && is_ambient_cancelled() {
                         sibling_saw_abort.store(true, Ordering::Release);
                         return Ok(());
                     }
-                    std::hint::spin_loop();
+                    thread::yield_now();
                 }
             }
 

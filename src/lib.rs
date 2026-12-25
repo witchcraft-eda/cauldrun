@@ -42,8 +42,8 @@ pub use cauldrun_scheduler::{
 #[cfg(feature = "metal")]
 pub use cauldrun_metal::{
     DS_FLOAT2_MSL_HEADER, METAL_PAGE_ALIGN, MetalArenaStats, MetalBufferBinding, MetalBytesBinding,
-    MetalContext, MetalDispatchSpec, MetalError, MetalPipeline, MetalPod, MtlSize,
-    SharedBufferLease, SharedMetalArena, SharedMetalBuffer, align_metal_bytes,
+    MetalContext, MetalDispatchReceipt, MetalDispatchSpec, MetalError, MetalFlight, MetalPipeline,
+    MetalPod, MtlSize, SharedBufferLease, SharedMetalArena, SharedMetalBuffer, align_metal_bytes,
     checked_align_metal_bytes, checked_f64_to_ds, ds_to_f64, f64_to_ds,
 };
 

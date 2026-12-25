@@ -1,15 +1,19 @@
-//! Singleton [`MetalContext`], MSL pipeline compilation cache, and [`MetalPipeline`] handles.
+//! Singleton [`MetalContext`], MSL pipeline compilation cache (in-memory and optional on-disk
+//! `MTLBinaryArchive`), precompiled `.metallib` loader, and [`MetalPipeline`] handles.
 #![deny(unsafe_op_in_unsafe_fn)]
 
 use super::{MetalError, MetalPod, SharedMetalBuffer};
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 #[cfg(all(target_vendor = "apple", not(miri)))]
 mod imp {
     use super::*;
     use crate::ffi::{DeviceInfo, RawDevice, RawPipeline};
+    use crate::sha256::Sha256;
     use crate::{allocation_size, metal_disabled_by_env};
     use std::collections::HashMap;
+    use std::sync::atomic::{AtomicU64, Ordering};
     use std::sync::{OnceLock, RwLock};
 
     type PipelineKey = (String, Arc<str>, String, bool);
@@ -42,6 +46,7 @@ mod imp {
         pub fn recommended_1d_threadgroup(&self, total_threads: usize) -> usize {
             let max_tg = self.inner.max_threads_per_threadgroup.clamp(1, 256);
             let simd = self.inner.thread_execution_width.max(32);
+
             if total_threads <= simd {
                 simd.min(max_tg)
             } else if total_threads <= max_tg {
@@ -53,11 +58,26 @@ mod imp {
         }
     }
 
+    impl std::fmt::Debug for MetalPipeline {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.debug_struct("MetalPipeline")
+                .field(
+                    "max_threads_per_threadgroup",
+                    &self.inner.max_threads_per_threadgroup,
+                )
+                .field("thread_execution_width", &self.inner.thread_execution_width)
+                .finish()
+        }
+    }
+
     /// Global singleton Metal device, command queue, and pipeline cache.
     pub struct MetalContext {
         raw: RawDevice,
         info: DeviceInfo,
         pipelines: RwLock<HashMap<PipelineKey, Arc<MetalPipeline>>>,
+        binary_archive_dir: RwLock<Option<PathBuf>>,
+        binary_archive_hits: AtomicU64,
+        binary_archive_misses: AtomicU64,
     }
 
     static METAL_SINGLETON: OnceLock<Option<MetalContext>> = OnceLock::new();
@@ -95,10 +115,17 @@ mod imp {
 
         fn init_device() -> Option<Self> {
             let (raw, info) = RawDevice::system_default()?;
+            let env_cache = std::env::var_os("CAULDRUN_METAL_CACHE_DIR")
+                .filter(|v| !v.is_empty())
+                .map(PathBuf::from);
+
             Some(Self {
                 raw,
                 info,
                 pipelines: RwLock::new(HashMap::new()),
+                binary_archive_dir: RwLock::new(env_cache),
+                binary_archive_hits: AtomicU64::new(0),
+                binary_archive_misses: AtomicU64::new(0),
             })
         }
 
@@ -128,6 +155,64 @@ mod imp {
         #[inline]
         pub(crate) fn max_threadgroup_memory_bytes(&self) -> usize {
             self.info.max_threadgroup_memory_bytes
+        }
+
+        /// Configure (or disable with `None`) the default directory used for persistent on-disk
+        /// `MTLBinaryArchive` pipeline caching.
+        ///
+        /// Defaults to the value of `CAULDRUN_METAL_CACHE_DIR` if set at initialization.
+        pub fn set_binary_archive_cache_dir(&self, dir: Option<PathBuf>) {
+            let mut guard = self
+                .binary_archive_dir
+                .write()
+                .unwrap_or_else(|e| e.into_inner());
+            *guard = dir;
+        }
+
+        /// Return the configured persistent `MTLBinaryArchive` cache directory, if any.
+        pub fn binary_archive_cache_dir(&self) -> Option<PathBuf> {
+            let guard = self
+                .binary_archive_dir
+                .read()
+                .unwrap_or_else(|e| e.into_inner());
+            guard.clone()
+        }
+
+        /// Total number of on-disk `MTLBinaryArchive` hits observed on this context.
+        #[inline]
+        pub fn binary_archive_hits(&self) -> u64 {
+            self.binary_archive_hits.load(Ordering::Relaxed)
+        }
+
+        /// Total number of on-disk `MTLBinaryArchive` misses (cold compiles) on this context.
+        #[inline]
+        pub fn binary_archive_misses(&self) -> u64 {
+            self.binary_archive_misses.load(Ordering::Relaxed)
+        }
+
+        fn binary_archive_path(
+            &self,
+            cache_dir: &Path,
+            msl_source: &str,
+            fn_names: &[&str],
+            fast_math: bool,
+        ) -> PathBuf {
+            let mut sorted: Vec<&str> = fn_names.to_vec();
+            sorted.sort_unstable();
+
+            let mut h = Sha256::new();
+            h.update_len_prefixed(b"cauldrun-metal-binarchive-v1");
+            h.update_len_prefixed(self.info.name.as_bytes());
+            h.update_len_prefixed(self.info.os_build.as_bytes());
+            h.update(&[u8::from(fast_math)]);
+            h.update_len_prefixed(msl_source.as_bytes());
+
+            for name in sorted {
+                h.update_len_prefixed(name.as_bytes());
+            }
+
+            let hex = h.finalize_hex();
+            cache_dir.join(format!("{hex}.metallib.archive"))
         }
 
         /// Allocate a `16 KiB`-page-aligned `MTLResourceStorageModeShared` buffer.
@@ -192,25 +277,9 @@ mod imp {
             msl_source: &str,
             fn_name: &str,
         ) -> Result<Arc<MetalPipeline>, MetalError> {
-            let key = (
-                cache_key.to_owned(),
-                Arc::from(msl_source),
-                fn_name.to_owned(),
-                true,
-            );
-            if let Ok(guard) = self.pipelines.read()
-                && let Some(p) = guard.get(&key)
-            {
-                return Ok(Arc::clone(p));
-            }
-            let lib = self.raw.compile_library(fn_name, msl_source, true)?;
-            let raw_pipe = self.raw.create_compute_pipeline(&lib, fn_name)?;
-            let pipe = Arc::new(MetalPipeline { inner: raw_pipe });
-            if let Ok(mut guard) = self.pipelines.write() {
-                let entry = guard.entry(key).or_insert_with(|| Arc::clone(&pipe));
-                return Ok(Arc::clone(entry));
-            }
-            Ok(pipe)
+            let mut pipes =
+                self.compile_library_kernels_with_options(cache_key, msl_source, &[fn_name], true)?;
+            Ok(pipes.pop().expect("single requested kernel"))
         }
 
         /// Compile (or fetch from cache) multiple kernel entry points from ONE shared MSL library
@@ -233,12 +302,63 @@ mod imp {
         /// source with explicit `MTLCompileOptions.fastMathEnabled` control (`fast_math = false`
         /// preserves strict IEEE-754 rounding required by Knuth/Dekker `ds_float2` transforms).
         ///
+        /// Automatically uses the persistent `MTLBinaryArchive` cache directory configured via
+        /// [`Self::set_binary_archive_cache_dir`] or `CAULDRUN_METAL_CACHE_DIR` when present.
+        ///
         /// # Errors
         ///
         /// Returns [`MetalError::CompileFailed`] or [`MetalError::FunctionNotFound`] if compilation
         /// or kernel lookup fails.
         pub fn compile_library_kernels_with_options(
             &self,
+            cache_prefix: &str,
+            msl_source: &str,
+            fn_names: &[&str],
+            fast_math: bool,
+        ) -> Result<Vec<Arc<MetalPipeline>>, MetalError> {
+            if let Some(dir) = self.binary_archive_cache_dir() {
+                return self.compile_library_kernels_cached(
+                    &dir,
+                    cache_prefix,
+                    msl_source,
+                    fn_names,
+                    fast_math,
+                );
+            }
+
+            self.compile_library_kernels_inner(None, cache_prefix, msl_source, fn_names, fast_math)
+        }
+
+        /// Compile (or fetch from in-memory cache or on-disk `MTLBinaryArchive` under `cache_dir`)
+        /// multiple kernel entry points from ONE shared MSL library source.
+        ///
+        /// Archive files are keyed by a deterministic SHA-256 digest of `(device_name, os_build,
+        /// fast_math, msl_source, sorted fn_names)` and written atomically via temp-file rename.
+        ///
+        /// # Errors
+        ///
+        /// Returns [`MetalError::CompileFailed`] or [`MetalError::FunctionNotFound`] if compilation
+        /// or kernel lookup fails.
+        pub fn compile_library_kernels_cached(
+            &self,
+            cache_dir: &Path,
+            cache_prefix: &str,
+            msl_source: &str,
+            fn_names: &[&str],
+            fast_math: bool,
+        ) -> Result<Vec<Arc<MetalPipeline>>, MetalError> {
+            self.compile_library_kernels_inner(
+                Some(cache_dir),
+                cache_prefix,
+                msl_source,
+                fn_names,
+                fast_math,
+            )
+        }
+
+        fn compile_library_kernels_inner(
+            &self,
+            cache_dir: Option<&Path>,
             cache_prefix: &str,
             msl_source: &str,
             fn_names: &[&str],
@@ -253,9 +373,11 @@ mod imp {
                     fast_math,
                 )
             };
+
             if let Ok(guard) = self.pipelines.read() {
                 let mut cached = Vec::with_capacity(fn_names.len());
                 let mut all_hit = true;
+
                 for &name in fn_names {
                     let key = key_for(name);
                     if let Some(p) = guard.get(&key) {
@@ -265,6 +387,7 @@ mod imp {
                         break;
                     }
                 }
+
                 if all_hit {
                     return Ok(cached);
                 }
@@ -273,6 +396,99 @@ mod imp {
             let lib = self
                 .raw
                 .compile_library(cache_prefix, msl_source, fast_math)?;
+
+            let mut out = Vec::with_capacity(fn_names.len());
+            if let Some(dir) = cache_dir {
+                let archive_path = self.binary_archive_path(dir, msl_source, fn_names, fast_math);
+                let (raw_pipes, hit) =
+                    self.raw
+                        .create_compute_pipelines_cached(&lib, fn_names, &archive_path)?;
+
+                if hit {
+                    self.binary_archive_hits.fetch_add(1, Ordering::Relaxed);
+                } else {
+                    self.binary_archive_misses.fetch_add(1, Ordering::Relaxed);
+                }
+
+                for raw_pipe in raw_pipes {
+                    out.push(Arc::new(MetalPipeline { inner: raw_pipe }));
+                }
+            } else {
+                for &fn_name in fn_names {
+                    let raw_pipe = self.raw.create_compute_pipeline(&lib, fn_name)?;
+                    out.push(Arc::new(MetalPipeline { inner: raw_pipe }));
+                }
+            }
+
+            if let Ok(mut guard) = self.pipelines.write() {
+                for (&fn_name, pipe) in fn_names.iter().zip(out.iter_mut()) {
+                    let key = key_for(fn_name);
+                    let entry = guard.entry(key).or_insert_with(|| Arc::clone(pipe));
+                    *pipe = Arc::clone(entry);
+                }
+            }
+
+            Ok(out)
+        }
+
+        /// Load compute pipelines from a precompiled Apple `.metallib` binary payload.
+        ///
+        /// Loaded pipelines are cached in memory by `(cache_prefix, sha256(metallib_bytes), fn_name)`.
+        ///
+        /// # Errors
+        ///
+        /// Returns [`MetalError::InvalidArgument`] if `metallib_bytes` is empty, or
+        /// [`MetalError::CompileFailed`] / [`MetalError::FunctionNotFound`] if the binary library
+        /// cannot be loaded or an entry point is missing.
+        pub fn load_metallib_bytes(
+            &self,
+            cache_prefix: &str,
+            metallib_bytes: &[u8],
+            fn_names: &[&str],
+        ) -> Result<Vec<Arc<MetalPipeline>>, MetalError> {
+            if metallib_bytes.is_empty() {
+                return Err(MetalError::InvalidArgument {
+                    message: "metallib byte buffer must not be empty".into(),
+                });
+            }
+
+            let mut h = Sha256::new();
+            h.update_len_prefixed(b"cauldrun-metallib-v1");
+            h.update(metallib_bytes);
+            let digest: Arc<str> = Arc::from(h.finalize_hex());
+
+            let key_for = |name: &str| {
+                (
+                    cache_prefix.to_owned(),
+                    Arc::clone(&digest),
+                    name.to_owned(),
+                    true,
+                )
+            };
+
+            if let Ok(guard) = self.pipelines.read() {
+                let mut cached = Vec::with_capacity(fn_names.len());
+                let mut all_hit = true;
+
+                for &name in fn_names {
+                    let key = key_for(name);
+                    if let Some(p) = guard.get(&key) {
+                        cached.push(Arc::clone(p));
+                    } else {
+                        all_hit = false;
+                        break;
+                    }
+                }
+
+                if all_hit {
+                    return Ok(cached);
+                }
+            }
+
+            let lib = self
+                .raw
+                .load_library_from_bytes(cache_prefix, metallib_bytes)?;
+
             let mut out = Vec::with_capacity(fn_names.len());
             for &fn_name in fn_names {
                 let raw_pipe = self.raw.create_compute_pipeline(&lib, fn_name)?;
@@ -286,6 +502,7 @@ mod imp {
                     *pipe = Arc::clone(entry);
                 }
             }
+
             Ok(out)
         }
     }
@@ -296,6 +513,7 @@ mod imp {
     use super::*;
 
     /// Cross-platform fallback stub for [`MetalPipeline`] on non-Apple or Miri targets.
+    #[derive(Debug)]
     pub struct MetalPipeline;
 
     impl MetalPipeline {
@@ -350,6 +568,26 @@ mod imp {
         /// Recommended working-set limit in bytes reported by the device.
         #[inline]
         pub fn recommended_max_working_set_size(&self) -> u64 {
+            0
+        }
+
+        /// No-op on targets without Metal.
+        pub fn set_binary_archive_cache_dir(&self, _dir: Option<PathBuf>) {}
+
+        /// Always returns `None` on targets without Metal.
+        pub fn binary_archive_cache_dir(&self) -> Option<PathBuf> {
+            None
+        }
+
+        /// Always returns `0` on targets without Metal.
+        #[inline]
+        pub fn binary_archive_hits(&self) -> u64 {
+            0
+        }
+
+        /// Always returns `0` on targets without Metal.
+        #[inline]
+        pub fn binary_archive_misses(&self) -> u64 {
             0
         }
 
@@ -425,6 +663,36 @@ mod imp {
             _msl_source: &str,
             _fn_names: &[&str],
             _fast_math: bool,
+        ) -> Result<Vec<Arc<MetalPipeline>>, MetalError> {
+            Err(MetalError::Unavailable)
+        }
+
+        /// Cached library compilation is unavailable on this target.
+        ///
+        /// # Errors
+        ///
+        /// Always returns [`MetalError::Unavailable`].
+        pub fn compile_library_kernels_cached(
+            &self,
+            _cache_dir: &Path,
+            _cache_prefix: &str,
+            _msl_source: &str,
+            _fn_names: &[&str],
+            _fast_math: bool,
+        ) -> Result<Vec<Arc<MetalPipeline>>, MetalError> {
+            Err(MetalError::Unavailable)
+        }
+
+        /// Precompiled `.metallib` loading is unavailable on this target.
+        ///
+        /// # Errors
+        ///
+        /// Always returns [`MetalError::Unavailable`].
+        pub fn load_metallib_bytes(
+            &self,
+            _cache_prefix: &str,
+            _metallib_bytes: &[u8],
+            _fn_names: &[&str],
         ) -> Result<Vec<Arc<MetalPipeline>>, MetalError> {
             Err(MetalError::Unavailable)
         }

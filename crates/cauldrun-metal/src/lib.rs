@@ -15,12 +15,13 @@ mod context;
 mod dispatch;
 pub mod ds;
 mod ffi;
+mod sha256;
 
 pub use arena::{MetalArenaStats, SharedBufferLease, SharedMetalArena};
 pub use buffer::{MetalBufferBinding, MetalBytesBinding, MetalPod, SharedMetalBuffer};
 pub use cauldrun_core::accelerator::metal_disabled_by_env;
 pub use context::{MetalContext, MetalPipeline};
-pub use dispatch::{MetalDispatchSpec, MtlSize};
+pub use dispatch::{MetalDispatchReceipt, MetalDispatchSpec, MetalFlight, MtlSize};
 pub use ds::{DS_FLOAT2_MSL_HEADER, checked_f64_to_ds, ds_to_f64, f64_to_ds};
 
 /// Apple Silicon VM page alignment (`16 KiB`) enforced for all `MTLResourceStorageModeShared` allocations.
@@ -282,6 +283,7 @@ kernel void noop_kernel(device float* out [[buffer(0)]], uint gid [[thread_posit
                 dispatch_by_threadgroups: false,
                 grid: MtlSize::new_1d(0),
                 threadgroup: MtlSize::new_1d(1),
+                memory_barrier: false,
             }])
         };
         assert!(matches!(zero_grid, Err(MetalError::InvalidArgument { .. })));
@@ -296,6 +298,7 @@ kernel void noop_kernel(device float* out [[buffer(0)]], uint gid [[thread_posit
                 dispatch_by_threadgroups: false,
                 grid: MtlSize::new_1d(16),
                 threadgroup: MtlSize::new_1d(pipe.max_threads_per_threadgroup() + 1),
+                memory_barrier: false,
             }])
         };
         assert!(matches!(
@@ -313,6 +316,7 @@ kernel void noop_kernel(device float* out [[buffer(0)]], uint gid [[thread_posit
                 dispatch_by_threadgroups: false,
                 grid: MtlSize::new_1d(1),
                 threadgroup: MtlSize::new_1d(1),
+                memory_barrier: false,
             }])
         };
         assert!(matches!(
@@ -331,6 +335,7 @@ kernel void noop_kernel(device float* out [[buffer(0)]], uint gid [[thread_posit
                 dispatch_by_threadgroups: false,
                 grid: MtlSize::new_1d(1),
                 threadgroup: MtlSize::new_1d(1),
+                memory_barrier: false,
             }])
         };
         assert!(matches!(
@@ -348,6 +353,7 @@ kernel void noop_kernel(device float* out [[buffer(0)]], uint gid [[thread_posit
                 dispatch_by_threadgroups: false,
                 grid: MtlSize::new_1d(1),
                 threadgroup: MtlSize::new_1d(1),
+                memory_barrier: false,
             }])
         };
         assert!(matches!(
@@ -408,6 +414,7 @@ kernel void inc_kernel(device float* data [[buffer(0)]], uint gid [[thread_posit
             dispatch_by_threadgroups: false,
             grid: MtlSize::new_1d(n),
             threadgroup: MtlSize::new_1d(64),
+            memory_barrier: false,
         };
         let passes = [pass, pass, pass, pass];
         let sched = CountingSlicedScheduler {
