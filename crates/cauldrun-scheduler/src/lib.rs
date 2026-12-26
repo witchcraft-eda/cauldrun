@@ -57,7 +57,7 @@ pub use sme2::{Sme2Governor, Sme2Permit, Sme2StatsSnapshot};
 pub use thermal::{ThermalState, detect_thermal_state, parse_linux_thermal_millic};
 pub use topology::{
     HardwareTopology, LocalityDomain, PerfLevel, PerfTierKind, ThreadQos,
-    pin_current_thread_to_cpus, set_current_thread_qos,
+    current_thread_allowed_cpus, pin_current_thread_to_cpus, set_current_thread_qos,
 };
 
 #[cfg(doctest)]

@@ -13,6 +13,10 @@ use std::sync::atomic::{AtomicU64, Ordering};
 )]
 const CACHE_FORMAT_VERSION: &str = "cauldrun-hip-hsaco-v1";
 
+#[cfg_attr(
+    not(any(all(any(target_os = "windows", target_os = "linux"), not(miri)), test)),
+    allow(dead_code)
+)]
 static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 /// Compute a stable SHA-256 cache key over architecture, `hiprtc` version, options, and HIP source.
@@ -59,7 +63,10 @@ pub(crate) fn default_cache_dir() -> Option<PathBuf> {
 }
 
 /// Attempt to load a cached `.hsaco` code object from disk.
-#[cfg_attr(not(any(target_os = "windows", target_os = "linux")), allow(dead_code))]
+#[cfg_attr(
+    not(any(all(any(target_os = "windows", target_os = "linux"), not(miri)), test)),
+    allow(dead_code)
+)]
 pub(crate) fn read_cached_hsaco(cache_dir: &Path, key: &str) -> Option<Vec<u8>> {
     let path = cache_dir.join(format!("{key}.hsaco"));
     let bytes = fs::read(path).ok()?;
@@ -72,7 +79,10 @@ pub(crate) fn read_cached_hsaco(cache_dir: &Path, key: &str) -> Option<Vec<u8>> 
 }
 
 /// Atomically persist a compiled `.hsaco` binary to disk (best-effort; never fails compilation).
-#[cfg_attr(not(any(target_os = "windows", target_os = "linux")), allow(dead_code))]
+#[cfg_attr(
+    not(any(all(any(target_os = "windows", target_os = "linux"), not(miri)), test)),
+    allow(dead_code)
+)]
 pub(crate) fn write_cached_hsaco(cache_dir: &Path, key: &str, hsaco: &[u8]) {
     if hsaco.len() < 64 || &hsaco[..4] != b"\x7fELF" {
         return;

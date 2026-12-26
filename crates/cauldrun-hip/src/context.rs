@@ -4,8 +4,8 @@
 
 use crate::device::{HipDeviceInfo, HipFp64Preference};
 use crate::{
-    Dim3, HipBuffer, HipCacheStats, HipCompileOptions, HipError, HipEvent, HipFlight,
-    HipKernelArgs, HipPipeline, HipPod, PinnedHostBuffer,
+    Dim3, HipBuffer, HipCacheStats, HipCompileOptions, HipError, HipEvent, HipFlight, HipGraph,
+    HipKernelArgs, HipPipeline, HipPod, HipTripleBufferedPipeline, PinnedHostBuffer,
 };
 use std::sync::Arc;
 
@@ -286,6 +286,50 @@ mod imp {
         /// Returns [`HipError::ExecutionFailed`] if `hipEventCreateWithFlags` fails.
         pub fn create_event(&self, timing_enabled: bool) -> Result<HipEvent, HipError> {
             HipEvent::create(&self.syms, self.info.device_id, timing_enabled)
+        }
+
+        /// Return `true` when HIP Graph capture and replay (`hipStreamBeginCapture` /
+        /// `hipGraphInstantiate` / `hipGraphLaunch`) are supported by the loaded HIP runtime.
+        #[inline]
+        pub fn supports_graphs(&self) -> bool {
+            self.syms.supports_graphs()
+        }
+
+        /// Capture asynchronous operations enqueued by `f` onto a dedicated non-blocking capture
+        /// stream (`hipStreamCaptureModeThreadLocal`) into a replayable [`HipGraph`].
+        ///
+        /// Call [`HipGraph::instantiate`] on the returned graph to obtain a [`crate::HipGraphExec`]
+        /// for low-overhead iterative replay.
+        ///
+        /// # Errors
+        ///
+        /// Returns [`HipError::Unavailable`] if HIP Graph capture is unsupported, propagates any
+        /// error from `f`, or returns [`HipError::ExecutionFailed`] if stream creation or capture
+        /// fails.
+        pub fn capture_graph<F>(&self, f: F) -> Result<HipGraph, HipError>
+        where
+            F: FnOnce(&HipFlight) -> Result<(), HipError>,
+        {
+            if !self.syms.supports_graphs() {
+                return Err(HipError::Unavailable);
+            }
+            let capture_flight = self.create_flight()?;
+            capture_flight.capture_graph(f)
+        }
+
+        /// Create a triple-buffered 3-stream (`h2d` / `compute` / `d2h`) pinned-host staging
+        /// pipeline bound to this device.
+        ///
+        /// # Errors
+        ///
+        /// Propagates allocation or stream/event creation errors from
+        /// [`HipTripleBufferedPipeline::new`].
+        pub fn create_triple_buffered_pipeline(
+            &self,
+            input_bytes: usize,
+            output_bytes: usize,
+        ) -> Result<HipTripleBufferedPipeline, HipError> {
+            HipTripleBufferedPipeline::new(self, input_bytes, output_bytes)
         }
 
         /// Compile (or retrieve from memory / SHA-256 disk HSACO cache) a single `extern "C"`
@@ -651,6 +695,37 @@ mod imp {
         ///
         /// Always returns [`HipError::Unavailable`].
         pub fn create_event(&self, _timing_enabled: bool) -> Result<HipEvent, HipError> {
+            Err(HipError::Unavailable)
+        }
+
+        /// Return `false` on targets without HIP.
+        #[inline]
+        pub fn supports_graphs(&self) -> bool {
+            false
+        }
+
+        /// Unavailable on targets without HIP.
+        ///
+        /// # Errors
+        ///
+        /// Always returns [`HipError::Unavailable`].
+        pub fn capture_graph<F>(&self, _f: F) -> Result<HipGraph, HipError>
+        where
+            F: FnOnce(&HipFlight) -> Result<(), HipError>,
+        {
+            Err(HipError::Unavailable)
+        }
+
+        /// Unavailable on targets without HIP.
+        ///
+        /// # Errors
+        ///
+        /// Always returns [`HipError::Unavailable`].
+        pub fn create_triple_buffered_pipeline(
+            &self,
+            _input_bytes: usize,
+            _output_bytes: usize,
+        ) -> Result<HipTripleBufferedPipeline, HipError> {
             Err(HipError::Unavailable)
         }
 

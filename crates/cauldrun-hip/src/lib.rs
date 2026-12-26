@@ -17,6 +17,7 @@ mod device;
 pub mod ds;
 mod ffi;
 mod flight;
+mod graph;
 mod pipeline;
 
 pub use arena::{HipArena, HipArenaStats, HipBufferLease, PinnedBufferLease};
@@ -28,7 +29,8 @@ pub use device::{HipArchFamily, HipDeviceInfo, HipFp64Preference};
 pub use ds::{
     DS_FLOAT2_HIP_HEADER, c64_to_dsc, checked_f64_to_ds, ds_to_f64, dsc_to_c64, f64_to_ds,
 };
-pub use flight::{HipEvent, HipFlight};
+pub use flight::{HipEvent, HipFlight, HipPipelineTelemetry, HipTripleBufferedPipeline};
+pub use graph::{HipGraph, HipGraphExec};
 pub use pipeline::{Dim3, HipCacheStats, HipCompileOptions, HipPipeline};
 
 /// Device/pinned buffer allocation granularity (`256` bytes, matching AMD GPU cacheline & DMA alignment).

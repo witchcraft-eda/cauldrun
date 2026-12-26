@@ -261,13 +261,82 @@ fn intersect_allowed_cpus(requested: &[usize], allowed: &[usize]) -> Vec<usize> 
     out
 }
 
-/// Pin the calling thread to the provided Linux OS logical CPU IDs (typically one NUMA/LLC
+/// Query the logical OS CPU IDs the calling thread is currently permitted to run on.
+///
+/// - On **Linux**, queries `sched_getaffinity(0, ...)`.
+/// - On **Windows**, queries `GetThreadGroupAffinity(GetCurrentThread(), ...)` and returns
+///   `group * (usize::BITS) + bit` logical CPU IDs matching [`LocalityDomain::os_cpu_ids`].
+/// - Returns `None` on macOS, Miri, or unsupported platforms.
+pub fn current_thread_allowed_cpus() -> Option<Vec<usize>> {
+    #[cfg(all(target_os = "linux", not(miri)))]
+    {
+        current_linux_allowed_cpus()
+    }
+
+    #[cfg(all(target_os = "windows", not(miri)))]
+    {
+        current_windows_allowed_cpus()
+    }
+
+    #[cfg(not(any(
+        all(target_os = "linux", not(miri)),
+        all(target_os = "windows", not(miri))
+    )))]
+    {
+        None
+    }
+}
+
+#[cfg(all(target_os = "windows", not(miri)))]
+#[repr(C)]
+struct WinGroupAffinity {
+    mask: usize,
+    group: u16,
+    reserved: [u16; 3],
+}
+
+#[cfg(all(target_os = "windows", not(miri)))]
+fn current_windows_allowed_cpus() -> Option<Vec<usize>> {
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetCurrentThread() -> *mut std::ffi::c_void;
+        fn GetThreadGroupAffinity(
+            h_thread: *mut std::ffi::c_void,
+            group_affinity: *mut WinGroupAffinity,
+        ) -> i32;
+    }
+
+    let mut ga = WinGroupAffinity {
+        mask: 0,
+        group: 0,
+        reserved: [0; 3],
+    };
+    // SAFETY: `GetCurrentThread()` returns a valid pseudo-handle and `ga` matches `GROUP_AFFINITY`.
+    let ok = unsafe { GetThreadGroupAffinity(GetCurrentThread(), &mut ga) };
+    if ok == 0 || ga.mask == 0 {
+        return None;
+    }
+
+    let group_bits = usize::BITS as usize;
+    let base = (ga.group as usize).saturating_mul(group_bits);
+    let mut cpus = Vec::new();
+    let mut bits = ga.mask;
+    while bits != 0 {
+        let bit = bits.trailing_zeros() as usize;
+        cpus.push(base + bit);
+        bits &= bits - 1;
+    }
+    Some(cpus)
+}
+
+/// Pin the calling thread to the provided OS logical CPU IDs (typically one NUMA/LLC
 /// locality domain so the OS keeps thread migration within local L3 cache and local DRAM).
 ///
-/// Intersects `os_cpu_ids` with the thread's current `sched_getaffinity` mask so restricted
-/// cgroup / container cpuset masks are respected without failing or oversubscribing.
-///
-/// Returns `true` if affinity was applied. No-op (`false`) on macOS, non-Linux, or Miri.
+/// - On **Linux**, intersects `os_cpu_ids` with the thread's current `sched_getaffinity` mask so
+///   restricted cgroup / container cpuset masks are respected, then applies `sched_setaffinity`.
+/// - On **Windows**, groups `os_cpu_ids` by Win32 processor group (`cpu_id / usize::BITS`),
+///   respects `GetProcessAffinityMask` in Group 0, and applies `SetThreadGroupAffinity`.
+/// - Returns `true` if affinity was applied. No-op (`false`) on macOS or Miri.
 pub fn pin_current_thread_to_cpus(os_cpu_ids: &[usize]) -> bool {
     #[cfg(all(target_os = "linux", not(miri)))]
     {
@@ -312,7 +381,80 @@ pub fn pin_current_thread_to_cpus(os_cpu_ids: &[usize]) -> bool {
         rc == 0
     }
 
-    #[cfg(not(all(target_os = "linux", not(miri))))]
+    #[cfg(all(target_os = "windows", not(miri)))]
+    {
+        if os_cpu_ids.is_empty() {
+            return false;
+        }
+
+        let group_bits = usize::BITS as usize;
+        let mut group_masks: std::collections::BTreeMap<u16, usize> =
+            std::collections::BTreeMap::new();
+        for &cpu in os_cpu_ids {
+            let Ok(group) = u16::try_from(cpu / group_bits) else {
+                continue;
+            };
+            let bit = cpu % group_bits;
+            *group_masks.entry(group).or_insert(0) |= 1usize << bit;
+        }
+
+        // Select the processor group covering the largest number of requested logical CPUs
+        // (lowest group index on ties); every LLC/CCD domain resides within one group.
+        let Some((target_group, mut mask)) = group_masks
+            .into_iter()
+            .filter(|&(_, m)| m != 0)
+            .max_by(|(ga, ma), (gb, mb)| ma.count_ones().cmp(&mb.count_ones()).then(gb.cmp(ga)))
+        else {
+            return false;
+        };
+
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn GetCurrentProcess() -> *mut std::ffi::c_void;
+            fn GetCurrentThread() -> *mut std::ffi::c_void;
+            fn GetProcessAffinityMask(
+                h_process: *mut std::ffi::c_void,
+                lp_process_affinity_mask: *mut usize,
+                lp_system_affinity_mask: *mut usize,
+            ) -> i32;
+            fn SetThreadGroupAffinity(
+                h_thread: *mut std::ffi::c_void,
+                group_affinity: *const WinGroupAffinity,
+                previous_group_affinity: *mut WinGroupAffinity,
+            ) -> i32;
+        }
+
+        // Respect process-level affinity mask restrictions on Group 0.
+        if target_group == 0 {
+            let mut proc_mask: usize = 0;
+            let mut sys_mask: usize = 0;
+            // SAFETY: Valid pseudo-handle and writable out-pointers.
+            let got = unsafe {
+                GetProcessAffinityMask(GetCurrentProcess(), &mut proc_mask, &mut sys_mask)
+            };
+            if got != 0 && proc_mask != 0 {
+                mask &= proc_mask;
+            }
+        }
+
+        if mask == 0 {
+            return false;
+        }
+
+        let ga = WinGroupAffinity {
+            mask,
+            group: target_group,
+            reserved: [0; 3],
+        };
+        // SAFETY: `GetCurrentThread()` returns a valid pseudo-handle and `ga` matches `GROUP_AFFINITY`.
+        let rc = unsafe { SetThreadGroupAffinity(GetCurrentThread(), &ga, std::ptr::null_mut()) };
+        rc != 0
+    }
+
+    #[cfg(not(any(
+        all(target_os = "linux", not(miri)),
+        all(target_os = "windows", not(miri))
+    )))]
     {
         let _ = os_cpu_ids;
         false
@@ -355,12 +497,21 @@ pub struct HardwareTopology {
 }
 
 static HOST_TOPOLOGY: OnceLock<HardwareTopology> = OnceLock::new();
+static HOST_L3_CACHE_BYTES: OnceLock<usize> = OnceLock::new();
 
 impl HardwareTopology {
     /// Return the lazily cached host [`HardwareTopology`].
     #[inline]
     pub fn detect() -> &'static Self {
         HOST_TOPOLOGY.get_or_init(Self::probe)
+    }
+
+    /// Return the lazily cached host per-domain L3 / last-level cache capacity in bytes
+    /// (for example `96 MiB` = `100_663_296` bytes on AMD Ryzen 7 9800X3D), or `0` if the
+    /// platform does not expose an L3 cache (such as Apple Silicon UMA tiers with L2 only).
+    #[inline]
+    pub fn host_l3_cache_bytes() -> usize {
+        *HOST_L3_CACHE_BYTES.get_or_init(probe_host_l3_cache_bytes)
     }
 
     /// Perform a fresh hardware topology probe (bypassing the global cache).
@@ -636,6 +787,64 @@ impl fmt::Display for HardwareTopology {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(&self.summary_line())
     }
+}
+
+#[cfg(all(
+    any(target_os = "linux", target_os = "windows"),
+    target_arch = "x86_64",
+    not(miri)
+))]
+fn read_x86_brand_string() -> Option<String> {
+    use std::arch::x86_64::__cpuid;
+
+    // `__cpuid` is always available on x86_64; extended leaves 0x8000_0002..=0x8000_0004
+    // encode the 48-byte ASCII processor brand string when `max_ext >= 0x8000_0004`.
+    let max_ext = __cpuid(0x8000_0000).eax;
+    if max_ext < 0x8000_0004 {
+        return None;
+    }
+    let mut raw = [0u8; 48];
+    for (idx, leaf) in [0x8000_0002u32, 0x8000_0003u32, 0x8000_0004u32]
+        .into_iter()
+        .enumerate()
+    {
+        let r = __cpuid(leaf);
+        let base = idx * 16;
+        raw[base..base + 4].copy_from_slice(&r.eax.to_le_bytes());
+        raw[base + 4..base + 8].copy_from_slice(&r.ebx.to_le_bytes());
+        raw[base + 8..base + 12].copy_from_slice(&r.ecx.to_le_bytes());
+        raw[base + 12..base + 16].copy_from_slice(&r.edx.to_le_bytes());
+    }
+    let nul_pos = raw.iter().position(|&b| b == 0).unwrap_or(raw.len());
+    let s = String::from_utf8_lossy(&raw[..nul_pos]).trim().to_string();
+    if s.is_empty() { None } else { Some(s) }
+}
+
+#[cfg(all(
+    any(target_os = "linux", target_os = "windows"),
+    not(target_arch = "x86_64"),
+    not(miri)
+))]
+fn read_x86_brand_string() -> Option<String> {
+    None
+}
+
+fn probe_host_l3_cache_bytes() -> usize {
+    #[cfg(all(target_os = "windows", not(miri)))]
+    {
+        if let Some((_, l3)) = probe_windows_with_l3() {
+            return l3;
+        }
+    }
+    #[cfg(all(target_os = "linux", not(miri)))]
+    {
+        if let Some(l3) =
+            probe_linux_l3_cache_bytes(std::path::Path::new("/sys/devices/system/cpu"))
+        {
+            return l3;
+        }
+    }
+    0
 }
 
 fn probe_fallback() -> HardwareTopology {
@@ -1005,6 +1214,7 @@ struct LinuxCacheInfo {
     l1d_bytes: usize,
     l1i_bytes: usize,
     l2_bytes: usize,
+    l3_bytes: usize,
 }
 
 #[cfg(any(all(target_os = "linux", not(miri)), all(test, not(miri))))]
@@ -1016,6 +1226,7 @@ fn read_linux_cache_info(cpu_dir: &std::path::Path, fallback_cpu: usize) -> Linu
         l1d_bytes: 0,
         l1i_bytes: 0,
         l2_bytes: 0,
+        l3_bytes: 0,
     };
 
     let cache_dir = cpu_dir.join("cache");
@@ -1050,6 +1261,7 @@ fn read_linux_cache_info(cpu_dir: &std::path::Path, fallback_cpu: usize) -> Linu
             (1, "data") => info.l1d_bytes = info.l1d_bytes.max(size_bytes),
             (1, "instruction") => info.l1i_bytes = info.l1i_bytes.max(size_bytes),
             (2, "unified" | "data") => info.l2_bytes = info.l2_bytes.max(size_bytes),
+            (3, "unified" | "data") => info.l3_bytes = info.l3_bytes.max(size_bytes),
             _ => {}
         }
 
@@ -1069,6 +1281,28 @@ fn read_linux_cache_info(cpu_dir: &std::path::Path, fallback_cpu: usize) -> Linu
     }
 
     info
+}
+
+#[cfg(any(all(target_os = "linux", not(miri)), all(test, not(miri))))]
+fn probe_linux_l3_cache_bytes(cpu_root: &std::path::Path) -> Option<usize> {
+    let entries = std::fs::read_dir(cpu_root).ok()?;
+    let mut max_l3 = 0usize;
+    for entry in entries.flatten() {
+        let fname = entry.file_name();
+        let Some(name) = fname.to_str() else { continue };
+        let Some(suffix) = name.strip_prefix("cpu") else {
+            continue;
+        };
+        if suffix.is_empty() || !suffix.bytes().all(|b| b.is_ascii_digit()) {
+            continue;
+        }
+        let Ok(cpu_id) = suffix.parse::<usize>() else {
+            continue;
+        };
+        let cache = read_linux_cache_info(&entry.path(), cpu_id);
+        max_l3 = max_l3.max(cache.l3_bytes);
+    }
+    Some(max_l3)
 }
 
 #[cfg(any(all(target_os = "linux", not(miri)), all(test, not(miri))))]
@@ -1398,6 +1632,24 @@ fn current_linux_allowed_cpus() -> Option<Vec<usize>> {
 }
 
 #[cfg(all(target_os = "linux", not(miri)))]
+fn read_linux_cpu_brand() -> Option<String> {
+    if let Ok(cpuinfo) = std::fs::read_to_string("/proc/cpuinfo") {
+        for line in cpuinfo.lines() {
+            if let Some((key, val)) = line.split_once(':') {
+                let k = key.trim();
+                if k.eq_ignore_ascii_case("model name") || k.eq_ignore_ascii_case("Hardware") {
+                    let v = val.trim();
+                    if !v.is_empty() {
+                        return Some(v.to_string());
+                    }
+                }
+            }
+        }
+    }
+    read_x86_brand_string()
+}
+
+#[cfg(all(target_os = "linux", not(miri)))]
 fn probe_linux() -> Option<HardwareTopology> {
     let available = std::thread::available_parallelism().ok().map(usize::from);
     let allowed = current_linux_allowed_cpus();
@@ -1407,14 +1659,18 @@ fn probe_linux() -> Option<HardwareTopology> {
     let devices_opt = devices_root.exists().then_some(devices_root);
     let arm_caps = probe_linux_arm64_caps();
 
-    probe_linux_from_dirs(
+    let mut topo = probe_linux_from_dirs(
         std::path::Path::new("/sys/devices/system/cpu"),
         node_opt,
         devices_opt,
         allowed.as_deref(),
         available,
         arm_caps,
-    )
+    )?;
+    if let Some(brand) = read_linux_cpu_brand() {
+        topo.cpu_brand = brand;
+    }
+    Some(topo)
 }
 
 /// Parse a raw Windows `GetLogicalProcessorInformationEx(RelationAll, ...)` byte buffer into
@@ -1422,11 +1678,16 @@ fn probe_linux() -> Option<HardwareTopology> {
 /// `RelationNumaNode` / `RelationNumaNodeEx`, and `RelationCache` across processor groups.
 ///
 /// `ptr_width` is `size_of::<usize>()` (`8` on 64-bit Windows, `4` on 32-bit Windows).
+#[cfg(test)]
+fn parse_windows_lpi_ex_bytes(buf: &[u8], ptr_width: usize) -> Option<HardwareTopology> {
+    parse_windows_lpi_ex_with_l3(buf, ptr_width).map(|(topo, _)| topo)
+}
+
 #[cfg_attr(
     not(any(all(target_os = "windows", not(miri)), test)),
     allow(dead_code)
 )]
-fn parse_windows_lpi_ex_bytes(buf: &[u8], ptr_width: usize) -> Option<HardwareTopology> {
+fn parse_windows_lpi_ex_with_l3(buf: &[u8], ptr_width: usize) -> Option<(HardwareTopology, usize)> {
     use std::collections::{BTreeMap, BTreeSet};
 
     const RELATION_PROCESSOR_CORE: u32 = 0;
@@ -1497,6 +1758,7 @@ fn parse_windows_lpi_ex_bytes(buf: &[u8], ptr_width: usize) -> Option<HardwareTo
     let mut cpu_l1i: BTreeMap<usize, usize> = BTreeMap::new();
     let mut cpu_l2: BTreeMap<usize, usize> = BTreeMap::new();
     let mut cpu_llc: BTreeMap<usize, (u8, Vec<usize>)> = BTreeMap::new();
+    let mut max_l3_bytes: usize = 0;
 
     let mut offset = 0usize;
     while offset + 8 <= buf.len() {
@@ -1559,10 +1821,13 @@ fn parse_windows_lpi_ex_bytes(buf: &[u8], ptr_width: usize) -> Option<HardwareTo
                             let e = cpu_l2.entry(cpu).or_insert(0);
                             *e = (*e).max(cache_size);
                         }
+                        (3, CACHE_UNIFIED | CACHE_DATA) => {
+                            max_l3_bytes = max_l3_bytes.max(cache_size);
+                        }
                         _ => {}
                     }
 
-                    if cache_type != CACHE_INSTRUCTION {
+                    if matches!(cache_type, CACHE_UNIFIED | CACHE_DATA) {
                         let update = cpu_llc
                             .get(&cpu)
                             .is_none_or(|(prev_lvl, _)| level >= *prev_lvl);
@@ -1674,19 +1939,22 @@ fn parse_windows_lpi_ex_bytes(buf: &[u8], ptr_width: usize) -> Option<HardwareTo
         });
     }
 
-    Some(HardwareTopology::from_levels_with_domains(
-        "Windows CPU",
-        total_logical,
-        levels,
-        domains,
-        false,
-        false,
-        false,
+    Some((
+        HardwareTopology::from_levels_with_domains(
+            "Windows CPU",
+            total_logical,
+            levels,
+            domains,
+            false,
+            false,
+            false,
+        ),
+        max_l3_bytes,
     ))
 }
 
 #[cfg(all(target_os = "windows", not(miri)))]
-fn probe_windows() -> Option<HardwareTopology> {
+fn probe_windows_with_l3() -> Option<(HardwareTopology, usize)> {
     const RELATION_ALL: u32 = 0xffff;
 
     #[link(name = "kernel32")]
@@ -1714,10 +1982,19 @@ fn probe_windows() -> Option<HardwareTopology> {
         return None;
     }
 
-    parse_windows_lpi_ex_bytes(
+    let (mut topo, l3) = parse_windows_lpi_ex_with_l3(
         &buf[..(len as usize).min(buf.len())],
         std::mem::size_of::<usize>(),
-    )
+    )?;
+    if let Some(brand) = read_x86_brand_string() {
+        topo.cpu_brand = brand;
+    }
+    Some((topo, l3))
+}
+
+#[cfg(all(target_os = "windows", not(miri)))]
+fn probe_windows() -> Option<HardwareTopology> {
+    probe_windows_with_l3().map(|(topo, _)| topo)
 }
 
 #[cfg(test)]
@@ -2237,5 +2514,161 @@ mod tests {
             numa.domains[2].os_cpu_ids.iter().all(|&id| id >= 64),
             "Group 1 CPUs must map to logical IDs >= 64"
         );
+
+        // 3. Synthetic AMD Ryzen 7 9800X3D (Zen 5: 8C/16T, 1 MiB L2/core, 96 MiB L3/CCD).
+        let mut zen5_buf = Vec::new();
+        for c in 0..8u32 {
+            let mask = 0b11u64 << (c * 2);
+            push_core(&mut zen5_buf, 0, mask, 0);
+            push_cache(&mut zen5_buf, 1, 48 * 1024, 2, mask, 0);
+            push_cache(&mut zen5_buf, 1, 32 * 1024, 1, mask, 0);
+            push_cache(&mut zen5_buf, 2, 1024 * 1024, 0, mask, 0);
+        }
+        push_cache(&mut zen5_buf, 3, 96 * 1024 * 1024, 0, 0xffff, 0);
+        push_numa(&mut zen5_buf, 0, 0xffff, 0);
+
+        let (zen5, l3_bytes) =
+            parse_windows_lpi_ex_with_l3(&zen5_buf, 8).expect("windows zen5 9800x3d");
+        assert_eq!(zen5.total_cpus, 16);
+        assert_eq!(zen5.physical_cores, 8);
+        assert_eq!(zen5.fast_cores, 8);
+        assert_eq!(zen5.numa_nodes, 1);
+        assert_eq!(zen5.cache_domains, 1);
+        assert_eq!(zen5.fast_l2_bytes(), 1024 * 1024);
+        assert_eq!(l3_bytes, 96 * 1024 * 1024);
+        assert_eq!(zen5.domains[0].os_cpu_ids, (0..16).collect::<Vec<_>>());
+    }
+
+    #[cfg(not(miri))]
+    #[test]
+    fn linux_zen5_sysfs_probe_extracts_96mib_l3_and_single_ccd_domain() {
+        use std::fs;
+        use std::time::{SystemTime, UNIX_EPOCH};
+
+        let stamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let cpu_root = std::env::temp_dir().join(format!(
+            "cauldrun_zen5_linux_{}_{}",
+            std::process::id(),
+            stamp
+        ));
+        fs::create_dir_all(&cpu_root).unwrap();
+
+        for core in 0..8usize {
+            let t0 = core * 2;
+            let t1 = t0 + 1;
+            for cpu in [t0, t1] {
+                let cdir = cpu_root.join(format!("cpu{cpu}"));
+                let tdir = cdir.join("topology");
+                let l1d = cdir.join("cache/index0");
+                let l1i = cdir.join("cache/index1");
+                let l2 = cdir.join("cache/index2");
+                let l3 = cdir.join("cache/index3");
+                fs::create_dir_all(&tdir).unwrap();
+                fs::create_dir_all(&l1d).unwrap();
+                fs::create_dir_all(&l1i).unwrap();
+                fs::create_dir_all(&l2).unwrap();
+                fs::create_dir_all(&l3).unwrap();
+
+                fs::write(tdir.join("thread_siblings_list"), format!("{t0}-{t1}\n")).unwrap();
+                fs::write(l1d.join("level"), "1\n").unwrap();
+                fs::write(l1d.join("type"), "Data\n").unwrap();
+                fs::write(l1d.join("size"), "48K\n").unwrap();
+                fs::write(l1i.join("level"), "1\n").unwrap();
+                fs::write(l1i.join("type"), "Instruction\n").unwrap();
+                fs::write(l1i.join("size"), "32K\n").unwrap();
+                fs::write(l2.join("level"), "2\n").unwrap();
+                fs::write(l2.join("type"), "Unified\n").unwrap();
+                fs::write(l2.join("size"), "1024K\n").unwrap();
+                fs::write(l3.join("level"), "3\n").unwrap();
+                fs::write(l3.join("type"), "Unified\n").unwrap();
+                fs::write(l3.join("size"), "98304K\n").unwrap();
+                fs::write(l3.join("shared_cpu_list"), "0-15\n").unwrap();
+            }
+        }
+
+        let topo = probe_linux_from_dir(&cpu_root, None).expect("zen5 linux sysfs");
+        let l3 = probe_linux_l3_cache_bytes(&cpu_root).expect("zen5 l3 bytes");
+        assert_eq!(topo.total_cpus, 16);
+        assert_eq!(topo.physical_cores, 8);
+        assert_eq!(topo.fast_cores, 8);
+        assert_eq!(topo.cache_domains, 1);
+        assert_eq!(topo.fast_l2_bytes(), 1024 * 1024);
+        assert_eq!(l3, 96 * 1024 * 1024);
+        assert_eq!(topo.domains[0].os_cpu_ids, (0..16).collect::<Vec<_>>());
+
+        let _ = fs::remove_dir_all(&cpu_root);
+    }
+
+    #[cfg(not(miri))]
+    #[test]
+    fn live_host_topology_l3_qos_and_affinity_pinning() {
+        let topo = HardwareTopology::detect();
+        let l3 = HardwareTopology::host_l3_cache_bytes();
+
+        assert!(!topo.cpu_brand.is_empty());
+        assert!(topo.total_cpus >= topo.physical_cores);
+        assert!(topo.physical_cores >= 1);
+        assert!(!topo.domains.is_empty());
+
+        eprintln!(
+            "[topology] {} | L3={:.1} MiB | domain0_cpus={:?}",
+            topo.summary_line(),
+            l3 as f64 / (1024.0 * 1024.0),
+            topo.domains[0].os_cpu_ids
+        );
+
+        if topo.cpu_brand.contains("9800X3D") {
+            assert_eq!(topo.total_cpus, 16);
+            assert_eq!(topo.physical_cores, 8);
+            assert_eq!(topo.fast_cores, 8);
+            assert_eq!(topo.efficiency_cores, 0);
+            assert_eq!(topo.numa_nodes, 1);
+            assert_eq!(topo.cache_domains, 1);
+            assert_eq!(topo.fast_l2_bytes(), 1024 * 1024);
+            assert_eq!(l3, 96 * 1024 * 1024);
+            assert_eq!(topo.domains[0].physical_cpus, 8);
+            assert_eq!(topo.domains[0].os_cpu_ids.len(), 16);
+        }
+
+        // Exercise QoS (including Windows EcoQoS) and domain affinity pinning on a worker thread
+        // so the test runner thread's own priority/affinity stays unmodified.
+        let dom_cpus = topo.domains[0].os_cpu_ids.clone();
+        std::thread::spawn(move || {
+            for qos in [
+                ThreadQos::UserInteractive,
+                ThreadQos::UserInitiated,
+                ThreadQos::Default,
+                ThreadQos::Utility,
+                ThreadQos::Background,
+            ] {
+                set_current_thread_qos(qos);
+            }
+            set_current_thread_qos(ThreadQos::UserInitiated);
+
+            #[cfg(any(target_os = "windows", target_os = "linux"))]
+            if !dom_cpus.is_empty() {
+                assert!(
+                    pin_current_thread_to_cpus(&dom_cpus),
+                    "domain affinity pinning must succeed on live Windows/Linux"
+                );
+                let after_dom = current_thread_allowed_cpus().expect("current_thread_allowed_cpus");
+                assert!(!after_dom.is_empty());
+
+                // Pin strictly to the first SMT core pair (up to 2 CPUs) and verify OS applied it.
+                let subset: Vec<usize> = dom_cpus.iter().copied().take(2).collect();
+                assert!(
+                    pin_current_thread_to_cpus(&subset),
+                    "subset affinity pinning must succeed"
+                );
+                let after_sub =
+                    current_thread_allowed_cpus().expect("current_thread_allowed_cpus subset");
+                assert_eq!(after_sub, subset);
+            }
+        })
+        .join()
+        .expect("topology worker thread must not panic");
     }
 }
