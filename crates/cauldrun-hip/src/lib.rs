@@ -33,6 +33,7 @@ pub use pipeline::{Dim3, HipCacheStats, HipCompileOptions, HipPipeline};
 pub const HIP_BUFFER_ALIGN: usize = 256;
 
 /// Errors returned by the dynamic-FFI AMD HIP compute runtime.
+#[non_exhaustive]
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum HipError {
     /// AMD HIP or `hiprtc` is unavailable on this host/target or disabled via `CAULDRUN_DISABLE_HIP=1`.

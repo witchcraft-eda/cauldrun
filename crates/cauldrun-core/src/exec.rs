@@ -503,6 +503,230 @@ impl<'a> Executor<'a> {
     }
 }
 
+/// Configuration for thread-count-invariant fixed-arity binary tree reductions.
+///
+/// Partitions `0..len` into fixed leaves of size [`Self::leaf_size`] and reduces the leaf
+/// accumulators along a canonical balanced binary tree (`left = count / 2`, `right = count - left`)
+/// whose shape depends **solely** on `(len, leaf_size)` — never on active worker count or
+/// work-stealing schedule. This guarantees bit-identical IEEE-754 floating-point outputs across
+/// `1`, `2`, `4`, `8`, and `auto` lanes while providing $O(\log_2 M)$ pairwise rounding error.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DeterministicFold {
+    leaf_size: usize,
+}
+
+impl Default for DeterministicFold {
+    #[inline]
+    fn default() -> Self {
+        Self::new(Self::DEFAULT_LEAF_SIZE)
+    }
+}
+
+impl DeterministicFold {
+    /// Default leaf size (`64` items) balancing cache locality with parallel tree width.
+    pub const DEFAULT_LEAF_SIZE: usize = 64;
+
+    /// Construct a deterministic fold with the given fixed leaf size (`>= 1`).
+    #[inline]
+    pub const fn new(leaf_size: usize) -> Self {
+        Self {
+            leaf_size: if leaf_size == 0 { 1 } else { leaf_size },
+        }
+    }
+
+    /// Configured fixed leaf size (`>= 1`).
+    #[inline]
+    pub const fn leaf_size(self) -> usize {
+        self.leaf_size
+    }
+
+    /// Number of fixed leaves covering `len` items (`0` when `len == 0`).
+    #[inline]
+    pub const fn leaf_count(self, len: usize) -> usize {
+        len.div_ceil(self.leaf_size)
+    }
+
+    /// Reduce pre-computed leaf accumulators in canonical balanced binary tree order
+    /// (`left = count / 2`, `right = count - left`), returning `identity()` if `leaves` is empty.
+    #[cfg(feature = "alloc")]
+    pub fn reduce_leaves<T, Id, Comb>(self, leaves: Vec<T>, identity: Id, combine: Comb) -> T
+    where
+        Id: Fn() -> T,
+        Comb: Fn(T, T) -> T,
+    {
+        fn reduce_iter<T, Comb>(
+            iter: &mut alloc::vec::IntoIter<T>,
+            count: usize,
+            combine: &Comb,
+        ) -> T
+        where
+            Comb: Fn(T, T) -> T,
+        {
+            debug_assert!(count >= 1);
+            if count == 1 {
+                return iter.next().expect("canonical tree leaf present");
+            }
+
+            let left_count = count / 2;
+            let right_count = count - left_count;
+            let left = reduce_iter(iter, left_count, combine);
+            let right = reduce_iter(iter, right_count, combine);
+            combine(left, right)
+        }
+
+        let count = leaves.len();
+        if count == 0 {
+            return identity();
+        }
+
+        let mut iter = leaves.into_iter();
+        reduce_iter(&mut iter, count, &combine)
+    }
+
+    /// Evaluate and reduce `0..n` along the canonical fixed-arity binary tree using `exec` and
+    /// `stack`, with zero heap allocation and bit-identical results across any lane count.
+    pub fn reduce_index<T, Id, Fold, Comb>(
+        self,
+        exec: Executor<'_>,
+        stack: &mut MemStack,
+        n: usize,
+        identity: Id,
+        fold: Fold,
+        combine: Comb,
+    ) -> T
+    where
+        T: Send,
+        Id: Fn() -> T + Sync,
+        Fold: Fn(T, usize, &mut MemStack) -> T + Sync,
+        Comb: Fn(T, T) -> T + Sync,
+    {
+        #[allow(clippy::too_many_arguments)]
+        fn eval_tree<T, Id, Fold, Comb>(
+            exec: Executor<'_>,
+            stack: &mut MemStack,
+            leaf_start: usize,
+            leaf_count: usize,
+            leaf_size: usize,
+            total_len: usize,
+            identity: &Id,
+            fold: &Fold,
+            combine: &Comb,
+        ) -> T
+        where
+            T: Send,
+            Id: Fn() -> T + Sync,
+            Fold: Fn(T, usize, &mut MemStack) -> T + Sync,
+            Comb: Fn(T, T) -> T + Sync,
+        {
+            debug_assert!(leaf_count >= 1);
+
+            if leaf_count == 1 {
+                let start = leaf_start * leaf_size;
+                let end = (start + leaf_size).min(total_len);
+                let mut acc = identity();
+
+                for i in start..end {
+                    acc = fold(acc, i, stack);
+                }
+
+                return acc;
+            }
+
+            let left_count = leaf_count / 2;
+            let right_count = leaf_count - left_count;
+            let right_start = leaf_start + left_count;
+
+            if exec.lanes() <= 1 {
+                let left = eval_tree(
+                    exec, stack, leaf_start, left_count, leaf_size, total_len, identity, fold,
+                    combine,
+                );
+                let right = eval_tree(
+                    exec,
+                    stack,
+                    right_start,
+                    right_count,
+                    leaf_size,
+                    total_len,
+                    identity,
+                    fold,
+                    combine,
+                );
+                return combine(left, right);
+            }
+
+            let (left, right) = exec.join(
+                stack,
+                |sub_exec, sub_stack| {
+                    eval_tree(
+                        sub_exec, sub_stack, leaf_start, left_count, leaf_size, total_len,
+                        identity, fold, combine,
+                    )
+                },
+                |sub_exec, sub_stack| {
+                    eval_tree(
+                        sub_exec,
+                        sub_stack,
+                        right_start,
+                        right_count,
+                        leaf_size,
+                        total_len,
+                        identity,
+                        fold,
+                        combine,
+                    )
+                },
+            );
+
+            combine(left, right)
+        }
+
+        if n == 0 {
+            return identity();
+        }
+
+        let leaves = self.leaf_count(n);
+        eval_tree(
+            exec,
+            stack,
+            0,
+            leaves,
+            self.leaf_size,
+            n,
+            &identity,
+            &fold,
+            &combine,
+        )
+    }
+
+    /// Evaluate and reduce `slice` along the canonical fixed-arity binary tree using `exec`.
+    pub fn reduce_slice<Item, T, Id, Fold, Comb>(
+        self,
+        exec: Executor<'_>,
+        stack: &mut MemStack,
+        slice: &[Item],
+        identity: Id,
+        fold: Fold,
+        combine: Comb,
+    ) -> T
+    where
+        Item: Sync,
+        T: Send,
+        Id: Fn() -> T + Sync,
+        Fold: Fn(T, &Item, &mut MemStack) -> T + Sync,
+        Comb: Fn(T, T) -> T + Sync,
+    {
+        self.reduce_index(
+            exec,
+            stack,
+            slice.len(),
+            identity,
+            |acc, i, s| fold(acc, &slice[i], s),
+            combine,
+        )
+    }
+}
+
 /// Serial replay [`ParallelBackend`] executing on the calling thread in exact partition order.
 ///
 /// Mirrors the lane-budget subdivision (`fission`, `fission_for_each`, `join`) and
@@ -973,5 +1197,50 @@ mod tests {
 
         assert_eq!(err, 3);
         assert_eq!(visited.load(Ordering::Relaxed), 4);
+    }
+
+    #[test]
+    fn deterministic_fold_is_bit_identical_across_seq_and_lane_counts() {
+        let values: Vec<f64> = (0..1027)
+            .map(|i| {
+                let x = (i as f64) * 0.371_293_41 - 190.5;
+                let sign = if i % 2 == 0 { 1.0 } else { -1.0 };
+                sign * (1.0e8 + x * x * 1.0e-3) + (i as f64 + 1.0).recip()
+            })
+            .collect();
+
+        let fold_cfg = DeterministicFold::new(17);
+        let per_lane = StackReq::new_aligned::<f64>(8, LANE_ALIGN);
+
+        let mut seq_buf = MemBuffer::new(per_lane);
+        let seq_val = fold_cfg.reduce_slice(
+            Executor::Seq,
+            MemStack::new(&mut seq_buf),
+            &values,
+            || 0.0_f64,
+            |acc, &v, _| acc + v,
+            |a, b| a + b,
+        );
+
+        for lanes in [1usize, 2, 3, 4, 8] {
+            let det = DeterministicBackend::new(lanes);
+            let exec = det.executor();
+            let mut buf = MemBuffer::new(exec.fission_scratch_req(per_lane));
+
+            let got = fold_cfg.reduce_slice(
+                exec,
+                MemStack::new(&mut buf),
+                &values,
+                || 0.0_f64,
+                |acc, &v, _| acc + v,
+                |a, b| a + b,
+            );
+
+            assert_eq!(
+                got.to_bits(),
+                seq_val.to_bits(),
+                "DeterministicFold mismatch at lanes={lanes}: got={got:.17e} seq={seq_val:.17e}"
+            );
+        }
     }
 }

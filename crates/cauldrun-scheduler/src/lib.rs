@@ -17,9 +17,9 @@ pub use arbiter::{
     InteractiveLeaseGuard,
 };
 pub use cauldrun_core::{
-    CoprocessorThresholds, DeterministicBackend, Executor, Fission, KernelPreference, LANE_ALIGN,
-    MatrixUnitGovernor, MatrixUnitLease, MemBuffer, MemStack, ParallelBackend, StackReq,
-    fission_scratch_req_for_lanes,
+    CoprocessorThresholds, DeterministicBackend, DeterministicFold, Executor, Fission,
+    KernelPreference, LANE_ALIGN, MatrixUnitGovernor, MatrixUnitLease, MemBuffer, MemStack,
+    ParallelBackend, StackReq, fission_scratch_req_for_lanes,
 };
 pub use policy::SchedulerPolicy;
 pub use pool::{ThreadPool, recommended_performance_lanes};

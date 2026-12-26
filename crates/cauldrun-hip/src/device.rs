@@ -178,6 +178,10 @@ impl HipDeviceInfo {
 
     /// Compute a ranking score used to pick the default compute GPU when multiple HIP devices
     /// are present (strictly prefers discrete GPUs over integrated APUs, then compute capacity).
+    #[cfg_attr(
+        not(any(all(any(target_os = "windows", target_os = "linux"), not(miri)), test)),
+        allow(dead_code)
+    )]
     pub(crate) fn selection_score(&self) -> (u8, u8, u64, u64) {
         let discrete = u8::from(!self.integrated);
         let family_rank = match self.arch_family() {

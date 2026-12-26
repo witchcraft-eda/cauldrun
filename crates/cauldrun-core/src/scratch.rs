@@ -12,6 +12,7 @@ use dyn_stack::{MemStack, StackReq};
 pub const LANE_ALIGN: usize = 128;
 
 /// Error returned when a fixed or growable [`Scratch`] buffer cannot satisfy a [`StackReq`].
+#[non_exhaustive]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum ScratchError {
     /// Fixed or growable scratch buffer could not satisfy the required layout.

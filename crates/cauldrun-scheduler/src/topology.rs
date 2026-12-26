@@ -15,6 +15,7 @@ use std::fmt;
 use std::sync::OnceLock;
 
 /// Performance tier classification for a CPU cluster.
+#[non_exhaustive]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum PerfTierKind {
     /// Highest-IPC / highest-clock tier (e.g. Apple M6 `Super` cores, `perflevel0`).
@@ -110,6 +111,7 @@ pub struct PerfLevel {
 }
 
 /// Thread Quality-of-Service class hint for worker threads.
+#[non_exhaustive]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ThreadQos {
     /// Interactive low-latency foreground UI solve (`QOS_CLASS_USER_INTERACTIVE`).

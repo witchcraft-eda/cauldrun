@@ -79,6 +79,10 @@ name = "metal_compute"
 required-features = ["metal"]
 
 [[example]]
+name = "metal_flight"
+required-features = ["metal"]
+
+[[example]]
 name = "hip_compute"
 required-features = ["hip"]
 

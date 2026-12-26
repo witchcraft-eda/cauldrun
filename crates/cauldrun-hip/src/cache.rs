@@ -6,11 +6,19 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
+#[cfg_attr(
+    not(any(all(any(target_os = "windows", target_os = "linux"), not(miri)), test)),
+    allow(dead_code)
+)]
 const CACHE_FORMAT_VERSION: &str = "cauldrun-hip-hsaco-v1";
 
 static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 /// Pure-Rust FIPS 180-4 SHA-256 digest (zero external crate dependencies).
+#[cfg_attr(
+    not(any(all(any(target_os = "windows", target_os = "linux"), not(miri)), test)),
+    allow(dead_code)
+)]
 pub(crate) struct Sha256 {
     state: [u32; 8],
     buf: [u8; 64],
@@ -18,6 +26,10 @@ pub(crate) struct Sha256 {
     total_bytes: u64,
 }
 
+#[cfg_attr(
+    not(any(all(any(target_os = "windows", target_os = "linux"), not(miri)), test)),
+    allow(dead_code)
+)]
 const K: [u32; 64] = [
     0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
     0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
@@ -29,6 +41,10 @@ const K: [u32; 64] = [
     0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
 ];
 
+#[cfg_attr(
+    not(any(all(any(target_os = "windows", target_os = "linux"), not(miri)), test)),
+    allow(dead_code)
+)]
 impl Sha256 {
     pub(crate) fn new() -> Self {
         Self {
@@ -144,6 +160,10 @@ impl Sha256 {
 }
 
 /// Format a 32-byte SHA-256 digest as a 64-character lowercase hexadecimal string.
+#[cfg_attr(
+    not(any(all(any(target_os = "windows", target_os = "linux"), not(miri)), test)),
+    allow(dead_code)
+)]
 pub(crate) fn hex_digest(digest: &[u8; 32]) -> String {
     const HEX: &[u8; 16] = b"0123456789abcdef";
     let mut s = String::with_capacity(64);
@@ -155,6 +175,10 @@ pub(crate) fn hex_digest(digest: &[u8; 32]) -> String {
 }
 
 /// Compute a stable SHA-256 cache key over architecture, `hiprtc` version, options, and HIP source.
+#[cfg_attr(
+    not(any(all(any(target_os = "windows", target_os = "linux"), not(miri)), test)),
+    allow(dead_code)
+)]
 pub(crate) fn hsaco_cache_key(
     arch: &str,
     hiprtc_version: (i32, i32),
@@ -178,6 +202,10 @@ pub(crate) fn hsaco_cache_key(
 }
 
 /// Resolve the on-disk HSACO cache directory (`CAULDRUN_HIP_CACHE_DIR` or platform temp cache).
+#[cfg_attr(
+    not(all(any(target_os = "windows", target_os = "linux"), not(miri))),
+    allow(dead_code)
+)]
 pub(crate) fn default_cache_dir() -> Option<PathBuf> {
     if let Ok(explicit) = std::env::var("CAULDRUN_HIP_CACHE_DIR") {
         let trimmed = explicit.trim();

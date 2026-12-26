@@ -39,6 +39,7 @@ pub const DEFAULT_METAL_SLICE_BUDGET_US: u64 = 2_000;
 pub const DEFAULT_METAL_SLICE_PACE_US: u64 = 150;
 
 /// Operating mode of the machine-wide [`HardwareArbiter`].
+#[non_exhaustive]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ArbiterMode {
     /// At least one active [`InteractiveLease`] is held: reserve Super cores, `>= 1` SME2 permit,

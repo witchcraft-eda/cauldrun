@@ -16,9 +16,10 @@ pub use cauldrun_metal as metal;
 pub use cauldrun_hip as hip;
 
 pub use cauldrun_core::{
-    Cancelled, CoprocessorThresholds, DeterministicBackend, DeviceScheduler, Executor, Fission,
-    JobPriority, KernelPreference, LANE_ALIGN, MatrixUnitGovernor, MatrixUnitLease, MemBuffer,
-    MemStack, ParallelBackend, Scratch, ScratchError, StackReq, fission_scratch_req_for_lanes,
+    Cancelled, CoprocessorThresholds, DeterministicBackend, DeterministicFold, DeviceScheduler,
+    Executor, Fission, JobPriority, KernelPreference, LANE_ALIGN, MatrixUnitGovernor,
+    MatrixUnitLease, MemBuffer, MemStack, ParallelBackend, Scratch, ScratchError, StackReq,
+    fission_scratch_req_for_lanes,
 };
 
 #[cfg(feature = "std")]

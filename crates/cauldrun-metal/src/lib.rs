@@ -28,6 +28,7 @@ pub use ds::{DS_FLOAT2_MSL_HEADER, checked_f64_to_ds, ds_to_f64, f64_to_ds};
 pub const METAL_PAGE_ALIGN: usize = 16_384;
 
 /// Errors returned by the pure-Rust Metal compute runtime.
+#[non_exhaustive]
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum MetalError {
     /// Metal is unavailable on this target/host or disabled via `CAULDRUN_DISABLE_METAL=1`.

@@ -1401,6 +1401,204 @@ impl<'s> Dispatch<'s, NoCancel> {
         )
     }
 
+    /// Thread-count-invariant deterministic fixed-arity binary tree reduction across `0..n`.
+    ///
+    /// Partitions `0..n` into fixed leaves of size `leaf_size` (`>= 1`), evaluates every leaf
+    /// sequentially in ascending index order from `identity()`, and combines leaf accumulators
+    /// along the canonical balanced binary tree (`left = count / 2`, `right = count - left`)
+    /// defined by [`cauldrun_core::DeterministicFold`].
+    ///
+    /// Because the reduction tree depends solely on `(n, leaf_size)` and never on active worker
+    /// count or work-stealing schedule, IEEE-754 floating-point results are bit-for-bit identical
+    /// across `1`, `2`, `4`, `8`, `auto` lanes, and [`cauldrun_core::DeterministicFold::reduce_index`],
+    /// with $O(\log_2 M)$ pairwise rounding drift instead of linear $O(M)$ accumulation error.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Cancelled`] if the active [`CancelToken`] triggers before reduction finishes.
+    pub fn reduce_deterministic_index<T, Id, Fold, Comb>(
+        self,
+        n: usize,
+        leaf_size: usize,
+        identity: Id,
+        fold: Fold,
+        combine: Comb,
+    ) -> Result<T, Cancelled>
+    where
+        T: Send,
+        Id: Fn() -> T + Sync,
+        Fold: Fn(T, usize, &mut TaskContext<'_>) -> T + Sync,
+        Comb: Fn(T, T) -> T,
+    {
+        let effective_cancel = self.effective_cancel();
+        if effective_cancel.is_cancelled() {
+            self.scheduler
+                .core
+                .stats
+                .cancelled_jobs
+                .fetch_add(1, Ordering::Relaxed);
+            return Err(Cancelled);
+        }
+
+        let fold_cfg = cauldrun_core::DeterministicFold::new(leaf_size);
+        if n == 0 {
+            return Ok(identity());
+        }
+
+        let step = fold_cfg.leaf_size();
+        let num_leaves = fold_cfg.leaf_count(n);
+        let opts = self.resolve_opts(num_leaves);
+        let timer = AutoTuneTimer::start(self.scheduler, self.auto_tune_site, num_leaves);
+
+        if num_leaves <= 1 || self.scheduler.should_run_lanes_serially(num_leaves, &opts) {
+            let min_bytes = if is_in_parallel_scope() && opts.scratch_req.size_bytes() == 0 {
+                0
+            } else {
+                self.scheduler.core.policy.worker_arena_bytes
+            };
+
+            #[allow(clippy::too_many_arguments)]
+            fn eval_serial_tree<T, Id, Fold, Comb>(
+                core: &super::worker::SchedulerCore,
+                arena: &mut cauldrun_core::MemBuffer,
+                cancel: &CancelToken,
+                leaf_start: usize,
+                leaf_count: usize,
+                step: usize,
+                n: usize,
+                identity: &Id,
+                fold: &Fold,
+                combine: &Comb,
+            ) -> Result<T, Cancelled>
+            where
+                Id: Fn() -> T,
+                Fold: Fn(T, usize, &mut TaskContext<'_>) -> T,
+                Comb: Fn(T, T) -> T,
+            {
+                if leaf_count == 1 {
+                    if cancel.is_cancelled() {
+                        core.stats.cancelled_jobs.fetch_add(1, Ordering::Relaxed);
+                        return Err(Cancelled);
+                    }
+
+                    let start = leaf_start * step;
+                    let end = (start + step).min(n);
+                    let mut acc = identity();
+
+                    for i in start..end {
+                        if cancel.is_cancelled() {
+                            core.stats.cancelled_jobs.fetch_add(1, Ordering::Relaxed);
+                            return Err(Cancelled);
+                        }
+
+                        let mut ctx = TaskContext {
+                            stack: MemStack::new(arena),
+                            lane_id: 0,
+                            is_fast_core: true,
+                            cancel,
+                        };
+                        acc = fold(acc, i, &mut ctx);
+                    }
+
+                    core.stats.fast_tasks.fetch_add(1, Ordering::Relaxed);
+                    return Ok(acc);
+                }
+
+                let left_count = leaf_count / 2;
+                let right_count = leaf_count - left_count;
+                let left = eval_serial_tree(
+                    core, arena, cancel, leaf_start, left_count, step, n, identity, fold, combine,
+                )?;
+                let right = eval_serial_tree(
+                    core,
+                    arena,
+                    cancel,
+                    leaf_start + left_count,
+                    right_count,
+                    step,
+                    n,
+                    identity,
+                    fold,
+                    combine,
+                )?;
+                Ok(combine(left, right))
+            }
+
+            let res = with_ambient_context(opts.priority, effective_cancel.clone(), || {
+                with_driver_arena(min_bytes, opts.scratch_req, |arena| {
+                    eval_serial_tree(
+                        &self.scheduler.core,
+                        arena,
+                        &effective_cancel,
+                        0,
+                        num_leaves,
+                        step,
+                        n,
+                        &identity,
+                        &fold,
+                        &combine,
+                    )
+                })
+            });
+
+            if res.is_ok() {
+                timer.finish_ok();
+            }
+            return res;
+        }
+
+        let partials = self.scheduler.par_map_indexed_cancellable(
+            num_leaves,
+            opts.with_grain(1),
+            |leaf_idx, ctx| {
+                let start = leaf_idx * step;
+                let end = (start + step).min(n);
+                let mut acc = identity();
+
+                for i in start..end {
+                    if ctx.is_cancelled() {
+                        break;
+                    }
+                    acc = fold(acc, i, ctx);
+                }
+
+                acc
+            },
+        )?;
+
+        timer.finish_ok();
+        Ok(fold_cfg.reduce_leaves(partials, identity, combine))
+    }
+
+    /// Thread-count-invariant deterministic fixed-arity binary tree reduction across `slice`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Cancelled`] if the active [`CancelToken`] triggers before reduction finishes.
+    pub fn reduce_deterministic<Item, T, Id, Fold, Comb>(
+        self,
+        slice: &[Item],
+        leaf_size: usize,
+        identity: Id,
+        fold: Fold,
+        combine: Comb,
+    ) -> Result<T, Cancelled>
+    where
+        Item: Sync,
+        T: Send,
+        Id: Fn() -> T + Sync,
+        Fold: Fn(T, &Item, &mut TaskContext<'_>) -> T + Sync,
+        Comb: Fn(T, T) -> T,
+    {
+        self.reduce_deterministic_index(
+            slice.len(),
+            leaf_size,
+            identity,
+            |acc, i, ctx| fold(acc, &slice[i], ctx),
+            combine,
+        )
+    }
+
     /// Run two heterogeneous closures potentially in parallel on [`WorkScheduler`], returning `(A, B)`.
     ///
     /// Inherits configured priority and ambient/explicit cancellation inside both branches without

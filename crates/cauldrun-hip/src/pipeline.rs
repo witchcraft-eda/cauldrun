@@ -96,6 +96,10 @@ impl HipCompileOptions {
     }
 
     /// Materialize the exact `hiprtc` option list for target architecture `base_arch`.
+    #[cfg_attr(
+        not(all(any(target_os = "windows", target_os = "linux"), not(miri))),
+        allow(dead_code)
+    )]
     pub(crate) fn to_hiprtc_flags(&self, base_arch: &str) -> Vec<String> {
         let mut flags = Vec::with_capacity(4 + self.extra_flags.len());
         if !base_arch.is_empty() {
