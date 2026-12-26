@@ -10,8 +10,8 @@ use std::sync::Arc;
 mod imp {
     use super::*;
     use crate::ffi::{DeviceInfo, RawDevice, RawPipeline};
-    use crate::sha256::Sha256;
     use crate::{allocation_size, metal_disabled_by_env};
+    use cauldrun_core::hash::Sha256;
     use std::collections::HashMap;
     use std::sync::atomic::{AtomicU64, Ordering};
     use std::sync::{OnceLock, RwLock};

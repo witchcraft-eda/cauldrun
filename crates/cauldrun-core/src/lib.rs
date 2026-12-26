@@ -18,6 +18,7 @@ pub mod accelerator;
 pub mod compute;
 pub mod coprocessor;
 pub mod exec;
+pub mod hash;
 pub mod memory;
 pub mod scratch;
 pub mod trace;
@@ -49,6 +50,7 @@ pub use coprocessor::{default_matrix_governor, register_default_matrix_governor}
 #[cfg(feature = "alloc")]
 pub use exec::DeterministicBackend;
 pub use exec::{Cancelled, DeterministicFold, Executor, Fission, ParallelBackend};
+pub use hash::Sha256;
 pub use memory::{MemoryBudget, MemoryBudgetExceeded, MemoryReservation};
 pub use scratch::{LANE_ALIGN, Scratch, ScratchError, fission_scratch_req_for_lanes};
 

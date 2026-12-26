@@ -16,7 +16,6 @@ mod context;
 mod dispatch;
 pub mod ds;
 mod ffi;
-mod sha256;
 
 pub use arena::{MetalArenaStats, SharedBufferLease, SharedMetalArena};
 pub use buffer::{MetalBufferBinding, MetalBytesBinding, MetalPod, SharedMetalBuffer};

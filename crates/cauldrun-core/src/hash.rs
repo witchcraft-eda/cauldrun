@@ -1,6 +1,13 @@
-//! Pure-Rust FIPS 180-4 SHA-256 digest used to key on-disk `MTLBinaryArchive` caches
-//! without introducing external cryptographic dependencies.
+//! Pure-Rust FIPS 180-4 SHA-256 digest and hexadecimal helpers (`#![no_std]`,
+//! `#![forbid(unsafe_code)]`).
+//!
+//! Shared across `cauldrun-metal` (binary archive keys), `cauldrun-hip` (HSACO code-object
+//! caches), and `cauldrun-cluster` (content-addressed blob digests) with zero external
+//! cryptographic crate dependencies.
 #![forbid(unsafe_code)]
+
+#[cfg(feature = "alloc")]
+use alloc::string::String;
 
 const K: [u32; 64] = [
     0x428a_2f98,
@@ -80,18 +87,26 @@ const H0: [u32; 8] = [
     0x5be0_cd19,
 ];
 
-/// Incremental SHA-256 hasher.
-#[cfg_attr(not(all(target_vendor = "apple", not(miri))), allow(dead_code))]
-pub(crate) struct Sha256 {
+/// Incremental FIPS 180-4 SHA-256 hasher.
+#[derive(Clone, Debug)]
+pub struct Sha256 {
     state: [u32; 8],
     block: [u8; 64],
     block_len: usize,
     total_bits: u64,
 }
 
-#[cfg_attr(not(all(target_vendor = "apple", not(miri))), allow(dead_code))]
+impl Default for Sha256 {
+    #[inline]
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl Sha256 {
-    pub(crate) fn new() -> Self {
+    /// Create a fresh SHA-256 hasher initialized to the FIPS 180-4 IV.
+    #[inline]
+    pub const fn new() -> Self {
         Self {
             state: H0,
             block: [0u8; 64],
@@ -100,7 +115,23 @@ impl Sha256 {
         }
     }
 
-    pub(crate) fn update(&mut self, mut data: &[u8]) {
+    /// Compute the 32-byte SHA-256 digest of a single contiguous byte slice.
+    #[inline]
+    pub fn digest(data: &[u8]) -> [u8; 32] {
+        let mut hasher = Self::new();
+        hasher.update(data);
+        hasher.finalize()
+    }
+
+    /// Compute the 64-character lowercase hexadecimal SHA-256 digest of `data`.
+    #[cfg(feature = "alloc")]
+    #[inline]
+    pub fn digest_hex(data: &[u8]) -> String {
+        encode_hex(&Self::digest(data))
+    }
+
+    /// Feed `data` into the incremental SHA-256 state.
+    pub fn update(&mut self, mut data: &[u8]) {
         self.total_bits = self.total_bits.wrapping_add((data.len() as u64) << 3);
 
         if self.block_len > 0 {
@@ -129,12 +160,16 @@ impl Sha256 {
         }
     }
 
-    pub(crate) fn update_len_prefixed(&mut self, bytes: &[u8]) {
+    /// Feed a little-endian `u64` byte length prefix followed by `bytes` to prevent field-boundary
+    /// ambiguity across structured cache keys.
+    #[inline]
+    pub fn update_len_prefixed(&mut self, bytes: &[u8]) {
         self.update(&(bytes.len() as u64).to_le_bytes());
         self.update(bytes);
     }
 
-    pub(crate) fn finalize(mut self) -> [u8; 32] {
+    /// Finalize the digest and return the raw 32-byte SHA-256 hash.
+    pub fn finalize(mut self) -> [u8; 32] {
         self.block[self.block_len] = 0x80;
         self.block_len += 1;
 
@@ -147,6 +182,7 @@ impl Sha256 {
 
         self.block[self.block_len..56].fill(0);
         self.block[56..64].copy_from_slice(&self.total_bits.to_be_bytes());
+
         let blk = self.block;
         self.compress(&blk);
 
@@ -154,24 +190,20 @@ impl Sha256 {
         for (i, word) in self.state.iter().enumerate() {
             out[i * 4..(i + 1) * 4].copy_from_slice(&word.to_be_bytes());
         }
+
         out
     }
 
-    pub(crate) fn finalize_hex(self) -> String {
-        const HEX: &[u8; 16] = b"0123456789abcdef";
-        let digest = self.finalize();
-        let mut s = String::with_capacity(64);
-
-        for byte in digest {
-            s.push(HEX[(byte >> 4) as usize] as char);
-            s.push(HEX[(byte & 0x0f) as usize] as char);
-        }
-
-        s
+    /// Finalize the digest and format it as a 64-character lowercase hexadecimal string.
+    #[cfg(feature = "alloc")]
+    #[inline]
+    pub fn finalize_hex(self) -> String {
+        encode_hex(&self.finalize())
     }
 
     fn compress(&mut self, block: &[u8; 64]) {
         let mut w = [0u32; 64];
+
         for i in 0..16 {
             w[i] = u32::from_be_bytes([
                 block[i * 4],
@@ -200,6 +232,7 @@ impl Sha256 {
                 .wrapping_add(ch)
                 .wrapping_add(K[i])
                 .wrapping_add(w[i]);
+
             let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
             let maj = (a & b) ^ (a & c) ^ (b & c);
             let temp2 = s0.wrapping_add(maj);
@@ -225,39 +258,94 @@ impl Sha256 {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::Sha256;
+/// Format a 32-byte SHA-256 digest as a 64-character lowercase hexadecimal string.
+#[cfg(feature = "alloc")]
+pub fn encode_hex(digest: &[u8; 32]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(64);
 
-    fn hex(input: &[u8]) -> String {
-        let mut h = Sha256::new();
-        h.update(input);
-        h.finalize_hex()
+    for &byte in digest {
+        out.push(HEX[(byte >> 4) as usize] as char);
+        out.push(HEX[(byte & 0x0f) as usize] as char);
     }
 
+    out
+}
+
+/// Decode a 64-character hexadecimal string into a raw 32-byte SHA-256 digest,
+/// returning `None` if the length is not 64 or any byte is not a valid ASCII hex digit.
+pub fn decode_hex(hex: &str) -> Option<[u8; 32]> {
+    let bytes = hex.as_bytes();
+    if bytes.len() != 64 {
+        return None;
+    }
+
+    let mut out = [0u8; 32];
+    for (idx, chunk) in bytes.as_chunks::<2>().0.iter().enumerate() {
+        let hi = decode_nibble(chunk[0])?;
+        let lo = decode_nibble(chunk[1])?;
+        out[idx] = (hi << 4) | lo;
+    }
+
+    Some(out)
+}
+
+#[inline]
+const fn decode_nibble(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+#[cfg(all(test, feature = "alloc"))]
+mod tests {
+    use super::{Sha256, decode_hex, encode_hex};
+
     #[test]
-    fn matches_nist_fips_180_4_vectors() {
+    fn matches_nist_fips_180_4_vectors_and_hex_roundtrip() {
+        let empty = Sha256::digest_hex(b"");
+        let abc = Sha256::digest_hex(b"abc");
+        let two_block =
+            Sha256::digest_hex(b"abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq");
+
         assert_eq!(
-            hex(b""),
+            empty,
             "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
         );
-
         assert_eq!(
-            hex(b"abc"),
+            abc,
             "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
         );
-
         assert_eq!(
-            hex(b"abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq"),
+            two_block,
             "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1"
         );
 
         let mut streamed = Sha256::new();
         streamed.update(b"abcdbcdecdefdefgefghfghighij");
         streamed.update(b"hijkijkljklmklmnlmnomnopnopq");
-        assert_eq!(
-            streamed.finalize_hex(),
-            "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1"
-        );
+
+        let digest = streamed.finalize();
+        let hex = encode_hex(&digest);
+        assert_eq!(hex, two_block);
+        assert_eq!(decode_hex(&hex), Some(digest));
+        assert_eq!(decode_hex(&hex.to_ascii_uppercase()), Some(digest));
+        assert_eq!(decode_hex("short"), None);
+    }
+
+    #[test]
+    fn length_prefixed_updates_prevent_boundary_collisions() {
+        let mut h1 = Sha256::new();
+        h1.update_len_prefixed(b"ab");
+        h1.update_len_prefixed(b"c");
+
+        let mut h2 = Sha256::new();
+        h2.update_len_prefixed(b"a");
+        h2.update_len_prefixed(b"bc");
+
+        assert_ne!(h1.finalize(), h2.finalize());
     }
 }
