@@ -13,6 +13,20 @@ use std::sync::{Mutex, OnceLock};
 const DEFAULT_MAX_DEVICE_IDLE_BYTES: usize = 512 * 1024 * 1024;
 /// Default maximum idle page-locked host RAM cached in a [`HipArena`] (`256 MiB`).
 const DEFAULT_MAX_PINNED_IDLE_BYTES: usize = 256 * 1024 * 1024;
+/// Maximum size-class slab rounded up to a power of two (`16 MiB`).
+/// Larger allocations round only to [`HIP_BUFFER_ALIGN`] (`256` bytes) to avoid excessive slack.
+const MAX_POW2_SLAB_BYTES: usize = 16 * 1024 * 1024;
+
+#[inline]
+fn arena_slab_bytes(aligned: usize, max_idle_bytes: usize) -> usize {
+    if aligned <= MAX_POW2_SLAB_BYTES
+        && let Some(pow2) = aligned.checked_next_power_of_two()
+        && pow2 <= max_idle_bytes.max(aligned)
+    {
+        return pow2;
+    }
+    aligned
+}
 
 /// Snapshot of [`HipArena`] allocation, reuse, and LRU eviction telemetry.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -96,7 +110,8 @@ impl ArenaPool {
         self.tick
     }
 
-    fn evict_device_lru(&mut self) {
+    fn evict_device_lru(&mut self) -> Vec<HipBuffer> {
+        let mut evicted = Vec::new();
         while self.device_idle_bytes > self.max_device_idle_bytes && !self.device_free.is_empty() {
             let Some((oldest_idx, _)) = self
                 .device_free
@@ -111,10 +126,13 @@ impl ArenaPool {
             self.device_idle_bytes = self.device_idle_bytes.saturating_sub(len);
             self.device_live_bytes = self.device_live_bytes.saturating_sub(len);
             self.device_evictions += 1;
+            evicted.push(removed.buf);
         }
+        evicted
     }
 
-    fn evict_pinned_lru(&mut self) {
+    fn evict_pinned_lru(&mut self) -> Vec<PinnedHostBuffer> {
+        let mut evicted = Vec::new();
         while self.pinned_idle_bytes > self.max_pinned_idle_bytes && !self.pinned_free.is_empty() {
             let Some((oldest_idx, _)) = self
                 .pinned_free
@@ -129,7 +147,9 @@ impl ArenaPool {
             self.pinned_idle_bytes = self.pinned_idle_bytes.saturating_sub(len);
             self.pinned_live_bytes = self.pinned_live_bytes.saturating_sub(len);
             self.pinned_evictions += 1;
+            evicted.push(removed.buf);
         }
+        evicted
     }
 }
 
@@ -190,14 +210,19 @@ impl HipArena {
     /// Update the maximum idle device VRAM pool cap, evicting least-recently-used idle buffers
     /// immediately if the current pool exceeds `max_bytes`.
     pub fn set_max_device_idle_bytes(&self, max_bytes: usize) {
-        let mut guard = self.pool.lock().unwrap_or_else(|e| e.into_inner());
-        guard.max_device_idle_bytes = max_bytes;
-        guard.evict_device_lru();
+        let evicted = {
+            let mut guard = self.pool.lock().unwrap_or_else(|e| e.into_inner());
+            guard.max_device_idle_bytes = max_bytes;
+            guard.evict_device_lru()
+        };
+        drop(evicted);
     }
 
     /// Lease a device-resident [`HipBuffer`] with at least `min_bytes` capacity.
     ///
-    /// Reuses the smallest idle pooled buffer (`<= 4x` size cap) when available.
+    /// Reuses the smallest idle pooled buffer (`<= 4x` size cap) when available, and rounds new
+    /// allocations up to power-of-two size classes (up to `16 MiB`) to absorb minor size jitter
+    /// without triggering `hipMalloc` synchronization stalls.
     ///
     /// # Errors
     ///
@@ -206,30 +231,36 @@ impl HipArena {
     pub fn lease_device_bytes(&self, min_bytes: usize) -> Result<HipBufferLease<'_>, HipError> {
         let aligned = allocation_size(min_bytes)?;
         let max_acceptable = aligned.saturating_mul(4).max(HIP_BUFFER_ALIGN * 16);
-        if let Ok(mut guard) = self.pool.lock() {
-            let mut best_idx: Option<usize> = None;
-            let mut best_len = usize::MAX;
-            for (idx, entry) in guard.device_free.iter().enumerate() {
-                let len = entry.buf.byte_len();
-                if len >= aligned && len <= max_acceptable && len < best_len {
-                    best_len = len;
-                    best_idx = Some(idx);
+        let max_idle = {
+            if let Ok(mut guard) = self.pool.lock() {
+                let mut best_idx: Option<usize> = None;
+                let mut best_len = usize::MAX;
+                for (idx, entry) in guard.device_free.iter().enumerate() {
+                    let len = entry.buf.byte_len();
+                    if len >= aligned && len <= max_acceptable && len < best_len {
+                        best_len = len;
+                        best_idx = Some(idx);
+                    }
                 }
+                if let Some(idx) = best_idx {
+                    let mut entry = guard.device_free.swap_remove(idx);
+                    guard.device_idle_bytes =
+                        guard.device_idle_bytes.saturating_sub(entry.buf.byte_len());
+                    entry.buf.set_logical_bytes(min_bytes);
+                    guard.device_reuses += 1;
+                    return Ok(HipBufferLease {
+                        arena: self,
+                        buf: Some(entry.buf),
+                    });
+                }
+                guard.max_device_idle_bytes
+            } else {
+                DEFAULT_MAX_DEVICE_IDLE_BYTES
             }
-            if let Some(idx) = best_idx {
-                let mut entry = guard.device_free.swap_remove(idx);
-                guard.device_idle_bytes =
-                    guard.device_idle_bytes.saturating_sub(entry.buf.byte_len());
-                entry.buf.set_logical_bytes(min_bytes);
-                guard.device_reuses += 1;
-                return Ok(HipBufferLease {
-                    arena: self,
-                    buf: Some(entry.buf),
-                });
-            }
-        }
+        };
 
-        let mut buf = self.ctx.alloc_device_bytes(min_bytes)?;
+        let slab_bytes = arena_slab_bytes(aligned, max_idle);
+        let mut buf = self.ctx.alloc_device_bytes(slab_bytes)?;
         buf.set_logical_bytes(min_bytes);
         let cap = buf.byte_len();
         if let Ok(mut guard) = self.pool.lock() {
@@ -267,30 +298,36 @@ impl HipArena {
     pub fn lease_pinned_bytes(&self, min_bytes: usize) -> Result<PinnedBufferLease<'_>, HipError> {
         let aligned = allocation_size(min_bytes)?;
         let max_acceptable = aligned.saturating_mul(4).max(HIP_BUFFER_ALIGN * 16);
-        if let Ok(mut guard) = self.pool.lock() {
-            let mut best_idx: Option<usize> = None;
-            let mut best_len = usize::MAX;
-            for (idx, entry) in guard.pinned_free.iter().enumerate() {
-                let len = entry.buf.byte_len();
-                if len >= aligned && len <= max_acceptable && len < best_len {
-                    best_len = len;
-                    best_idx = Some(idx);
+        let max_idle = {
+            if let Ok(mut guard) = self.pool.lock() {
+                let mut best_idx: Option<usize> = None;
+                let mut best_len = usize::MAX;
+                for (idx, entry) in guard.pinned_free.iter().enumerate() {
+                    let len = entry.buf.byte_len();
+                    if len >= aligned && len <= max_acceptable && len < best_len {
+                        best_len = len;
+                        best_idx = Some(idx);
+                    }
                 }
+                if let Some(idx) = best_idx {
+                    let mut entry = guard.pinned_free.swap_remove(idx);
+                    guard.pinned_idle_bytes =
+                        guard.pinned_idle_bytes.saturating_sub(entry.buf.byte_len());
+                    entry.buf.set_logical_bytes(min_bytes);
+                    guard.pinned_reuses += 1;
+                    return Ok(PinnedBufferLease {
+                        arena: self,
+                        buf: Some(entry.buf),
+                    });
+                }
+                guard.max_pinned_idle_bytes
+            } else {
+                DEFAULT_MAX_PINNED_IDLE_BYTES
             }
-            if let Some(idx) = best_idx {
-                let mut entry = guard.pinned_free.swap_remove(idx);
-                guard.pinned_idle_bytes =
-                    guard.pinned_idle_bytes.saturating_sub(entry.buf.byte_len());
-                entry.buf.set_logical_bytes(min_bytes);
-                guard.pinned_reuses += 1;
-                return Ok(PinnedBufferLease {
-                    arena: self,
-                    buf: Some(entry.buf),
-                });
-            }
-        }
+        };
 
-        let mut buf = self.ctx.alloc_pinned_bytes(min_bytes)?;
+        let slab_bytes = arena_slab_bytes(aligned, max_idle);
+        let mut buf = self.ctx.alloc_pinned_bytes(slab_bytes)?;
         buf.set_logical_bytes(min_bytes);
         let cap = buf.byte_len();
         if let Ok(mut guard) = self.pool.lock() {
@@ -303,6 +340,38 @@ impl HipArena {
             arena: self,
             buf: Some(buf),
         })
+    }
+
+    /// Pre-allocate and pool device buffers for each byte size in `sizes`, avoiding cold
+    /// `hipMalloc` synchronization stalls during subsequent latency-sensitive solver loops.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`HipError::InvalidArgument`], [`HipError::AllocationFailed`], or
+    /// [`HipError::Unavailable`] if any pre-allocation fails.
+    pub fn prewarm_device_bytes(&self, sizes: &[usize]) -> Result<(), HipError> {
+        let mut held = Vec::with_capacity(sizes.len());
+        for &size in sizes {
+            held.push(self.lease_device_bytes(size)?);
+        }
+        drop(held);
+        Ok(())
+    }
+
+    /// Pre-allocate and pool page-locked host buffers for each byte size in `sizes`, avoiding
+    /// cold `hipHostMalloc` overhead during subsequent streaming transfers.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`HipError::InvalidArgument`], [`HipError::AllocationFailed`], or
+    /// [`HipError::Unavailable`] if any pre-allocation fails.
+    pub fn prewarm_pinned_bytes(&self, sizes: &[usize]) -> Result<(), HipError> {
+        let mut held = Vec::with_capacity(sizes.len());
+        for &size in sizes {
+            held.push(self.lease_pinned_bytes(size)?);
+        }
+        drop(held);
+        Ok(())
     }
 
     /// Lease a page-locked [`PinnedHostBuffer`] sized for at least `len` elements of `T`.
@@ -340,17 +409,24 @@ impl HipArena {
 
     /// Release all currently idle device and pinned host buffers back to the HIP runtime.
     pub fn trim_idle(&self) {
-        if let Ok(mut guard) = self.pool.lock() {
+        let (dev_evicted, pin_evicted) = if let Ok(mut guard) = self.pool.lock() {
             let dev_freed = guard.device_idle_bytes;
-            guard.device_free.clear();
+            let dev_bufs: Vec<PooledEntry<HipBuffer>> = std::mem::take(&mut guard.device_free);
             guard.device_idle_bytes = 0;
             guard.device_live_bytes = guard.device_live_bytes.saturating_sub(dev_freed);
 
             let pin_freed = guard.pinned_idle_bytes;
-            guard.pinned_free.clear();
+            let pin_bufs: Vec<PooledEntry<PinnedHostBuffer>> =
+                std::mem::take(&mut guard.pinned_free);
             guard.pinned_idle_bytes = 0;
             guard.pinned_live_bytes = guard.pinned_live_bytes.saturating_sub(pin_freed);
-        }
+            (dev_bufs, pin_bufs)
+        } else {
+            (Vec::new(), Vec::new())
+        };
+        // Drop `hipFree` / `hipHostFree` outside the pool mutex so concurrent leases never stall.
+        drop(dev_evicted);
+        drop(pin_evicted);
     }
 }
 
@@ -378,7 +454,7 @@ impl DerefMut for HipBufferLease<'_> {
 
 impl Drop for HipBufferLease<'_> {
     fn drop(&mut self) {
-        if let Some(buf) = self.buf.take()
+        let evicted = if let Some(buf) = self.buf.take()
             && let Ok(mut guard) = self.arena.pool.lock()
         {
             let cap = buf.byte_len();
@@ -388,8 +464,11 @@ impl Drop for HipBufferLease<'_> {
                 last_used_tick: tick,
             });
             guard.device_idle_bytes = guard.device_idle_bytes.saturating_add(cap);
-            guard.evict_device_lru();
-        }
+            guard.evict_device_lru()
+        } else {
+            Vec::new()
+        };
+        drop(evicted);
     }
 }
 
@@ -417,7 +496,7 @@ impl DerefMut for PinnedBufferLease<'_> {
 
 impl Drop for PinnedBufferLease<'_> {
     fn drop(&mut self) {
-        if let Some(buf) = self.buf.take()
+        let evicted = if let Some(buf) = self.buf.take()
             && let Ok(mut guard) = self.arena.pool.lock()
         {
             let cap = buf.byte_len();
@@ -427,7 +506,10 @@ impl Drop for PinnedBufferLease<'_> {
                 last_used_tick: tick,
             });
             guard.pinned_idle_bytes = guard.pinned_idle_bytes.saturating_add(cap);
-            guard.evict_pinned_lru();
-        }
+            guard.evict_pinned_lru()
+        } else {
+            Vec::new()
+        };
+        drop(evicted);
     }
 }

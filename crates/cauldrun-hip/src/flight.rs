@@ -1,8 +1,12 @@
 //! Asynchronous HIP execution flight ([`HipFlight`]) wrapping a non-blocking `hipStream_t`
-//! and timing `hipEvent_t` pair for overlapped H2D / kernel / D2H / Zen 5 CPU execution.
+//! and timing `hipEvent_t` pair, plus [`HipTripleBufferedPipeline`] for 3-stream overlapped
+//! H2D / compute / D2H execution with pinned-host staging slots and `hipEventElapsedTime` telemetry.
 #![deny(unsafe_op_in_unsafe_fn)]
 
-use crate::{Dim3, HipBuffer, HipError, HipKernelArgs, HipPipeline, PinnedHostBuffer};
+use crate::{
+    Dim3, HipBuffer, HipContext, HipError, HipGraph, HipKernelArgs, HipPipeline, PinnedHostBuffer,
+};
+use std::time::Instant;
 
 #[cfg(all(any(target_os = "windows", target_os = "linux"), not(miri)))]
 mod imp {
@@ -30,6 +34,18 @@ mod imp {
         #[inline]
         pub(crate) fn raw(&self) -> &RawEvent {
             &self.raw
+        }
+
+        /// Device ordinal this event belongs to.
+        #[inline]
+        pub fn device_id(&self) -> i32 {
+            self.raw.device_id()
+        }
+
+        /// Return `true` if GPU timing timestamps are enabled on this event.
+        #[inline]
+        pub fn timing_enabled(&self) -> bool {
+            self.raw.timing_enabled()
         }
 
         /// Return `true` if all preceding operations up to this recorded event have completed.
@@ -98,6 +114,38 @@ mod imp {
             self.stream.device_id()
         }
 
+        #[inline]
+        pub(crate) fn raw_stream(&self) -> &RawStream {
+            &self.stream
+        }
+
+        /// Return `true` if this stream is currently in an active HIP Graph capture sequence.
+        ///
+        /// # Errors
+        ///
+        /// Returns [`HipError::Unavailable`] if `hipStreamIsCapturing` is unavailable, or
+        /// [`HipError::ExecutionFailed`] if the query fails.
+        pub fn is_capturing(&self) -> Result<bool, HipError> {
+            self.stream.is_capturing()
+        }
+
+        /// Capture a sequence of asynchronous operations enqueued onto this stream into a
+        /// replayable [`HipGraph`] using `hipStreamCaptureModeThreadLocal`.
+        ///
+        /// If `f` returns an error or panics, stream capture is automatically aborted so this
+        /// flight is never left stuck in capturing state.
+        ///
+        /// # Errors
+        ///
+        /// Returns [`HipError::Unavailable`] if HIP Graph capture is unsupported, propagates any
+        /// error returned by `f`, or returns [`HipError::ExecutionFailed`] if stream capture fails.
+        pub fn capture_graph<F>(&self, f: F) -> Result<HipGraph, HipError>
+        where
+            F: FnOnce(&Self) -> Result<(), HipError>,
+        {
+            crate::graph::capture_on_flight(self, f)
+        }
+
         /// Record the flight's built-in start timing event on this stream.
         ///
         /// # Errors
@@ -120,8 +168,14 @@ mod imp {
         ///
         /// # Errors
         ///
-        /// Returns [`HipError::ExecutionFailed`] if `hipEventRecord` fails.
+        /// Returns [`HipError::InvalidArgument`] if `event` belongs to a different device, or
+        /// [`HipError::ExecutionFailed`] if `hipEventRecord` fails.
         pub fn record_event(&self, event: &HipEvent) -> Result<(), HipError> {
+            if event.device_id() != self.device_id() {
+                return Err(HipError::InvalidArgument {
+                    message: "cannot record a HipEvent belonging to a different HIP device".into(),
+                });
+            }
             event.raw().record(self.stream.raw)
         }
 
@@ -129,7 +183,8 @@ mod imp {
         ///
         /// # Errors
         ///
-        /// Returns [`HipError::ExecutionFailed`] if `hipStreamWaitEvent` fails.
+        /// Returns [`HipError::InvalidArgument`] if `event` belongs to a different device, or
+        /// [`HipError::ExecutionFailed`] if `hipStreamWaitEvent` fails.
         pub fn wait_event(&self, event: &HipEvent) -> Result<(), HipError> {
             self.stream.wait_event(event.raw())
         }
@@ -346,18 +401,17 @@ mod imp {
                 });
             }
 
-            let mut param_ptrs = args.as_param_ptrs();
             // SAFETY: Geometry and LDS validated above; `param_ptrs` points into `args` which
             // remains alive across `hipModuleLaunchKernel`. Caller guarantees kernel ABI safety.
-            unsafe {
+            args.with_param_ptrs(|param_ptrs| unsafe {
                 self.stream.launch_kernel(
                     pipeline.raw_function(),
                     [grid.x, grid.y, grid.z],
                     [block.x, block.y, block.z],
                     shared_mem_bytes,
-                    &mut param_ptrs,
+                    param_ptrs,
                 )
-            }
+            })
         }
 
         /// Non-blocking check whether all operations enqueued on this flight have completed.
@@ -403,6 +457,18 @@ mod imp {
     pub struct HipEvent;
 
     impl HipEvent {
+        /// Device ordinal (`-1` on stub targets).
+        #[inline]
+        pub fn device_id(&self) -> i32 {
+            -1
+        }
+
+        /// Return `false` on stub targets.
+        #[inline]
+        pub fn timing_enabled(&self) -> bool {
+            false
+        }
+
         /// Unavailable on targets without HIP.
         ///
         /// # Errors
@@ -439,6 +505,27 @@ mod imp {
         #[inline]
         pub fn device_id(&self) -> i32 {
             -1
+        }
+
+        /// Unavailable on targets without HIP.
+        ///
+        /// # Errors
+        ///
+        /// Always returns [`HipError::Unavailable`].
+        pub fn is_capturing(&self) -> Result<bool, HipError> {
+            Err(HipError::Unavailable)
+        }
+
+        /// Unavailable on targets without HIP.
+        ///
+        /// # Errors
+        ///
+        /// Always returns [`HipError::Unavailable`].
+        pub fn capture_graph<F>(&self, _f: F) -> Result<HipGraph, HipError>
+        where
+            F: FnOnce(&Self) -> Result<(), HipError>,
+        {
+            Err(HipError::Unavailable)
         }
 
         /// Unavailable on targets without HIP.
@@ -593,3 +680,484 @@ mod imp {
 }
 
 pub use imp::{HipEvent, HipFlight};
+
+/// Aggregated GPU stage timing and throughput telemetry returned by
+/// [`HipTripleBufferedPipeline::run_batches`].
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct HipPipelineTelemetry {
+    /// Number of batches completed through the pipeline.
+    pub batches: usize,
+    /// Cumulative H2D DMA time across all batches via `hipEventElapsedTime`, in milliseconds.
+    pub total_h2d_ms: f64,
+    /// Cumulative compute stream time across all batches via `hipEventElapsedTime`, in milliseconds.
+    pub total_compute_ms: f64,
+    /// Cumulative D2H DMA time across all batches via `hipEventElapsedTime`, in milliseconds.
+    pub total_d2h_ms: f64,
+    /// End-to-end host wall-clock duration across all batches (including overlap), in milliseconds.
+    pub wall_ms: f64,
+    /// Total H2D bytes transferred across all batches.
+    pub total_h2d_bytes: u64,
+    /// Total D2H bytes transferred across all batches.
+    pub total_d2h_bytes: u64,
+}
+
+impl HipPipelineTelemetry {
+    /// Ratio of serialized stage GPU time `(total_h2d_ms + total_compute_ms + total_d2h_ms)` to
+    /// end-to-end `wall_ms` (`> 1.0` indicates live multi-stream H2D/compute/D2H overlap).
+    #[inline]
+    pub fn overlap_speedup(&self) -> f64 {
+        if self.wall_ms > 0.0 {
+            (self.total_h2d_ms + self.total_compute_ms + self.total_d2h_ms) / self.wall_ms
+        } else {
+            0.0
+        }
+    }
+
+    /// Effective bidirectional PCIe transfer rate (`(H2D + D2H) bytes / wall_s`) in GB/s.
+    #[inline]
+    pub fn effective_bandwidth_gbps(&self) -> f64 {
+        if self.wall_ms > 0.0 {
+            let total_bytes = (self.total_h2d_bytes + self.total_d2h_bytes) as f64;
+            total_bytes / (self.wall_ms * 1e-3) / 1e9
+        } else {
+            0.0
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+struct InFlightBatch {
+    batch_idx: usize,
+    in_bytes: usize,
+    out_bytes: usize,
+}
+
+struct PipelineSlot {
+    pinned_in: PinnedHostBuffer,
+    pinned_out: PinnedHostBuffer,
+    dev_in: HipBuffer,
+    dev_out: HipBuffer,
+    h2d_start: Option<HipEvent>,
+    h2d_done: HipEvent,
+    compute_start: Option<HipEvent>,
+    compute_done: HipEvent,
+    d2h_start: Option<HipEvent>,
+    d2h_done: HipEvent,
+    in_flight: Option<InFlightBatch>,
+}
+
+/// Triple-buffered 3-stream (`h2d` / `compute` / `d2h`) pinned-host HIP execution pipeline.
+///
+/// Overlaps PCIe Host-to-Device DMA uploads, GPU kernel execution, PCIe Device-to-Host DMA
+/// downloads, and host CPU preparation/post-processing across `3` pre-allocated pinned-host and
+/// VRAM staging slots synchronized strictly through hardware cross-stream [`HipEvent`] barriers
+/// (`hipEventRecord` + `hipStreamWaitEvent`) with optional `hipEventElapsedTime` telemetry.
+pub struct HipTripleBufferedPipeline {
+    slots: [PipelineSlot; Self::SLOTS],
+    h2d: HipFlight,
+    compute: HipFlight,
+    d2h: HipFlight,
+    input_bytes: usize,
+    output_bytes: usize,
+    timing_enabled: bool,
+}
+
+impl HipTripleBufferedPipeline {
+    /// Number of ring-buffered staging slots (`3` for concurrent H2D, Compute, and D2H stages).
+    pub const SLOTS: usize = 3;
+
+    /// Allocate a triple-buffered 3-stream pipeline with `input_bytes` input staging capacity and
+    /// `output_bytes` output staging capacity per slot, with `hipEventElapsedTime` telemetry enabled.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`HipError::Unavailable`] if HIP is unavailable, [`HipError::InvalidArgument`] on
+    /// size overflow, [`HipError::AllocationFailed`] if VRAM or pinned host allocation fails, or
+    /// [`HipError::ExecutionFailed`] if stream or event creation fails.
+    pub fn new(
+        ctx: &HipContext,
+        input_bytes: usize,
+        output_bytes: usize,
+    ) -> Result<Self, HipError> {
+        Self::with_timing(ctx, input_bytes, output_bytes, true)
+    }
+
+    /// Allocate a triple-buffered 3-stream pipeline with explicit GPU event timing control.
+    ///
+    /// Passing `timing_enabled = false` creates cross-stream barrier events with
+    /// `hipEventDisableTiming` and skips per-stage timestamp events to minimize driver overhead on
+    /// latency-sensitive streaming loops.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`HipError::Unavailable`] if HIP is unavailable, [`HipError::InvalidArgument`] on
+    /// size overflow, [`HipError::AllocationFailed`] if VRAM or pinned host allocation fails, or
+    /// [`HipError::ExecutionFailed`] if stream or event creation fails.
+    pub fn with_timing(
+        ctx: &HipContext,
+        input_bytes: usize,
+        output_bytes: usize,
+        timing_enabled: bool,
+    ) -> Result<Self, HipError> {
+        let h2d = ctx.create_flight()?;
+        let compute = ctx.create_flight()?;
+        let d2h = ctx.create_flight()?;
+
+        let make_slot = || -> Result<PipelineSlot, HipError> {
+            Ok(PipelineSlot {
+                pinned_in: ctx.alloc_pinned_bytes(input_bytes)?,
+                pinned_out: ctx.alloc_pinned_bytes(output_bytes)?,
+                dev_in: ctx.alloc_device_bytes(input_bytes)?,
+                dev_out: ctx.alloc_device_bytes(output_bytes)?,
+                h2d_start: if timing_enabled {
+                    Some(ctx.create_event(true)?)
+                } else {
+                    None
+                },
+                h2d_done: ctx.create_event(timing_enabled)?,
+                compute_start: if timing_enabled {
+                    Some(ctx.create_event(true)?)
+                } else {
+                    None
+                },
+                compute_done: ctx.create_event(timing_enabled)?,
+                d2h_start: if timing_enabled {
+                    Some(ctx.create_event(true)?)
+                } else {
+                    None
+                },
+                d2h_done: ctx.create_event(timing_enabled)?,
+                in_flight: None,
+            })
+        };
+
+        let slots = [make_slot()?, make_slot()?, make_slot()?];
+        Ok(Self {
+            slots,
+            h2d,
+            compute,
+            d2h,
+            input_bytes,
+            output_bytes,
+            timing_enabled,
+        })
+    }
+
+    /// Allocate a triple-buffered 3-stream pipeline sized for `in_len` elements of `In` and
+    /// `out_len` elements of `Out` per staging slot, with GPU stage timing enabled.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`HipError::InvalidArgument`] on byte-length overflow, or propagates errors from
+    /// [`Self::with_timing`].
+    pub fn for_elements<In: Copy, Out: Copy>(
+        ctx: &HipContext,
+        in_len: usize,
+        out_len: usize,
+    ) -> Result<Self, HipError> {
+        Self::for_elements_with_timing::<In, Out>(ctx, in_len, out_len, true)
+    }
+
+    /// Allocate a triple-buffered 3-stream pipeline sized for `in_len` elements of `In` and
+    /// `out_len` elements of `Out` per staging slot, with explicit GPU event timing control.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`HipError::InvalidArgument`] on byte-length overflow, or propagates errors from
+    /// [`Self::with_timing`].
+    pub fn for_elements_with_timing<In: Copy, Out: Copy>(
+        ctx: &HipContext,
+        in_len: usize,
+        out_len: usize,
+        timing_enabled: bool,
+    ) -> Result<Self, HipError> {
+        let input_bytes = in_len
+            .checked_mul(std::mem::size_of::<In>())
+            .ok_or_else(|| HipError::InvalidArgument {
+                message: "HipTripleBufferedPipeline input element count overflow".into(),
+            })?;
+        let output_bytes = out_len
+            .checked_mul(std::mem::size_of::<Out>())
+            .ok_or_else(|| HipError::InvalidArgument {
+                message: "HipTripleBufferedPipeline output element count overflow".into(),
+            })?;
+        Self::with_timing(ctx, input_bytes, output_bytes, timing_enabled)
+    }
+
+    /// Return `true` when per-stage `hipEventElapsedTime` timing events are enabled.
+    #[inline]
+    pub const fn timing_enabled(&self) -> bool {
+        self.timing_enabled
+    }
+
+    /// Number of staging slots (`3`).
+    #[inline]
+    pub const fn slot_count(&self) -> usize {
+        Self::SLOTS
+    }
+
+    /// Logical input staging capacity per slot in bytes.
+    #[inline]
+    pub const fn input_bytes(&self) -> usize {
+        self.input_bytes
+    }
+
+    /// Logical output staging capacity per slot in bytes.
+    #[inline]
+    pub const fn output_bytes(&self) -> usize {
+        self.output_bytes
+    }
+
+    /// Zero-based HIP device ordinal bound to this pipeline.
+    #[inline]
+    pub fn device_id(&self) -> i32 {
+        self.compute.device_id()
+    }
+
+    /// Dedicated Host-to-Device DMA upload stream.
+    #[inline]
+    pub fn h2d_flight(&self) -> &HipFlight {
+        &self.h2d
+    }
+
+    /// Dedicated GPU compute execution stream.
+    #[inline]
+    pub fn compute_flight(&self) -> &HipFlight {
+        &self.compute
+    }
+
+    /// Dedicated Device-to-Host DMA download stream.
+    #[inline]
+    pub fn d2h_flight(&self) -> &HipFlight {
+        &self.d2h
+    }
+
+    /// Synchronize all three internal streams (`h2d`, `compute`, `d2h`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`HipError::ExecutionFailed`] if synchronizing any stream fails.
+    pub fn synchronize_all(&self) -> Result<(), HipError> {
+        let r1 = self.h2d.synchronize();
+        let r2 = self.compute.synchronize();
+        let r3 = self.d2h.synchronize();
+        r1?;
+        r2?;
+        r3
+    }
+
+    /// Execute `batch_count` overlapped H2D -> Compute -> D2H batches across the 3 staging slots
+    /// and 3 non-blocking streams, returning aggregated `hipEventElapsedTime` and wall telemetry.
+    ///
+    /// - `fill_input(batch_idx, pinned_in)` fills host input data and returns the byte count to
+    ///   upload (`<= self.input_bytes()`).
+    /// - `enqueue_compute(batch_idx, compute_flight, dev_in, dev_out)` enqueues compute kernels
+    ///   (or a [`crate::HipGraphExec`] launch) on `compute_flight` and returns the byte count to
+    ///   download (`<= self.output_bytes()`).
+    /// - `consume_output(batch_idx, pinned_out, out_bytes)` observes each completed batch's
+    ///   downloaded result in strict FIFO order (`0..batch_count`) while subsequent batches remain
+    ///   in flight on the GPU.
+    ///
+    /// If any callback returns an error or panics, all three streams are synchronized before
+    /// returning so no in-flight DMA can alias freed or reused buffers.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`HipError::InvalidArgument`] if a callback returns a byte length exceeding slot
+    /// capacity, propagates any error from callbacks, or returns [`HipError::ExecutionFailed`] if
+    /// stream, event, or DMA operations fail.
+    pub fn run_batches<FIn, FComp, FOut>(
+        &mut self,
+        batch_count: usize,
+        fill_input: FIn,
+        enqueue_compute: FComp,
+        consume_output: FOut,
+    ) -> Result<HipPipelineTelemetry, HipError>
+    where
+        FIn: FnMut(usize, &mut PinnedHostBuffer) -> Result<usize, HipError>,
+        FComp: FnMut(usize, &HipFlight, &HipBuffer, &mut HipBuffer) -> Result<usize, HipError>,
+        FOut: FnMut(usize, &PinnedHostBuffer, usize) -> Result<(), HipError>,
+    {
+        if batch_count == 0 {
+            return Ok(HipPipelineTelemetry::default());
+        }
+
+        struct CleanupGuard<'a> {
+            pipe: &'a mut HipTripleBufferedPipeline,
+            armed: bool,
+        }
+
+        impl Drop for CleanupGuard<'_> {
+            fn drop(&mut self) {
+                if self.armed {
+                    let _ = self.pipe.synchronize_all();
+                    for slot in &mut self.pipe.slots {
+                        slot.in_flight = None;
+                    }
+                }
+            }
+        }
+
+        let mut guard = CleanupGuard {
+            pipe: self,
+            armed: true,
+        };
+        let res =
+            guard
+                .pipe
+                .run_batches_inner(batch_count, fill_input, enqueue_compute, consume_output);
+        if res.is_ok() {
+            guard.armed = false;
+        }
+        res
+    }
+
+    fn drain_slot<FOut>(
+        slot: &mut PipelineSlot,
+        telemetry: &mut HipPipelineTelemetry,
+        consume_output: &mut FOut,
+    ) -> Result<(), HipError>
+    where
+        FOut: FnMut(usize, &PinnedHostBuffer, usize) -> Result<(), HipError>,
+    {
+        let Some(meta) = slot.in_flight.take() else {
+            return Ok(());
+        };
+        slot.d2h_done.synchronize()?;
+
+        if let Some(ref start) = slot.h2d_start
+            && let Ok(ms) = slot.h2d_done.elapsed_ms_since(start)
+            && ms.is_finite()
+            && ms >= 0.0
+        {
+            telemetry.total_h2d_ms += f64::from(ms);
+        }
+        if let Some(ref start) = slot.compute_start
+            && let Ok(ms) = slot.compute_done.elapsed_ms_since(start)
+            && ms.is_finite()
+            && ms >= 0.0
+        {
+            telemetry.total_compute_ms += f64::from(ms);
+        }
+        if let Some(ref start) = slot.d2h_start
+            && let Ok(ms) = slot.d2h_done.elapsed_ms_since(start)
+            && ms.is_finite()
+            && ms >= 0.0
+        {
+            telemetry.total_d2h_ms += f64::from(ms);
+        }
+        telemetry.batches += 1;
+        telemetry.total_h2d_bytes = telemetry
+            .total_h2d_bytes
+            .saturating_add(meta.in_bytes as u64);
+        telemetry.total_d2h_bytes = telemetry
+            .total_d2h_bytes
+            .saturating_add(meta.out_bytes as u64);
+
+        consume_output(meta.batch_idx, &slot.pinned_out, meta.out_bytes)
+    }
+
+    fn run_batches_inner<FIn, FComp, FOut>(
+        &mut self,
+        batch_count: usize,
+        mut fill_input: FIn,
+        mut enqueue_compute: FComp,
+        mut consume_output: FOut,
+    ) -> Result<HipPipelineTelemetry, HipError>
+    where
+        FIn: FnMut(usize, &mut PinnedHostBuffer) -> Result<usize, HipError>,
+        FComp: FnMut(usize, &HipFlight, &HipBuffer, &mut HipBuffer) -> Result<usize, HipError>,
+        FOut: FnMut(usize, &PinnedHostBuffer, usize) -> Result<(), HipError>,
+    {
+        let mut telemetry = HipPipelineTelemetry::default();
+        let wall_t0 = Instant::now();
+
+        for batch_idx in 0..batch_count {
+            let slot_idx = batch_idx % Self::SLOTS;
+            let slot = &mut self.slots[slot_idx];
+
+            // Wait for and consume the previous batch in this ring slot before reusing its buffers.
+            if slot.in_flight.is_some() {
+                Self::drain_slot(slot, &mut telemetry, &mut consume_output)?;
+            }
+
+            let in_bytes = fill_input(batch_idx, &mut slot.pinned_in)?;
+            if in_bytes > self.input_bytes {
+                return Err(HipError::InvalidArgument {
+                    message: format!(
+                        "HipTripleBufferedPipeline H2D size {in_bytes} exceeds slot capacity {}",
+                        self.input_bytes
+                    ),
+                });
+            }
+
+            // Stage 1: H2D pinned DMA upload on `h2d` stream.
+            if let Some(ref start) = slot.h2d_start {
+                self.h2d.record_event(start)?;
+            }
+            // SAFETY: `slot.pinned_in` and `slot.dev_in` are owned by `self`, remain idle until
+            // `slot.d2h_done.synchronize()` (or `CleanupGuard` on error/unwind), and bounds are verified.
+            unsafe {
+                self.h2d
+                    .upload_async(&slot.pinned_in, &mut slot.dev_in, in_bytes)?;
+            }
+            self.h2d.record_event(&slot.h2d_done)?;
+
+            // Stage 2: GPU compute on `compute` stream waiting strictly on `h2d_done`.
+            self.compute.wait_event(&slot.h2d_done)?;
+            if let Some(ref start) = slot.compute_start {
+                self.compute.record_event(start)?;
+            }
+            let out_bytes =
+                enqueue_compute(batch_idx, &self.compute, &slot.dev_in, &mut slot.dev_out)?;
+            if out_bytes > self.output_bytes {
+                return Err(HipError::InvalidArgument {
+                    message: format!(
+                        "HipTripleBufferedPipeline D2H size {out_bytes} exceeds slot capacity {}",
+                        self.output_bytes
+                    ),
+                });
+            }
+            self.compute.record_event(&slot.compute_done)?;
+
+            // Stage 3: D2H pinned DMA download on `d2h` stream waiting strictly on `compute_done`.
+            self.d2h.wait_event(&slot.compute_done)?;
+            if let Some(ref start) = slot.d2h_start {
+                self.d2h.record_event(start)?;
+            }
+            // SAFETY: `slot.dev_out` and `slot.pinned_out` are owned by `self`, remain untouched
+            // on the host until `slot.d2h_done.synchronize()`, and bounds are verified.
+            unsafe {
+                self.d2h
+                    .download_async(&slot.dev_out, &mut slot.pinned_out, out_bytes)?;
+            }
+            self.d2h.record_event(&slot.d2h_done)?;
+
+            slot.in_flight = Some(InFlightBatch {
+                batch_idx,
+                in_bytes,
+                out_bytes,
+            });
+        }
+
+        // Drain the final up-to-3 in-flight batches in strict FIFO submission order.
+        let first_tail = batch_count.saturating_sub(Self::SLOTS);
+        for tail_batch in first_tail..batch_count {
+            let slot_idx = tail_batch % Self::SLOTS;
+            Self::drain_slot(
+                &mut self.slots[slot_idx],
+                &mut telemetry,
+                &mut consume_output,
+            )?;
+        }
+
+        telemetry.wall_ms = wall_t0.elapsed().as_secs_f64() * 1e3;
+        Ok(telemetry)
+    }
+}
+
+impl Drop for HipTripleBufferedPipeline {
+    fn drop(&mut self) {
+        let _ = self.synchronize_all();
+    }
+}

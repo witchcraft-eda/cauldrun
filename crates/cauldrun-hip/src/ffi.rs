@@ -26,6 +26,8 @@ mod native {
     pub(crate) const HIP_EVENT_DEFAULT: c_uint = 0x0;
     pub(crate) const HIP_EVENT_DISABLE_TIMING: c_uint = 0x02;
     pub(crate) const HIP_FUNC_ATTRIBUTE_MAX_THREADS_PER_BLOCK: c_int = 0;
+    pub(crate) const HIP_STREAM_CAPTURE_MODE_THREAD_LOCAL: c_int = 1;
+    pub(crate) const HIP_STREAM_CAPTURE_STATUS_ACTIVE: c_int = 1;
 
     pub(crate) const HIPRTC_SUCCESS: c_int = 0;
 
@@ -33,6 +35,9 @@ mod native {
     pub(crate) type HipEvent = *mut c_void;
     pub(crate) type HipModule = *mut c_void;
     pub(crate) type HipFunction = *mut c_void;
+    pub(crate) type HipGraphHandle = *mut c_void;
+    pub(crate) type HipGraphExecHandle = *mut c_void;
+    pub(crate) type HipGraphNodeHandle = *mut c_void;
     type HiprtcProgram = *mut c_void;
 
     thread_local! {
@@ -524,6 +529,28 @@ mod native {
         hip_stream_synchronize: unsafe extern "C" fn(HipStream) -> c_int,
         hip_stream_query: unsafe extern "C" fn(HipStream) -> c_int,
         hip_stream_wait_event: unsafe extern "C" fn(HipStream, HipEvent, c_uint) -> c_int,
+        hip_stream_begin_capture: Option<unsafe extern "C" fn(HipStream, c_int) -> c_int>,
+        hip_stream_end_capture:
+            Option<unsafe extern "C" fn(HipStream, *mut HipGraphHandle) -> c_int>,
+        hip_stream_is_capturing: Option<unsafe extern "C" fn(HipStream, *mut c_int) -> c_int>,
+        hip_graph_destroy: Option<unsafe extern "C" fn(HipGraphHandle) -> c_int>,
+        hip_graph_get_nodes: Option<
+            unsafe extern "C" fn(HipGraphHandle, *mut HipGraphNodeHandle, *mut usize) -> c_int,
+        >,
+        hip_graph_instantiate: Option<
+            unsafe extern "C" fn(
+                *mut HipGraphExecHandle,
+                HipGraphHandle,
+                *mut HipGraphNodeHandle,
+                *mut c_char,
+                usize,
+            ) -> c_int,
+        >,
+        hip_graph_instantiate_with_flags:
+            Option<unsafe extern "C" fn(*mut HipGraphExecHandle, HipGraphHandle, u64) -> c_int>,
+        hip_graph_launch: Option<unsafe extern "C" fn(HipGraphExecHandle, HipStream) -> c_int>,
+        hip_graph_upload: Option<unsafe extern "C" fn(HipGraphExecHandle, HipStream) -> c_int>,
+        hip_graph_exec_destroy: Option<unsafe extern "C" fn(HipGraphExecHandle) -> c_int>,
         hip_event_create_with_flags: unsafe extern "C" fn(*mut HipEvent, c_uint) -> c_int,
         hip_event_destroy: unsafe extern "C" fn(HipEvent) -> c_int,
         hip_event_record: unsafe extern "C" fn(HipEvent, HipStream) -> c_int,
@@ -695,6 +722,66 @@ mod native {
                     b"hipStreamWaitEvent\0",
                     unsafe extern "C" fn(HipStream, HipEvent, c_uint) -> c_int
                 ),
+                hip_stream_begin_capture: load_opt_sym!(
+                    &hip_lib,
+                    b"hipStreamBeginCapture\0",
+                    unsafe extern "C" fn(HipStream, c_int) -> c_int
+                ),
+                hip_stream_end_capture: load_opt_sym!(
+                    &hip_lib,
+                    b"hipStreamEndCapture\0",
+                    unsafe extern "C" fn(HipStream, *mut HipGraphHandle) -> c_int
+                ),
+                hip_stream_is_capturing: load_opt_sym!(
+                    &hip_lib,
+                    b"hipStreamIsCapturing\0",
+                    unsafe extern "C" fn(HipStream, *mut c_int) -> c_int
+                ),
+                hip_graph_destroy: load_opt_sym!(
+                    &hip_lib,
+                    b"hipGraphDestroy\0",
+                    unsafe extern "C" fn(HipGraphHandle) -> c_int
+                ),
+                hip_graph_get_nodes: load_opt_sym!(
+                    &hip_lib,
+                    b"hipGraphGetNodes\0",
+                    unsafe extern "C" fn(
+                        HipGraphHandle,
+                        *mut HipGraphNodeHandle,
+                        *mut usize,
+                    ) -> c_int
+                ),
+                hip_graph_instantiate: load_opt_sym!(
+                    &hip_lib,
+                    b"hipGraphInstantiate\0",
+                    unsafe extern "C" fn(
+                        *mut HipGraphExecHandle,
+                        HipGraphHandle,
+                        *mut HipGraphNodeHandle,
+                        *mut c_char,
+                        usize,
+                    ) -> c_int
+                ),
+                hip_graph_instantiate_with_flags: load_opt_sym!(
+                    &hip_lib,
+                    b"hipGraphInstantiateWithFlags\0",
+                    unsafe extern "C" fn(*mut HipGraphExecHandle, HipGraphHandle, u64) -> c_int
+                ),
+                hip_graph_launch: load_opt_sym!(
+                    &hip_lib,
+                    b"hipGraphLaunch\0",
+                    unsafe extern "C" fn(HipGraphExecHandle, HipStream) -> c_int
+                ),
+                hip_graph_upload: load_opt_sym!(
+                    &hip_lib,
+                    b"hipGraphUpload\0",
+                    unsafe extern "C" fn(HipGraphExecHandle, HipStream) -> c_int
+                ),
+                hip_graph_exec_destroy: load_opt_sym!(
+                    &hip_lib,
+                    b"hipGraphExecDestroy\0",
+                    unsafe extern "C" fn(HipGraphExecHandle) -> c_int
+                ),
                 hip_event_create_with_flags: load_sym!(
                     &hip_lib,
                     b"hipEventCreateWithFlags\0",
@@ -823,6 +910,18 @@ mod native {
                     message: format!("{op} failed: {} (code {code})", self.error_string(code)),
                 })
             }
+        }
+
+        /// Return `true` when all required HIP Graph capture & replay symbols are loaded.
+        #[inline]
+        pub(crate) fn supports_graphs(&self) -> bool {
+            self.hip_stream_begin_capture.is_some()
+                && self.hip_stream_end_capture.is_some()
+                && self.hip_graph_destroy.is_some()
+                && (self.hip_graph_instantiate.is_some()
+                    || self.hip_graph_instantiate_with_flags.is_some())
+                && self.hip_graph_launch.is_some()
+                && self.hip_graph_exec_destroy.is_some()
         }
 
         /// Ensure the calling OS thread's active HIP device is `device_id`.
@@ -1400,6 +1499,16 @@ mod native {
             })
         }
 
+        #[inline]
+        pub(crate) fn device_id(&self) -> i32 {
+            self.device_id
+        }
+
+        #[inline]
+        pub(crate) fn timing_enabled(&self) -> bool {
+            self.timing_enabled
+        }
+
         pub(crate) fn record(&self, stream: HipStream) -> Result<(), HipError> {
             self.syms.ensure_device(self.device_id)?;
             // SAFETY: `self.raw` and `stream` are valid handles for `self.device_id`.
@@ -1440,6 +1549,12 @@ mod native {
             if !self.timing_enabled || !end.timing_enabled {
                 return Err(HipError::InvalidArgument {
                     message: "cannot compute elapsed_ms on events created without timing".into(),
+                });
+            }
+            if self.device_id != end.device_id {
+                return Err(HipError::InvalidArgument {
+                    message: "cannot compute elapsed_ms across events from different HIP devices"
+                        .into(),
                 });
             }
             self.syms.ensure_device(self.device_id)?;
@@ -1524,10 +1639,123 @@ mod native {
         }
 
         pub(crate) fn wait_event(&self, event: &RawEvent) -> Result<(), HipError> {
+            if self.device_id != event.device_id {
+                return Err(HipError::InvalidArgument {
+                    message: "cannot wait on a HipEvent belonging to a different HIP device".into(),
+                });
+            }
             self.syms.ensure_device(self.device_id)?;
             // SAFETY: Valid stream and event handles; flags must be 0 per HIP spec.
             let rc = unsafe { (self.syms.hip_stream_wait_event)(self.raw, event.raw, 0) };
             self.syms.check("hipStreamWaitEvent", rc)
+        }
+
+        pub(crate) fn begin_capture(&self) -> Result<(), HipError> {
+            if !self.syms.supports_graphs() {
+                return Err(HipError::Unavailable);
+            }
+            let begin = self
+                .syms
+                .hip_stream_begin_capture
+                .ok_or(HipError::Unavailable)?;
+            self.syms.ensure_device(self.device_id)?;
+            // SAFETY: `self.raw` is a valid non-blocking `hipStream_t` and thread-local capture
+            // mode isolates graph capture to the calling host thread.
+            let rc = unsafe { begin(self.raw, HIP_STREAM_CAPTURE_MODE_THREAD_LOCAL) };
+            self.syms.check("hipStreamBeginCapture", rc)
+        }
+
+        pub(crate) fn end_capture(&self) -> Result<RawGraph, HipError> {
+            let end = self
+                .syms
+                .hip_stream_end_capture
+                .ok_or(HipError::Unavailable)?;
+            self.syms.ensure_device(self.device_id)?;
+            let mut graph: HipGraphHandle = ptr::null_mut();
+            // SAFETY: `self.raw` is actively capturing and `graph` is a valid out-pointer.
+            let rc = unsafe { end(self.raw, &mut graph) };
+            self.syms.check("hipStreamEndCapture", rc)?;
+            if graph.is_null() {
+                return Err(HipError::ExecutionFailed {
+                    message: "hipStreamEndCapture returned a null hipGraph_t".into(),
+                });
+            }
+            let node_count = query_graph_node_count(&self.syms, graph);
+            Ok(RawGraph {
+                syms: Arc::clone(&self.syms),
+                device_id: self.device_id,
+                raw: graph,
+                node_count,
+            })
+        }
+
+        pub(crate) fn abort_capture(&self) {
+            let Some(end) = self.syms.hip_stream_end_capture else {
+                return;
+            };
+            let _ = self.syms.ensure_device(self.device_id);
+            let mut graph: HipGraphHandle = ptr::null_mut();
+            // SAFETY: Best-effort termination of an in-progress stream capture on error/unwind.
+            let rc = unsafe { end(self.raw, &mut graph) };
+            if rc == HIP_SUCCESS
+                && !graph.is_null()
+                && let Some(destroy) = self.syms.hip_graph_destroy
+            {
+                // SAFETY: Releases the partial `hipGraph_t` returned by aborted capture.
+                unsafe {
+                    let _ = destroy(graph);
+                }
+            }
+        }
+
+        pub(crate) fn is_capturing(&self) -> Result<bool, HipError> {
+            let Some(query) = self.syms.hip_stream_is_capturing else {
+                return Err(HipError::Unavailable);
+            };
+            self.syms.ensure_device(self.device_id)?;
+            let mut status: c_int = 0;
+            // SAFETY: `self.raw` is a valid `hipStream_t` and `status` is writable.
+            let rc = unsafe { query(self.raw, &mut status) };
+            self.syms.check("hipStreamIsCapturing", rc)?;
+            Ok(status == HIP_STREAM_CAPTURE_STATUS_ACTIVE)
+        }
+
+        /// Pre-upload an instantiated executable graph (`hipGraphUpload`) to the GPU on this stream.
+        pub(crate) fn upload_graph(&self, exec: &RawGraphExec) -> Result<(), HipError> {
+            if self.device_id != exec.device_id {
+                return Err(HipError::InvalidArgument {
+                    message: "cannot upload HipGraphExec on a HipFlight from a different device"
+                        .into(),
+                });
+            }
+            let Some(upload) = self.syms.hip_graph_upload else {
+                // Older HIP runtimes without `hipGraphUpload` upload lazily on first launch.
+                return Ok(());
+            };
+            self.syms.ensure_device(self.device_id)?;
+            // SAFETY: `exec.raw` and `self.raw` are valid handles bound to `self.device_id`.
+            let rc = unsafe { upload(exec.raw, self.raw) };
+            self.syms.check("hipGraphUpload", rc)
+        }
+
+        /// Launch an instantiated executable graph (`hipGraphExec_t`) asynchronously on this stream.
+        ///
+        /// # Safety
+        /// Caller must ensure every device/pinned buffer and compiled module referenced by the
+        /// captured graph remains alive and race-free until this stream completes.
+        pub(crate) unsafe fn launch_graph(&self, exec: &RawGraphExec) -> Result<(), HipError> {
+            if self.device_id != exec.device_id {
+                return Err(HipError::InvalidArgument {
+                    message: "cannot launch HipGraphExec on a HipFlight from a different device"
+                        .into(),
+                });
+            }
+            let launch = self.syms.hip_graph_launch.ok_or(HipError::Unavailable)?;
+            self.syms.ensure_device(self.device_id)?;
+            // SAFETY: `exec.raw` and `self.raw` are valid handles for `self.device_id`; caller
+            // guarantees all captured buffer and module lifetimes through stream completion.
+            let rc = unsafe { launch(exec.raw, self.raw) };
+            self.syms.check("hipGraphLaunch", rc)
         }
 
         /// Enqueue an asynchronous H2D copy on this stream.
@@ -1676,9 +1904,149 @@ mod native {
             }
         }
     }
+
+    fn query_graph_node_count(syms: &HipSymbols, graph: HipGraphHandle) -> usize {
+        let Some(get_nodes) = syms.hip_graph_get_nodes else {
+            return 0;
+        };
+        let mut count: usize = 0;
+        // SAFETY: Passing `nodes = NULL` queries the total node count in `graph` per HIP C ABI.
+        let rc = unsafe { get_nodes(graph, ptr::null_mut(), &mut count) };
+        if rc == HIP_SUCCESS { count } else { 0 }
+    }
+
+    // ---- RAII Captured Graph (`hipGraph_t`) ----
+
+    pub(crate) struct RawGraph {
+        syms: Arc<HipSymbols>,
+        device_id: i32,
+        raw: HipGraphHandle,
+        node_count: usize,
+    }
+
+    // SAFETY: `hipGraph_t` is an immutable captured graph topology after `hipStreamEndCapture`;
+    // `Arc<HipSymbols>` keeps the loaded HIP runtime alive through `Drop`.
+    unsafe impl Send for RawGraph {}
+    unsafe impl Sync for RawGraph {}
+
+    impl RawGraph {
+        #[inline]
+        pub(crate) fn device_id(&self) -> i32 {
+            self.device_id
+        }
+
+        #[inline]
+        pub(crate) fn node_count(&self) -> usize {
+            self.node_count
+        }
+
+        pub(crate) fn instantiate(&self) -> Result<RawGraphExec, HipError> {
+            self.syms.ensure_device(self.device_id)?;
+            let mut exec: HipGraphExecHandle = ptr::null_mut();
+
+            if let Some(inst) = self.syms.hip_graph_instantiate {
+                let mut err_node: HipGraphNodeHandle = ptr::null_mut();
+                let mut log_buf = [0 as c_char; 256];
+                // SAFETY: Valid `hipGraph_t`, writable out-pointers, and 256-byte NUL-safe log buffer.
+                let rc = unsafe {
+                    inst(
+                        &mut exec,
+                        self.raw,
+                        &mut err_node,
+                        log_buf.as_mut_ptr(),
+                        log_buf.len(),
+                    )
+                };
+                if rc != HIP_SUCCESS || exec.is_null() {
+                    let diag = c_char_buf_to_string(&log_buf);
+                    let suffix = if diag.is_empty() {
+                        String::new()
+                    } else {
+                        format!(": {diag}")
+                    };
+                    return Err(HipError::ExecutionFailed {
+                        message: format!(
+                            "hipGraphInstantiate failed: {} (code {rc}){suffix}",
+                            self.syms.error_string(rc)
+                        ),
+                    });
+                }
+            } else if let Some(inst_flags) = self.syms.hip_graph_instantiate_with_flags {
+                // SAFETY: Valid `hipGraph_t`, writable out-pointer, and flags = 0.
+                let rc = unsafe { inst_flags(&mut exec, self.raw, 0) };
+                self.syms.check("hipGraphInstantiateWithFlags", rc)?;
+                if exec.is_null() {
+                    return Err(HipError::ExecutionFailed {
+                        message: "hipGraphInstantiateWithFlags returned a null hipGraphExec_t"
+                            .into(),
+                    });
+                }
+            } else {
+                return Err(HipError::Unavailable);
+            }
+
+            Ok(RawGraphExec {
+                syms: Arc::clone(&self.syms),
+                device_id: self.device_id,
+                raw: exec,
+                node_count: self.node_count,
+            })
+        }
+    }
+
+    impl Drop for RawGraph {
+        fn drop(&mut self) {
+            let _ = self.syms.ensure_device(self.device_id);
+            if let Some(destroy) = self.syms.hip_graph_destroy {
+                // SAFETY: `self.raw` was produced by `hipStreamEndCapture` and is uniquely owned.
+                unsafe {
+                    let _ = destroy(self.raw);
+                }
+            }
+        }
+    }
+
+    // ---- RAII Instantiated Executable Graph (`hipGraphExec_t`) ----
+
+    pub(crate) struct RawGraphExec {
+        syms: Arc<HipSymbols>,
+        device_id: i32,
+        raw: HipGraphExecHandle,
+        node_count: usize,
+    }
+
+    // SAFETY: `hipGraphExec_t` is uniquely owned here and kept alive alongside `Arc<HipSymbols>`;
+    // concurrent launches serialize on stream submission per HIP runtime rules.
+    unsafe impl Send for RawGraphExec {}
+    unsafe impl Sync for RawGraphExec {}
+
+    impl RawGraphExec {
+        #[inline]
+        pub(crate) fn device_id(&self) -> i32 {
+            self.device_id
+        }
+
+        #[inline]
+        pub(crate) fn node_count(&self) -> usize {
+            self.node_count
+        }
+    }
+
+    impl Drop for RawGraphExec {
+        fn drop(&mut self) {
+            let _ = self.syms.ensure_device(self.device_id);
+            if let Some(destroy) = self.syms.hip_graph_exec_destroy {
+                // SAFETY: `self.raw` was created by `hipGraphInstantiate*` and is uniquely owned.
+                unsafe {
+                    let _ = destroy(self.raw);
+                }
+            }
+        }
+    }
 }
 
 #[cfg(all(any(target_os = "windows", target_os = "linux"), not(miri)))]
 pub(crate) use native::{
-    HipSymbols, RawDeviceBuffer, RawEvent, RawFunction, RawModule, RawPinnedBuffer, RawStream,
+    HipSymbols, RawDeviceBuffer, RawEvent, RawFunction, RawGraph, RawGraphExec, RawModule,
+    RawPinnedBuffer, RawStream,
 };

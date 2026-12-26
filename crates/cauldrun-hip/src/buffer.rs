@@ -164,18 +164,31 @@ impl HipKernelArgs {
         self.offsets.push(word_offset * 8);
     }
 
-    /// Build a `kernelParams` pointer array pointing into `self.storage`.
-    /// The returned pointers remain valid while `self` is not mutated or dropped.
+    /// Invoke `f` with a stack-allocated `kernelParams` pointer slice for `<= 16` arguments
+    /// (zero heap allocation on the hot launch path), falling back to a heap `Vec` only when a
+    /// kernel takes more than 16 arguments.
     #[cfg_attr(
         not(all(any(target_os = "windows", target_os = "linux"), not(miri))),
         allow(dead_code)
     )]
-    pub(crate) fn as_param_ptrs(&self) -> Vec<*mut c_void> {
+    pub(crate) fn with_param_ptrs<R>(&self, f: impl FnOnce(&mut [*mut c_void]) -> R) -> R {
+        const STACK_CAP: usize = 16;
         let base = self.storage.as_ptr().cast::<u8>() as usize;
-        self.offsets
-            .iter()
-            .map(|&off| (base + off) as *mut c_void)
-            .collect()
+        let n = self.offsets.len();
+        if n <= STACK_CAP {
+            let mut stack = [std::ptr::null_mut::<c_void>(); STACK_CAP];
+            for (dst, &off) in stack.iter_mut().zip(self.offsets.iter()) {
+                *dst = (base + off) as *mut c_void;
+            }
+            f(&mut stack[..n])
+        } else {
+            let mut heap: Vec<*mut c_void> = self
+                .offsets
+                .iter()
+                .map(|&off| (base + off) as *mut c_void)
+                .collect();
+            f(&mut heap)
+        }
     }
 }
 
