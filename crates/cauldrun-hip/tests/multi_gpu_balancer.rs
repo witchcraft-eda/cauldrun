@@ -156,6 +156,7 @@ extern "C" __global__ void multigpu_ds_scale(
         assert!(rel < 1e-13, "multigpu ds mismatch at {i}: rel={rel:.3e}");
     }
 
+    #[allow(clippy::drop_non_drop)] // HipBuffer is a zero-sized stub on macOS / non-HIP hosts.
     drop(_vram_probe);
     multi.release_device(chosen_id, 32 * 1024 * 1024);
     multi.refresh_vram();
