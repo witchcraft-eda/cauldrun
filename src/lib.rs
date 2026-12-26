@@ -10,6 +10,7 @@ extern crate std;
 
 pub use cauldrun_core as core;
 pub use cauldrun_core::compute;
+pub use cauldrun_core::ds;
 pub use cauldrun_core::hash;
 pub use cauldrun_core::trace;
 
@@ -32,7 +33,8 @@ pub use cauldrun_core::{
     DeviceScheduler, Executor, Fission, GpuDeviceSlot, GpuDispatchRequest, JobPriority,
     KernelPreference, LANE_ALIGN, MatrixUnitGovernor, MatrixUnitLease, MemBuffer, MemStack,
     MemoryArchitecture, MemoryBudget, MemoryBudgetExceeded, MemoryReservation, MultiGpuBalancer,
-    ParallelBackend, Scratch, ScratchError, Sha256, StackReq, fission_scratch_req_for_lanes,
+    ParallelBackend, Scratch, ScratchError, Sha256, StackReq, c64_to_dsc, checked_c64_to_dsc,
+    checked_f64_to_ds, ds_to_f64, dsc_to_c64, f64_to_ds, fission_scratch_req_for_lanes,
 };
 
 #[cfg(feature = "std")]
@@ -175,8 +177,7 @@ pub use cauldrun_metal::{
     DS_FLOAT2_MSL_HEADER, METAL_PAGE_ALIGN, MetalArenaStats, MetalBufferBinding, MetalBytesBinding,
     MetalComputeGraph, MetalContext, MetalDispatchReceipt, MetalDispatchSpec, MetalError,
     MetalFlight, MetalPipeline, MetalPod, MtlSize, SharedBufferLease, SharedMetalArena,
-    SharedMetalBuffer, align_metal_bytes, checked_align_metal_bytes, checked_f64_to_ds, ds_to_f64,
-    f64_to_ds,
+    SharedMetalBuffer, align_metal_bytes, checked_align_metal_bytes,
 };
 
 #[cfg(feature = "hip")]
@@ -184,12 +185,8 @@ pub use cauldrun_hip::{
     DS_FLOAT2_HIP_HEADER, Dim3, HIP_BUFFER_ALIGN, HipArchFamily, HipArena, HipArenaStats,
     HipBuffer, HipBufferLease, HipCacheStats, HipCompileOptions, HipComputeGraph, HipContext,
     HipDeviceInfo, HipError, HipEvent, HipFlight, HipFp64Preference, HipKernelArgs, HipPipeline,
-    HipPod, PinnedBufferLease, PinnedHostBuffer, align_hip_bytes, c64_to_dsc,
-    checked_align_hip_bytes, dsc_to_c64,
+    HipPod, PinnedBufferLease, PinnedHostBuffer, align_hip_bytes, checked_align_hip_bytes,
 };
-
-#[cfg(all(feature = "hip", not(feature = "metal")))]
-pub use cauldrun_hip::{checked_f64_to_ds, ds_to_f64, f64_to_ds};
 
 #[cfg(feature = "cluster")]
 pub use cauldrun_cluster::{

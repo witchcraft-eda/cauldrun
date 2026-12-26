@@ -26,7 +26,8 @@ pub use compute_impl::HipComputeGraph;
 pub use context::HipContext;
 pub use device::{HipArchFamily, HipDeviceInfo, HipFp64Preference};
 pub use ds::{
-    DS_FLOAT2_HIP_HEADER, c64_to_dsc, checked_f64_to_ds, ds_to_f64, dsc_to_c64, f64_to_ds,
+    DS_FLOAT2_HIP_HEADER, c64_to_dsc, checked_c64_to_dsc, checked_f64_to_ds, ds_to_f64, dsc_to_c64,
+    f64_to_ds,
 };
 pub use flight::{HipEvent, HipFlight};
 pub use pipeline::{Dim3, HipCacheStats, HipCompileOptions, HipPipeline};

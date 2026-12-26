@@ -17,6 +17,7 @@ pub mod accelerator;
 #[cfg(feature = "alloc")]
 pub mod compute;
 pub mod coprocessor;
+pub mod ds;
 pub mod exec;
 pub mod hash;
 pub mod memory;
@@ -46,6 +47,7 @@ pub use coprocessor::{
 };
 #[cfg(feature = "std")]
 pub use coprocessor::{default_matrix_governor, register_default_matrix_governor};
+pub use ds::{c64_to_dsc, checked_c64_to_dsc, checked_f64_to_ds, ds_to_f64, dsc_to_c64, f64_to_ds};
 
 #[cfg(feature = "alloc")]
 pub use exec::DeterministicBackend;
