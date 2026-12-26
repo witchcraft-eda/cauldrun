@@ -22,8 +22,9 @@
 use crate::policy::SchedulerPolicy;
 use crate::scheduler::{CachePadded, JobPriority};
 use crate::sme2::Sme2Governor;
+use crate::thermal::{ThermalState, detect_thermal_state};
 use std::collections::BTreeMap;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock, Weak};
 use std::time::{Duration, Instant};
 
@@ -109,6 +110,8 @@ pub struct ArbiterStatsSnapshot {
     pub batch_lane_caps_applied: u64,
     /// Batch permit attempts that respected an interactive SME2 reservation.
     pub batch_sme2_reservations_enforced: u64,
+    /// Current effective thermal pressure state observed by the arbiter.
+    pub thermal_state: ThermalState,
 }
 
 static MONO_EPOCH: OnceLock<Instant> = OnceLock::new();
@@ -151,6 +154,8 @@ pub struct HardwareArbiter {
     metal_slice_max_us: CachePadded<AtomicU64>,
     batch_lane_caps_applied: CachePadded<AtomicU64>,
     batch_sme2_reservations_enforced: CachePadded<AtomicU64>,
+    thermal_override: AtomicU8,
+    thermal_throttling_enabled: AtomicBool,
 }
 
 static GLOBAL_HARDWARE_ARBITER: OnceLock<HardwareArbiter> = OnceLock::new();
@@ -188,6 +193,7 @@ impl HardwareArbiter {
             Self::new_inner(
                 SchedulerPolicy::default_for_host().clone(),
                 GovernorBinding::Global,
+                true,
             )
         });
         cauldrun_core::accelerator::register_device_scheduler(host);
@@ -197,7 +203,7 @@ impl HardwareArbiter {
     /// Construct an isolated [`HardwareArbiter`] for deterministic unit & stress testing
     /// without touching any process-wide singleton.
     pub fn with_policy(policy: SchedulerPolicy) -> Self {
-        Self::new_inner(policy, GovernorBinding::Local(OnceLock::new()))
+        Self::new_inner(policy, GovernorBinding::Local(OnceLock::new()), false)
     }
 
     pub(crate) fn attach_governor(&self, governor: Weak<Sme2Governor>) {
@@ -206,7 +212,11 @@ impl HardwareArbiter {
         }
     }
 
-    fn new_inner(policy: SchedulerPolicy, governor: GovernorBinding) -> Self {
+    fn new_inner(
+        policy: SchedulerPolicy,
+        governor: GovernorBinding,
+        thermal_throttling_enabled: bool,
+    ) -> Self {
         Self {
             policy,
             governor,
@@ -221,6 +231,44 @@ impl HardwareArbiter {
             metal_slice_max_us: CachePadded::new(AtomicU64::new(0)),
             batch_lane_caps_applied: CachePadded::new(AtomicU64::new(0)),
             batch_sme2_reservations_enforced: CachePadded::new(AtomicU64::new(0)),
+            thermal_override: AtomicU8::new(0),
+            thermal_throttling_enabled: AtomicBool::new(thermal_throttling_enabled),
+        }
+    }
+
+    /// Enable or disable live OS thermal-state probing for background batch throttling.
+    #[inline]
+    pub fn set_thermal_throttling_enabled(&self, enabled: bool) {
+        self.thermal_throttling_enabled
+            .store(enabled, Ordering::Release);
+    }
+
+    /// Return `true` if live OS thermal-state throttling is enabled on this arbiter.
+    #[inline]
+    pub fn thermal_throttling_enabled(&self) -> bool {
+        self.thermal_throttling_enabled.load(Ordering::Acquire)
+    }
+
+    /// Override the thermal state observed by this arbiter (useful for deterministic testing or
+    /// host-driven power-management hints). Pass `None` to restore live OS probing.
+    #[inline]
+    pub fn set_thermal_override(&self, state: Option<ThermalState>) {
+        let encoded = state.map_or(0, ThermalState::to_u8);
+        self.thermal_override.store(encoded, Ordering::Release);
+    }
+
+    /// Current effective [`ThermalState`] governing background batch duty-cycle scaling.
+    #[inline]
+    pub fn thermal_state(&self) -> ThermalState {
+        let raw = self.thermal_override.load(Ordering::Acquire);
+        if let Some(overridden) = ThermalState::from_u8(raw) {
+            return overridden;
+        }
+
+        if self.thermal_throttling_enabled.load(Ordering::Acquire) {
+            detect_thermal_state()
+        } else {
+            ThermalState::Nominal
         }
     }
 
@@ -479,7 +527,11 @@ impl HardwareArbiter {
     }
 
     /// Effective lane cap for a `WorkScheduler` job of `priority`, returning `None` when
-    /// unconstrained (`Interactive`, or `Batch` in `FullThroughputBatch` mode).
+    /// unconstrained (`Interactive`, or `Batch` in `FullThroughputBatch` mode under normal thermals).
+    ///
+    /// Under `ThermalState::Serious` or `ThermalState::Critical`, background `JobPriority::Batch`
+    /// jobs shed E-core and fast-lane duty cycle while `JobPriority::Interactive` remains 100%
+    /// unconstrained.
     #[inline]
     pub fn effective_lane_cap_for(
         &self,
@@ -487,18 +539,46 @@ impl HardwareArbiter {
         priority: JobPriority,
         fast_cores_only: bool,
     ) -> Option<usize> {
-        if priority == JobPriority::Interactive || !self.is_interactive_lease_active() {
+        if priority == JobPriority::Interactive {
             return None;
         }
-        let batch_fast = self.batch_fast_lane_cap_for(policy);
+
+        let lease_active = self.is_interactive_lease_active();
+        let thermal = self.thermal_state();
+
+        if !lease_active && matches!(thermal, ThermalState::Nominal | ThermalState::Fair) {
+            return None;
+        }
+
+        let mut batch_fast = if lease_active {
+            self.batch_fast_lane_cap_for(policy)
+        } else {
+            policy.fast_lanes.max(1)
+        };
+
+        let mut eff = if policy.use_ecores_for_coarse_batch {
+            policy.efficiency_lanes
+        } else {
+            0
+        };
+
+        match thermal {
+            ThermalState::Serious => {
+                batch_fast = ((batch_fast * 3) / 4).max(1);
+                if eff > 0 {
+                    eff = (eff / 2).max(1);
+                }
+            }
+            ThermalState::Critical => {
+                batch_fast = (batch_fast / 2).max(1);
+                eff = 0;
+            }
+            ThermalState::Nominal | ThermalState::Fair => {}
+        }
+
         if fast_cores_only {
             Some(batch_fast)
         } else {
-            let eff = if policy.use_ecores_for_coarse_batch {
-                policy.efficiency_lanes
-            } else {
-                0
-            };
             Some(batch_fast.saturating_add(eff).max(1))
         }
     }
@@ -537,17 +617,33 @@ impl HardwareArbiter {
     ///
     /// - `JobPriority::Interactive` -> `None` (never throttled, single-encoder fast path).
     /// - `JobPriority::Batch` while [`InteractiveLease`] active -> `Some(<= 2.0 ms)`.
-    /// - `JobPriority::Batch` while unleased -> `None` (`100%` unchunked single-encoder throughput).
+    /// - `JobPriority::Batch` under `ThermalState::Serious` / `Critical` -> `Some(<= 1.5 ms)` /
+    ///   `Some(<= 750 µs)` even when unleased so sustained background GPU sweeps shed heat safely.
+    /// - `JobPriority::Batch` while unleased and thermally nominal/fair -> `None`.
     #[inline]
     pub fn metal_slice_budget(&self, priority: JobPriority) -> Option<Duration> {
-        if priority == JobPriority::Interactive || !self.is_interactive_lease_active() {
+        if priority == JobPriority::Interactive {
             return None;
         }
-        let us = self
+
+        let configured_us = self
             .metal_slice_budget_us
             .load(Ordering::Relaxed)
             .clamp(250, DEFAULT_METAL_SLICE_BUDGET_US);
-        Some(Duration::from_micros(us))
+
+        let mut budget_us = self.is_interactive_lease_active().then_some(configured_us);
+
+        match self.thermal_state() {
+            ThermalState::Serious => {
+                budget_us = Some(budget_us.map_or(1_500, |b| b.min(1_500)));
+            }
+            ThermalState::Critical => {
+                budget_us = Some(budget_us.map_or(750, |b| b.min(750)));
+            }
+            ThermalState::Nominal | ThermalState::Fair => {}
+        }
+
+        budget_us.map(Duration::from_micros)
     }
 
     /// Recommended cooperative inter-slice pacing duration between background Metal slices.
@@ -580,14 +676,28 @@ impl HardwareArbiter {
         stride.clamp(1, total_items)
     }
 
-    /// Cooperative inter-slice yield between background Metal slices while leased so
-    /// high-refresh interactive GPU rendering never stalls behind batch compute passes.
+    /// Cooperative inter-slice yield between background Metal slices while leased or thermally
+    /// throttled so high-refresh interactive GPU rendering never stalls behind batch compute passes.
     #[inline]
     pub fn pace_between_metal_slices(&self, priority: JobPriority, slice_elapsed: Duration) {
-        if priority == JobPriority::Interactive || !self.is_interactive_lease_active() {
+        if priority == JobPriority::Interactive {
             return;
         }
-        let pace = self.metal_slice_pace();
+
+        let thermal_pace_us = match self.thermal_state() {
+            ThermalState::Serious => 250,
+            ThermalState::Critical => 500,
+            ThermalState::Nominal | ThermalState::Fair => 0,
+        };
+
+        if !self.is_interactive_lease_active() && thermal_pace_us == 0 {
+            return;
+        }
+
+        let pace = self
+            .metal_slice_pace()
+            .max(Duration::from_micros(thermal_pace_us));
+
         if !pace.is_zero() && slice_elapsed >= Duration::from_micros(250) {
             std::thread::sleep(pace);
         } else {
@@ -681,6 +791,7 @@ impl HardwareArbiter {
             batch_sme2_reservations_enforced: self
                 .batch_sme2_reservations_enforced
                 .load(Ordering::Relaxed),
+            thermal_state: self.thermal_state(),
         }
     }
 }

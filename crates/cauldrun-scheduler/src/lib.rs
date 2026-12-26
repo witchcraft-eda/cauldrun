@@ -4,11 +4,15 @@
 #![deny(unsafe_op_in_unsafe_fn)]
 
 pub mod arbiter;
+pub mod calibrate;
+pub mod checkpoint;
+pub mod memory;
 mod partition;
 pub mod policy;
 pub mod pool;
 pub mod scheduler;
 pub mod sme2;
+pub mod thermal;
 pub mod topology;
 
 pub use arbiter::{
@@ -16,10 +20,19 @@ pub use arbiter::{
     DEFAULT_METAL_SLICE_BUDGET_US, DEFAULT_METAL_SLICE_PACE_US, HardwareArbiter, InteractiveLease,
     InteractiveLeaseGuard,
 };
+pub use calibrate::{
+    HOST_PROFILE_SCHEMA_VERSION, HostProfile, calibrate_host_cpu, calibrate_host_fresh_with_gpu,
+    calibrate_host_with_cache, default_host_profile_cache_path,
+};
 pub use cauldrun_core::{
     CoprocessorThresholds, DeterministicBackend, DeterministicFold, Executor, Fission,
     KernelPreference, LANE_ALIGN, MatrixUnitGovernor, MatrixUnitLease, MemBuffer, MemStack,
-    ParallelBackend, StackReq, fission_scratch_req_for_lanes,
+    MemoryBudget, MemoryBudgetExceeded, MemoryReservation, ParallelBackend, StackReq,
+    fission_scratch_req_for_lanes,
+};
+pub use checkpoint::{ActiveWorkerGuard, CheckpointHook, PauseBarrier};
+pub use memory::{
+    available_system_memory_bytes, parse_linux_meminfo_available_bytes, system_memory_budget,
 };
 pub use policy::SchedulerPolicy;
 pub use pool::{ThreadPool, recommended_performance_lanes};
@@ -32,6 +45,7 @@ pub use scheduler::{
     try_yield_one_pending_task, with_ambient_context, with_lane_cap, with_serial_scope,
 };
 pub use sme2::{Sme2Governor, Sme2Permit, Sme2StatsSnapshot};
+pub use thermal::{ThermalState, detect_thermal_state, parse_linux_thermal_millic};
 pub use topology::{
     HardwareTopology, LocalityDomain, PerfLevel, PerfTierKind, ThreadQos,
     pin_current_thread_to_cpus, set_current_thread_qos,

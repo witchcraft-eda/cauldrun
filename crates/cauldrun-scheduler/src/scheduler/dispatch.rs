@@ -221,6 +221,48 @@ impl<'s, C> Dispatch<'s, C> {
         self
     }
 
+    /// Dynamically cap concurrency for this dispatch against `budget`, reserving
+    /// `granted_lanes * per_lane_bytes` for the lifetime of the returned
+    /// [`cauldrun_core::MemoryReservation`].
+    ///
+    /// If the full lane pool exceeds `budget`, concurrency scales down smoothly (for example from
+    /// `12` lanes to `4`) so parallel sweeps avoid OS OOM kills. Returns
+    /// [`cauldrun_core::MemoryBudgetExceeded`] cleanly before launching any worker if even `1`
+    /// lane cannot fit.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`cauldrun_core::MemoryBudgetExceeded`] if `per_lane_bytes` exceeds the budget's
+    /// remaining available bytes.
+    pub fn cap_lanes_for_budget<'b>(
+        mut self,
+        budget: &'b cauldrun_core::MemoryBudget,
+        per_lane_bytes: u64,
+    ) -> Result<(Self, cauldrun_core::MemoryReservation<'b>), cauldrun_core::MemoryBudgetExceeded>
+    {
+        let requested = if self.force_serial {
+            1
+        } else {
+            let pool_lanes =
+                if self.opts.fast_cores_only || self.opts.priority == JobPriority::Interactive {
+                    self.scheduler.effective_fast_lanes()
+                } else {
+                    self.scheduler.effective_total_lanes()
+                };
+
+            self.opts
+                .max_lanes
+                .map_or(pool_lanes, |m| m.min(pool_lanes))
+                .max(1)
+        };
+
+        let (granted, reservation) = budget.try_reserve_lanes(requested, per_lane_bytes)?;
+        self.opts.max_lanes = Some(granted);
+        self.explicit_max_lanes = true;
+
+        Ok((self, reservation))
+    }
+
     /// Restrict execution to `FastPool` cores (`Super + Performance`), never waking E-cores.
     #[must_use]
     #[inline]
