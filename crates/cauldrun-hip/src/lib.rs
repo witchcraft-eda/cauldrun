@@ -11,6 +11,7 @@
 mod arena;
 mod buffer;
 mod cache;
+mod compute_impl;
 mod context;
 mod device;
 pub mod ds;

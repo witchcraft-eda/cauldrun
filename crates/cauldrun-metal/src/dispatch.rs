@@ -337,8 +337,18 @@ impl MetalContext {
     ///
     /// Returns [`MetalError::ExecutionFailed`] if command buffer submission or completion fails.
     pub fn dispatch_empty_noop(&self) -> Result<(), MetalError> {
-        let _ = self.raw_device().dispatch_empty_noop()?;
+        let _ = self.dispatch_empty_noop_timed()?;
         Ok(())
+    }
+
+    /// Submit an empty command buffer, wait for completion, and return its timing receipt.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MetalError::ExecutionFailed`] if command buffer submission or completion fails.
+    pub fn dispatch_empty_noop_timed(&self) -> Result<MetalDispatchReceipt, MetalError> {
+        let timing = self.raw_device().dispatch_empty_noop()?;
+        Ok(Self::receipt_from_raw(timing))
     }
 
     /// Encode and synchronously execute a sequence of compute passes, automatically honoring
@@ -696,6 +706,15 @@ impl MetalContext {
     ///
     /// Always returns [`MetalError::Unavailable`].
     pub fn dispatch_empty_noop(&self) -> Result<(), MetalError> {
+        Err(MetalError::Unavailable)
+    }
+
+    /// Timed empty dispatch is unavailable on this target.
+    ///
+    /// # Errors
+    ///
+    /// Always returns [`MetalError::Unavailable`].
+    pub fn dispatch_empty_noop_timed(&self) -> Result<MetalDispatchReceipt, MetalError> {
         Err(MetalError::Unavailable)
     }
 

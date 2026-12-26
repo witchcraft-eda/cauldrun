@@ -4,6 +4,7 @@
 #![deny(missing_docs)]
 
 pub use cauldrun_core as core;
+pub use cauldrun_core::compute;
 pub use cauldrun_core::trace;
 
 #[cfg(feature = "scheduler")]
@@ -16,9 +17,11 @@ pub use cauldrun_metal as metal;
 pub use cauldrun_hip as hip;
 
 pub use cauldrun_core::{
-    Cancelled, CoprocessorThresholds, DeterministicBackend, DeterministicFold, DeviceScheduler,
-    Executor, Fission, JobPriority, KernelPreference, LANE_ALIGN, MatrixUnitGovernor,
-    MatrixUnitLease, MemBuffer, MemStack, ParallelBackend, Scratch, ScratchError, StackReq,
+    Cancelled, ComputeArena, ComputeBackendKind, ComputeBuffer, ComputeDevice, ComputeDeviceInfo,
+    ComputeDispatchReceipt, ComputeError, ComputeFlight, ComputeGrid, ComputePipeline,
+    CoprocessorThresholds, DeterministicBackend, DeterministicFold, DeviceScheduler, Executor,
+    Fission, JobPriority, KernelPreference, LANE_ALIGN, MatrixUnitGovernor, MatrixUnitLease,
+    MemBuffer, MemStack, ParallelBackend, Scratch, ScratchError, StackReq,
     fission_scratch_req_for_lanes,
 };
 

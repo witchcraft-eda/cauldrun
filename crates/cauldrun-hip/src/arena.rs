@@ -180,6 +180,21 @@ impl HipArena {
         self.ctx
     }
 
+    /// Return the current maximum idle device VRAM pool cap in bytes.
+    #[inline]
+    pub fn max_device_idle_bytes(&self) -> usize {
+        let guard = self.pool.lock().unwrap_or_else(|e| e.into_inner());
+        guard.max_device_idle_bytes
+    }
+
+    /// Update the maximum idle device VRAM pool cap, evicting least-recently-used idle buffers
+    /// immediately if the current pool exceeds `max_bytes`.
+    pub fn set_max_device_idle_bytes(&self, max_bytes: usize) {
+        let mut guard = self.pool.lock().unwrap_or_else(|e| e.into_inner());
+        guard.max_device_idle_bytes = max_bytes;
+        guard.evict_device_lru();
+    }
+
     /// Lease a device-resident [`HipBuffer`] with at least `min_bytes` capacity.
     ///
     /// Reuses the smallest idle pooled buffer (`<= 4x` size cap) when available.

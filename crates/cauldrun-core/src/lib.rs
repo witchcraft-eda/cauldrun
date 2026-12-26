@@ -14,6 +14,8 @@ extern crate alloc;
 extern crate std;
 
 pub mod accelerator;
+#[cfg(feature = "alloc")]
+pub mod compute;
 pub mod coprocessor;
 pub mod exec;
 pub mod scratch;
@@ -28,6 +30,12 @@ pub use accelerator::{DeviceScheduler, JobPriority};
 pub use accelerator::{
     device_scheduler, hip_disabled_by_env, metal_disabled_by_env, register_device_scheduler,
     register_metal_uma_probe, unified_memory_available,
+};
+
+#[cfg(feature = "alloc")]
+pub use compute::{
+    ComputeArena, ComputeBackendKind, ComputeBuffer, ComputeDevice, ComputeDeviceInfo,
+    ComputeDispatchReceipt, ComputeError, ComputeFlight, ComputeGrid, ComputePipeline,
 };
 
 pub use coprocessor::{

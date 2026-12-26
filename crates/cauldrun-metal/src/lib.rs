@@ -11,6 +11,7 @@
 
 mod arena;
 mod buffer;
+mod compute_impl;
 mod context;
 mod dispatch;
 pub mod ds;
