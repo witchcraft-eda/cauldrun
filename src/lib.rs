@@ -10,6 +10,7 @@ extern crate std;
 
 pub use cauldrun_core as core;
 pub use cauldrun_core::compute;
+pub use cauldrun_core::hash;
 pub use cauldrun_core::trace;
 
 #[cfg(feature = "scheduler")]
@@ -30,8 +31,8 @@ pub use cauldrun_core::{
     ComputePipeline, CoprocessorThresholds, DeterministicBackend, DeterministicFold,
     DeviceScheduler, Executor, Fission, JobPriority, KernelPreference, LANE_ALIGN,
     MatrixUnitGovernor, MatrixUnitLease, MemBuffer, MemStack, MemoryArchitecture, MemoryBudget,
-    MemoryBudgetExceeded, MemoryReservation, ParallelBackend, Scratch, ScratchError, StackReq,
-    fission_scratch_req_for_lanes,
+    MemoryBudgetExceeded, MemoryReservation, ParallelBackend, Scratch, ScratchError, Sha256,
+    StackReq, fission_scratch_req_for_lanes,
 };
 
 #[cfg(feature = "std")]
@@ -45,21 +46,24 @@ pub use cauldrun_core::{
 pub use cauldrun_scheduler::{
     ActiveWorkerGuard, ArbiterMode, ArbiterStatsSnapshot, CachePadded, CancelPolicy, CancelScope,
     CancelToken, CheckpointHook, DEFAULT_INTERACTIVE_LEASE_TTL_MS, DEFAULT_METAL_SLICE_BUDGET_US,
-    DEFAULT_METAL_SLICE_PACE_US, DesktopGpuYieldGuard, DesktopGpuYieldState, Dispatch,
-    DispatchOptions, GenerationEpoch, GpuCalibrationMetrics, HOST_PROFILE_SCHEMA_VERSION,
-    HardwareArbiter, HardwareTopology, HostProfile, InteractiveLease, InteractiveLeaseGuard,
-    LaneDispatch, LocalityDomain, LocalityPolicy, MapCancel, NoCancel, PauseBarrier, PerfLevel,
-    PerfTierKind, SchedulerPartition, SchedulerPolicy, SchedulerStatsSnapshot, Scope, Sme2Governor,
-    Sme2Permit, Sme2StatsSnapshot, TaskContext, ThermalState, ThreadPool, ThreadQos, WorkScheduler,
-    available_system_memory_bytes, calibrate_host_cpu, calibrate_host_fresh_with_gpu,
-    calibrate_host_fresh_with_metrics, calibrate_host_with_cache,
-    calibrate_host_with_metrics_cache, current_ambient_cancel, current_ambient_priority,
-    current_lane_cap, current_nested_lane_budget, default_host_profile_cache_path,
-    detect_thermal_state, global_lane_cap, is_ambient_cancelled, is_in_parallel_scope,
-    parse_linux_meminfo_available_bytes, parse_linux_thermal_millic, pin_current_thread_to_cpus,
-    recommended_performance_lanes, register_desktop_gpu_yield_probe, set_current_thread_qos,
-    set_global_lane_cap, system_memory_budget, try_yield_one_pending_task, with_ambient_context,
-    with_lane_cap, with_serial_scope,
+    DEFAULT_METAL_SLICE_PACE_US, DEFAULT_WORKSTATION_ACTIVE_IDLE_THRESHOLD, DesktopGpuYieldGuard,
+    DesktopGpuYieldState, Dispatch, DispatchOptions, GenerationEpoch, GpuCalibrationMetrics,
+    HOST_PROFILE_SCHEMA_VERSION, HardwareArbiter, HardwareTopology, HostIdleTelemetry, HostProfile,
+    InteractiveLease, InteractiveLeaseGuard, LaneDispatch, LocalityDomain, LocalityPolicy,
+    MapCancel, NoCancel, PauseBarrier, PerfLevel, PerfTierKind, SchedulerPartition,
+    SchedulerPolicy, SchedulerStatsSnapshot, Scope, Sme2Governor, Sme2Permit, Sme2StatsSnapshot,
+    TaskContext, ThermalState, ThreadPool, ThreadQos, WorkScheduler, available_system_memory_bytes,
+    calibrate_host_cpu, calibrate_host_fresh_with_gpu, calibrate_host_fresh_with_metrics,
+    calibrate_host_with_cache, calibrate_host_with_metrics_cache, classify_gpu_yield_state,
+    current_ambient_cancel, current_ambient_priority, current_lane_cap, current_nested_lane_budget,
+    default_host_profile_cache_path, default_os_gpu_yield_probe, detect_gpu_busy_percent,
+    detect_host_gpu_yield_state, detect_linux_rapl_power_limit_uw, detect_thermal_state,
+    global_lane_cap, is_ambient_cancelled, is_in_parallel_scope, parse_linux_gpu_busy_percent,
+    parse_linux_meminfo_available_bytes, parse_linux_rapl_uw, parse_linux_thermal_millic,
+    parse_windows_gpu_engine_busy_pct, pin_current_thread_to_cpus, recommended_performance_lanes,
+    register_desktop_gpu_yield_probe, sample_host_idle_telemetry, set_current_thread_qos,
+    set_global_lane_cap, system_idle_duration, system_memory_budget, try_yield_one_pending_task,
+    with_ambient_context, with_lane_cap, with_serial_scope,
 };
 
 /// Calibrate (or load from `~/.cache/cauldrun/host_profile.json`) the host's empirical
@@ -189,16 +193,47 @@ pub use cauldrun_hip::{checked_f64_to_ds, ds_to_f64, f64_to_ds};
 
 #[cfg(feature = "cluster")]
 pub use cauldrun_cluster::{
-    ArtifactPolicy, AttestedClaims, AttestedIdentity, BlobDigest, BlobStore, BlobStoreBackend,
-    BlobStoreStats, ChunkProgress, ChunkResult, ChunkSpec, ClusterCancelToken, ClusterClient,
-    ClusterError, ClusterJob, ClusterJobReport, ClusterWorker, DefaultPolicyEngine,
-    EncryptedEnvelope, EnvelopeKey, JobLimits, LabelSelector, LocalCas, MAX_FRAME_BYTES,
-    MDNS_SERVICE_TYPE, MdnsAnnouncement, NodeProvisioner, PairingSession, PolicyEngine,
-    PoliteWorkstationConfig, ProvisionRequest, ProvisionedNode, PullCoordinator, PullWorker,
-    RemoteChunkContext, RetentionPolicy, StaticPeerProvisioner, TargetArtifactKey, TrustRoot,
-    WorkerCapabilities, WrappedZoneKey, deterministic_chunk_seed, host_target_triple,
-    validate_six_digit_pin,
+    ATTESTED_CLAIMS_OID, ArtifactPolicy, AttestedClaims, AttestedIdentity, BlobDigest, BlobStore,
+    BlobStoreBackend, BlobStoreStats, CertRevocationList, ChunkProgress, ChunkResult, ChunkSpec,
+    ClusterCancelToken, ClusterClient, ClusterError, ClusterJob, ClusterJobReport, ClusterWorker,
+    DefaultPolicyEngine, EncryptedEnvelope, EnvelopeKey, JobLimits, LabelSelector, LocalCas,
+    MAX_FRAME_BYTES, MDNS_MULTICAST_V4, MDNS_PORT, MDNS_SERVICE_TYPE, MdnsAnnouncement,
+    MdnsBrowser, MdnsResponder, NodeProvisioner, NodeTlsIdentity, PairingClient, PairingGrant,
+    PairingServer, PairingSession, PolicyEngine, PoliteWorkstationConfig, ProvisionRequest,
+    ProvisionedNode, PullCoordinator, PullWorker, RemoteChunkContext, RetentionPolicy,
+    ServiceTemplateKind, Spake2CoordinatorExchange, Spake2WorkerHandshake, StaticPeerProvisioner,
+    TargetArtifactKey, TrustRoot, WorkerCapabilities, WorkerCliAction, WorkerDaemonConfig,
+    WrappedZoneKey, aead_open, aead_seal, build_coordinator_server_config,
+    build_worker_client_config, decode_mdns_response, deterministic_chunk_seed, encode_mdns_query,
+    encode_mdns_response, extract_claims_from_cert_der, fill_random, host_target_triple,
+    is_mdns_service_query, parse_worker_cli_args, random_bytes_32, random_nonce,
+    render_service_template, tls_crypto_provider, validate_six_digit_pin, worker_cli_help,
 };
+
+/// Build a [`PoliteWorkstationConfig`] wired directly to the local host's OS memory budget,
+/// live [`HardwareArbiter`] desktop GPU-yield / thermal probes, and optional [`PauseBarrier`].
+#[cfg(all(feature = "scheduler", feature = "cluster"))]
+pub fn polite_workstation_config_from_arbiter(
+    memory_fraction: f64,
+    fallback_memory_bytes: u64,
+    pause_barrier: Option<std::sync::Arc<PauseBarrier>>,
+) -> PoliteWorkstationConfig {
+    let budget = system_memory_budget(memory_fraction, fallback_memory_bytes);
+    let pause_probe = pause_barrier.map(|barrier| {
+        std::sync::Arc::new(move || barrier.is_pause_requested())
+            as std::sync::Arc<dyn Fn() -> bool + Send + Sync>
+    });
+
+    PoliteWorkstationConfig {
+        memory_budget: Some(std::sync::Arc::new(budget)),
+        default_chunk_memory_bytes: 0,
+        gpu_yield_probe: Some(std::sync::Arc::new(|| {
+            HardwareArbiter::global().should_yield_discrete_gpu(JobPriority::Batch)
+        })),
+        pause_probe,
+        yield_poll_interval: std::time::Duration::from_millis(25),
+    }
+}
 
 #[cfg(test)]
 mod tests {

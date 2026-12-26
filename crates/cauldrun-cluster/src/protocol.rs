@@ -1,12 +1,10 @@
-//! Binary wire framing, capability advertisements, job limits, and topology-independent
-//! deterministic chunk seeds for [`crate::ClusterClient`] and [`crate::ClusterWorker`].
+//! Binary wire framing, partial-read-safe TLS [`FrameReader`], capability advertisements,
+//! job limits, and topology-independent deterministic chunk seeds.
 #![forbid(unsafe_code)]
 
-use crate::policy::{AttestedClaims, AttestedIdentity};
 use crate::{BlobDigest, ClusterError};
 use cauldrun_core::JobPriority;
-use std::collections::BTreeMap;
-use std::io::{Read, Write};
+use std::io::{ErrorKind, Read, Write};
 use std::time::Duration;
 
 /// Maximum wire frame payload size (`128 MiB`) accepted to prevent memory-exhaustion attacks.
@@ -67,6 +65,20 @@ impl WorkerCapabilities {
     #[must_use]
     pub fn with_label(mut self, label: impl Into<String>) -> Self {
         self.labels.push(label.into());
+        self
+    }
+
+    /// Set the scheduling cost tier (`0` = owned free hardware, higher = burst/cloud).
+    #[must_use]
+    pub const fn with_cost_tier(mut self, cost_tier: u8) -> Self {
+        self.cost_tier = cost_tier;
+        self
+    }
+
+    /// Set the advertised GPU VRAM working-set bytes.
+    #[must_use]
+    pub const fn with_vram_bytes(mut self, vram_bytes: u64) -> Self {
+        self.vram_bytes = vram_bytes;
         self
     }
 }
@@ -204,7 +216,6 @@ pub(crate) enum WireMessage {
     },
     Shutdown,
     RegisterPullWorker {
-        identity: AttestedIdentity,
         capabilities: WorkerCapabilities,
     },
     RegisterAck {
@@ -226,6 +237,90 @@ const TAG_CHUNK_FAILED: u8 = 10;
 const TAG_SHUTDOWN: u8 = 11;
 const TAG_REGISTER_PULL: u8 = 12;
 const TAG_REGISTER_ACK: u8 = 13;
+
+/// Stateful partial-read-safe frame reader for short-timeout / non-blocking TLS 1.3 streams.
+///
+/// Preserves partial header and payload bytes across `WouldBlock` / `TimedOut` boundaries so
+/// out-of-band cancellation polls never corrupt framing across multi-megabyte blob transfers.
+#[derive(Debug, Default)]
+pub(crate) struct FrameReader {
+    len_buf: [u8; 4],
+    len_read: usize,
+    payload: Vec<u8>,
+    payload_read: usize,
+}
+
+impl FrameReader {
+    pub(crate) fn new() -> Self {
+        Self::default()
+    }
+
+    /// Poll one complete [`WireMessage`] from `reader`.
+    ///
+    /// Returns `Ok(None)` when the underlying socket hits `WouldBlock` or `TimedOut`, preserving
+    /// any partially received bytes for the next poll.
+    pub(crate) fn poll_read_frame<R: Read>(
+        &mut self,
+        reader: &mut R,
+    ) -> Result<Option<WireMessage>, ClusterError> {
+        while self.len_read < 4 {
+            match reader.read(&mut self.len_buf[self.len_read..]) {
+                Ok(0) => {
+                    return Err(ClusterError::Io(std::io::Error::new(
+                        ErrorKind::UnexpectedEof,
+                        "peer closed stream during frame length",
+                    )));
+                }
+                Ok(n) => self.len_read += n,
+                Err(err) if matches!(err.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {
+                    return Ok(None);
+                }
+                Err(err) if err.kind() == ErrorKind::Interrupted => continue,
+                Err(err) => return Err(ClusterError::Io(err)),
+            }
+        }
+
+        let target_len = u32::from_le_bytes(self.len_buf) as usize;
+        if target_len == 0 || target_len > MAX_FRAME_BYTES {
+            self.reset();
+            return Err(ClusterError::Protocol {
+                message: format!("invalid wire frame length {target_len}"),
+            });
+        }
+
+        if self.payload.len() != target_len {
+            self.payload = vec![0u8; target_len];
+            self.payload_read = 0;
+        }
+
+        while self.payload_read < target_len {
+            match reader.read(&mut self.payload[self.payload_read..]) {
+                Ok(0) => {
+                    return Err(ClusterError::Io(std::io::Error::new(
+                        ErrorKind::UnexpectedEof,
+                        "peer closed stream during frame payload",
+                    )));
+                }
+                Ok(n) => self.payload_read += n,
+                Err(err) if matches!(err.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {
+                    return Ok(None);
+                }
+                Err(err) if err.kind() == ErrorKind::Interrupted => continue,
+                Err(err) => return Err(ClusterError::Io(err)),
+            }
+        }
+
+        let frame = std::mem::take(&mut self.payload);
+        self.reset();
+        decode_message(&frame).map(Some)
+    }
+
+    fn reset(&mut self) {
+        self.len_read = 0;
+        self.payload_read = 0;
+        self.payload.clear();
+    }
+}
 
 pub(crate) fn encode_message(msg: &WireMessage) -> Result<Vec<u8>, ClusterError> {
     let mut buf = Vec::with_capacity(64);
@@ -306,20 +401,8 @@ pub(crate) fn encode_message(msg: &WireMessage) -> Result<Vec<u8>, ClusterError>
             write_str(&mut buf, message)?;
         }
         WireMessage::Shutdown => buf.push(TAG_SHUTDOWN),
-        WireMessage::RegisterPullWorker {
-            identity,
-            capabilities,
-        } => {
+        WireMessage::RegisterPullWorker { capabilities } => {
             buf.push(TAG_REGISTER_PULL);
-            write_str(&mut buf, &identity.claims.node_id)?;
-            buf.extend_from_slice(&identity.claims.issued_at_s.to_le_bytes());
-            buf.extend_from_slice(&identity.claims.expires_at_s.to_le_bytes());
-            write_u32_len(&mut buf, identity.claims.labels.len())?;
-            for (k, v) in &identity.claims.labels {
-                write_str(&mut buf, k)?;
-                write_str(&mut buf, v)?;
-            }
-            buf.extend_from_slice(&identity.signature);
             write_capabilities(&mut buf, capabilities)?;
         }
         WireMessage::RegisterAck { accepted, message } => {
@@ -379,6 +462,7 @@ pub(crate) fn decode_message(bytes: &[u8]) -> Result<WireMessage, ClusterError> 
             let timeout_ms = cur.read_u64()?;
             let blob_digests = cur.read_digests()?;
             let payload = cur.read_bytes()?;
+
             WireMessage::RunChunk {
                 job_id,
                 generation,
@@ -406,34 +490,9 @@ pub(crate) fn decode_message(bytes: &[u8]) -> Result<WireMessage, ClusterError> 
             message: cur.read_string()?,
         },
         TAG_SHUTDOWN => WireMessage::Shutdown,
-        TAG_REGISTER_PULL => {
-            let node_id = cur.read_string()?;
-            let issued_at_s = cur.read_u64()?;
-            let expires_at_s = cur.read_u64()?;
-            let label_count = cur.read_u32()? as usize;
-            let mut labels = BTreeMap::new();
-            for _ in 0..label_count.min(1024) {
-                let k = cur.read_string()?;
-                let v = cur.read_string()?;
-                labels.insert(k, v);
-            }
-            let sig_slice = cur.take(32)?;
-            let mut signature = [0u8; 32];
-            signature.copy_from_slice(sig_slice);
-            let capabilities = read_capabilities(&mut cur)?;
-            WireMessage::RegisterPullWorker {
-                identity: AttestedIdentity {
-                    claims: AttestedClaims {
-                        node_id,
-                        labels,
-                        issued_at_s,
-                        expires_at_s,
-                    },
-                    signature,
-                },
-                capabilities,
-            }
-        }
+        TAG_REGISTER_PULL => WireMessage::RegisterPullWorker {
+            capabilities: read_capabilities(&mut cur)?,
+        },
         TAG_REGISTER_ACK => WireMessage::RegisterAck {
             accepted: cur.read_u8()? != 0,
             message: cur.read_string()?,
@@ -522,9 +581,11 @@ fn write_capabilities(buf: &mut Vec<u8>, caps: &WorkerCapabilities) -> Result<()
         | (u8::from(caps.has_avx512) << 3);
     buf.push(flags);
     write_u32_len(buf, caps.labels.len())?;
+
     for label in &caps.labels {
         write_str(buf, label)?;
     }
+
     Ok(())
 }
 
@@ -538,7 +599,14 @@ fn read_capabilities(cur: &mut Cursor<'_>) -> Result<WorkerCapabilities, Cluster
     let cost_tier = cur.read_u8()?;
     let flags = cur.read_u8()?;
     let label_count = cur.read_u32()? as usize;
-    let mut labels = Vec::with_capacity(label_count.min(1024));
+
+    if label_count > 1024 {
+        return Err(ClusterError::Protocol {
+            message: format!("worker label count {label_count} exceeds limit 1024"),
+        });
+    }
+
+    let mut labels = Vec::with_capacity(label_count);
     for _ in 0..label_count {
         labels.push(cur.read_string()?);
     }
@@ -693,6 +761,13 @@ mod tests {
                 cancelled: true,
                 message: "cancelled".into(),
             },
+            WireMessage::RegisterPullWorker {
+                capabilities: WorkerCapabilities::detect_local("zen5"),
+            },
+            WireMessage::RegisterAck {
+                accepted: true,
+                message: String::new(),
+            },
             WireMessage::Shutdown,
         ];
 
@@ -702,6 +777,58 @@ mod tests {
             let decoded = read_frame(&mut wire.as_slice()).expect("read frame");
             assert_eq!(&decoded, msg);
         }
+    }
+
+    #[test]
+    fn frame_reader_preserves_partial_bytes_across_wouldblock_interruptions() {
+        struct DripReader {
+            data: Vec<u8>,
+            pos: usize,
+            stall_next: bool,
+        }
+
+        impl Read for DripReader {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                if self.pos >= self.data.len() {
+                    return Ok(0);
+                }
+
+                self.stall_next = !self.stall_next;
+                if self.stall_next {
+                    return Err(std::io::Error::new(ErrorKind::WouldBlock, "drip stall"));
+                }
+
+                let take = 1.min(buf.len());
+                buf[0] = self.data[self.pos];
+                self.pos += take;
+                Ok(take)
+            }
+        }
+
+        let original = WireMessage::ChunkCompleted {
+            job_id: 42,
+            chunk_id: 9,
+            payload: b"partial-tls-frame-payload".to_vec(),
+        };
+        let mut wire = Vec::new();
+        write_frame(&mut wire, &original).unwrap();
+
+        let mut drip = DripReader {
+            data: wire,
+            pos: 0,
+            stall_next: false,
+        };
+        let mut reader = FrameReader::new();
+
+        let mut got = None;
+        for _ in 0..256 {
+            if let Some(msg) = reader.poll_read_frame(&mut drip).unwrap() {
+                got = Some(msg);
+                break;
+            }
+        }
+
+        assert_eq!(got, Some(original));
     }
 
     #[test]

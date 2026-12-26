@@ -1,17 +1,19 @@
-//! CR14 end-to-end tests covering:
-//! 1. Local-first `LocalCas` + client-side envelope encryption + `(source_sha256, target_triple)`
-//! 2. Zero-config mDNS/PIN pairing minting attested identities + rejection of forged/untrusted peers
-//! 3. Outbound pull-based workers (`PullCoordinator` + `PullWorker`) with strict Trust-Zone
-//!    policy intersection (`PDK ∩ netlist ∩ project`), conflict rejection, and `NoEligibleWorkers`
+//! CR14 + CR17 end-to-end tests covering:
+//! 1. Local-first `LocalCas` + audited `ChaCha20-Poly1305` envelope encryption + target triples
+//! 2. Zero-config mDNS/SPAKE2 6-digit PIN pairing minting Ed25519 X.509 mTLS credentials +
+//!    rejection of forged/untrusted peers at the TLS 1.3 handshake layer
+//! 3. Outbound TLS 1.3 mTLS pull-based workers (`PullCoordinator` + `PullWorker`) with strict
+//!    Trust-Zone policy intersection (`PDK ∩ netlist ∩ project`), conflict rejection, and
+//!    `NoEligibleWorkers`
 //! 4. Polite workstation mode yielding background batch chunks during desktop GPU yield & enforcing
-//!    `MemoryBudget` ceilings, plus `< 50 ms` remote `ClusterCancelToken` preemption
+//!    `MemoryBudget` ceilings, plus `< 50 ms` remote `ClusterCancelToken` preemption over TLS 1.3
 
 use cauldrun_cluster::{
     ArtifactPolicy, AttestedClaims, BlobDigest, BlobStore, ChunkSpec, ClusterCancelToken,
     ClusterClient, ClusterError, ClusterJob, EnvelopeKey, JobLimits, LabelSelector, LocalCas,
-    MdnsAnnouncement, NodeProvisioner, PairingSession, PoliteWorkstationConfig, ProvisionRequest,
-    PullCoordinator, PullWorker, RetentionPolicy, StaticPeerProvisioner, TargetArtifactKey,
-    TrustRoot, WorkerCapabilities,
+    MdnsAnnouncement, NodeProvisioner, PairingClient, PairingSession, PoliteWorkstationConfig,
+    ProvisionRequest, PullCoordinator, PullWorker, RetentionPolicy, StaticPeerProvisioner,
+    TargetArtifactKey, TrustRoot, WorkerCapabilities,
 };
 use cauldrun_core::{DeterministicFold, JobPriority, MemoryBudget};
 use std::collections::BTreeMap;
@@ -30,7 +32,7 @@ fn mdns_pin_pairing_and_pull_workers_enforce_attested_trust_zones_and_encrypted_
     let root = TrustRoot::derive(b"cr14-cluster-root");
     let coord = PullCoordinator::bind(loopback(), root.clone()).expect("bind PullCoordinator");
 
-    // 1. Coordinator advertises via mDNS TXT + 6-digit PIN pairing URI.
+    // 1. Coordinator advertises via mDNS TXT + 6-digit PIN SPAKE2 pairing URI.
     let ann = MdnsAnnouncement {
         service_name: "aurora-mac-m6".into(),
         host: coord.local_addr().ip().to_string(),
@@ -38,7 +40,12 @@ fn mdns_pin_pairing_and_pull_workers_enforce_attested_trust_zones_and_encrypted_
         coordinator_fingerprint: coord.trust_root_fingerprint(),
         zone: "personal".into(),
     };
-    let (pin, session) = PairingSession::generate_for_personal_zone(Duration::from_secs(120));
+    let (pin, session) =
+        PairingSession::generate_for_personal_zone(Duration::from_secs(120)).expect("gen pin");
+    let pair_srv = coord
+        .open_pairing_server(loopback(), Arc::new(session))
+        .expect("open SPAKE2 pairing server");
+
     let uri = ann.to_pairing_uri(&pin);
     let (parsed_ann, parsed_pin) = MdnsAnnouncement::parse_pairing_uri(&uri).expect("parse URI");
     assert_eq!(
@@ -46,22 +53,29 @@ fn mdns_pin_pairing_and_pull_workers_enforce_attested_trust_zones_and_encrypted_
         coord.trust_root_fingerprint()
     );
 
-    let now_s = 1_700_000_000u64;
-    let proof = PairingSession::compute_worker_proof(&parsed_pin, session.challenge(), "zen5-home");
-    let personal_identity = session
-        .verify_and_mint(&root, "zen5-home", BTreeMap::new(), &proof, now_s)
-        .expect("pair personal worker");
+    let personal_identity = PairingClient::pair(
+        pair_srv.local_addr(),
+        &parsed_pin,
+        "zen5-home",
+        BTreeMap::new(),
+    )
+    .expect("SPAKE2 pair personal worker");
+    pair_srv.shutdown();
 
     // Attest a second worker strictly inside a foundry-NDA VPC KMS trust zone.
-    let vpc_identity = root.attest(
-        AttestedClaims::in_zone("vpc-kms-epyc", "vpc-kms")
-            .with_label("sandbox", "microvm")
-            .with_label("ephemeral", "true"),
-    );
+    let vpc_identity = root
+        .issue_worker_cert(
+            AttestedClaims::in_zone("vpc-kms-epyc", "vpc-kms")
+                .with_label("sandbox", "microvm")
+                .with_label("ephemeral", "true"),
+        )
+        .expect("issue vpc worker cert");
 
-    // Untrusted/forged identity signed by a rogue TrustRoot MUST be rejected at registration!
+    // Untrusted/forged identity signed by a rogue TrustRoot MUST be rejected at TLS 1.3 mTLS!
     let rogue_root = TrustRoot::derive(b"rogue-attacker");
-    let rogue_id = rogue_root.attest(AttestedClaims::personal("rogue-node"));
+    let rogue_id = rogue_root
+        .issue_worker_cert(AttestedClaims::personal("rogue-node"))
+        .expect("issue rogue cert");
     let rogue_res = PullWorker::connect(
         coord.local_addr(),
         rogue_id,
@@ -70,12 +84,9 @@ fn mdns_pin_pairing_and_pull_workers_enforce_attested_trust_zones_and_encrypted_
         PoliteWorkstationConfig::default(),
         |_, _| Ok(Vec::new()),
     );
-    assert!(matches!(
-        rogue_res,
-        Err(ClusterError::InvalidAttestation { .. })
-    ));
+    assert!(matches!(rogue_res, Err(ClusterError::Tls { .. })));
 
-    // 2. Connect both legitimate outbound pull workers (zero open worker ports!).
+    // 2. Connect both legitimate outbound TLS 1.3 mTLS pull workers (zero open worker ports!).
     let personal_hits = Arc::new(AtomicUsize::new(0));
     let vpc_hits = Arc::new(AtomicUsize::new(0));
     let kek_vpc = EnvelopeKey::derive_from_secret(b"vpc-kms-kek", b"zone:vpc-kms");
@@ -106,7 +117,6 @@ fn mdns_pin_pairing_and_pull_workers_enforce_attested_trust_zones_and_encrypted_
         PoliteWorkstationConfig::default(),
         move |ctx, payload| {
             vh.fetch_add(1, Ordering::Relaxed);
-            // Decrypt confidential envelope stored in CAS using VPC zone KEK.
             let env_digest = ctx.blob_digests()[0];
             let raw_env = ctx.blob(&env_digest).ok_or("missing encrypted blob")?;
             let env = cauldrun_cluster::EncryptedEnvelope::from_bytes(&raw_env)
@@ -124,7 +134,7 @@ fn mdns_pin_pairing_and_pull_workers_enforce_attested_trust_zones_and_encrypted_
     assert!(coord.wait_for_workers(2, Duration::from_secs(2)));
     assert_eq!(coord.connected_workers().len(), 2);
 
-    // 3. Encrypt confidential PDK blob in standalone LocalCas (storage sees only ciphertext!).
+    // 3. Encrypt confidential PDK blob in standalone LocalCas (storage sees only AEAD ciphertext!).
     let cas = LocalCas::in_memory();
     let pdk_secret = b"CONFIDENTIAL-BSIMCMG-3NM-FOUNDRY-PDK-DECK";
     let dek = EnvelopeKey::derive_from_secret(b"job-dek", b"pdk-1");
@@ -137,7 +147,6 @@ fn mdns_pin_pairing_and_pull_workers_enforce_attested_trust_zones_and_encrypted_
         RetentionPolicy::RamOnly { ttl_job_end: true },
     );
 
-    // Also exercise target-triple compiled artifact separation in LocalCas.
     let va_src_digest = BlobDigest::compute(b"analog begin I(d,s) <+ V(d,s); end");
     let mac_key = TargetArtifactKey::new(va_src_digest, "aarch64-macos");
     let win_key = TargetArtifactKey::new(va_src_digest, "x86_64-windows");
@@ -187,7 +196,6 @@ fn mdns_pin_pairing_and_pull_workers_enforce_attested_trust_zones_and_encrypted_
         "personal home workstation must NEVER receive vpc-kms NDA chunks"
     );
 
-    // Verify deterministic reduction over pull results.
     let sum = ClusterClient::reduce_deterministic(
         &rep.results,
         DeterministicFold::new(4),
@@ -219,7 +227,6 @@ fn mdns_pin_pairing_and_pull_workers_enforce_attested_trust_zones_and_encrypted_
         Err(ClusterError::NoEligibleWorkers { .. })
     ));
 
-    // Verify commercial provisioner seam compiles and runs cleanly.
     let provisioner = StaticPeerProvisioner;
     assert_eq!(provisioner.provider_name(), "static-peers");
     assert!(
@@ -260,9 +267,13 @@ fn polite_pull_worker_yields_to_desktop_gpu_enforces_memory_budget_and_preempts_
         yield_poll_interval: Duration::from_millis(2),
     };
 
+    let worker_cert = root
+        .issue_worker_cert(AttestedClaims::personal("desktop-workstation"))
+        .expect("issue worker cert");
+
     let worker = PullWorker::connect(
         coord.local_addr(),
-        root.attest(AttestedClaims::personal("desktop-workstation")),
+        worker_cert,
         WorkerCapabilities::detect_local("desktop-workstation"),
         Arc::new(BlobStore::in_memory()),
         polite,
@@ -316,7 +327,7 @@ fn polite_pull_worker_yields_to_desktop_gpu_enforces_memory_budget_and_preempts_
         .expect_err("oversized memory chunk must fail cleanly");
     assert!(matches!(oom_err, ClusterError::ChunkFailed { .. }));
 
-    // 3. Remote `< 50 ms` cancellation preemption over outbound pull worker.
+    // 3. Remote `< 50 ms` cancellation preemption over TLS 1.3 mTLS outbound pull worker.
     let cancel = ClusterCancelToken::new();
     let cancel_trigger = cancel.clone();
     let t_cancel = Arc::new(std::sync::Mutex::new(None));
@@ -340,7 +351,7 @@ fn polite_pull_worker_yields_to_desktop_gpu_enforces_memory_budget_and_preempts_
     let latency = done_at.saturating_duration_since(t_cancel.lock().unwrap().unwrap());
     assert!(
         latency < Duration::from_millis(50),
-        "pull worker cancel preemption took {latency:?}, expected < 50 ms"
+        "TLS 1.3 pull worker cancel preemption took {latency:?}, expected < 50 ms"
     );
 
     worker.shutdown();

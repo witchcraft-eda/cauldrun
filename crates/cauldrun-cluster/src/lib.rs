@@ -1,7 +1,10 @@
 //! Domain-neutral, `#![forbid(unsafe_code)]` local-first & distributed `SHA-256` CAS with
-//! client-side envelope encryption, pull-based peer worker pool for owned hardware, mDNS /
-//! 6-digit PIN pairing, fine-grained attested Trust-Zone policies, `< 50 ms` remote cancellation,
-//! and clean extension trait seams for commercial autoscalers (`Kubernetes`, `Slurm`, `LSF`).
+//! audited `ChaCha20-Poly1305` client-side envelope encryption, real TLS 1.3 mutual-TLS
+//! (`rustls` + `rustls-pure`, Ed25519 X.509 certificates embedding [`AttestedClaims`]) pull-based
+//! peer worker pool for owned hardware, SPAKE2 6-digit PIN pairing, live UDP multicast mDNS
+//! (`224.0.0.251:5353`), `< 50 ms` remote cancellation, standalone `cauldrun-worker` daemon
+//! templates, and clean extension trait seams for commercial autoscalers (`Kubernetes`, `Slurm`,
+//! `LSF`).
 #![forbid(unsafe_code)]
 #![deny(missing_docs)]
 
@@ -9,20 +12,35 @@ mod blob;
 mod cas;
 mod client;
 mod crypto;
+mod daemon;
+mod mdns;
 mod pairing;
 mod policy;
 mod protocol;
 mod pull;
+mod tls;
 mod worker;
 
 pub use blob::{BlobDigest, BlobStore, BlobStoreStats};
 pub use cas::{BlobStoreBackend, LocalCas, TargetArtifactKey, host_target_triple};
 pub use client::{ClusterCancelToken, ClusterClient, ClusterJob, ClusterJobReport};
 pub use crypto::{
-    EncryptedEnvelope, EnvelopeKey, WrappedZoneKey, constant_time_eq, hkdf_sha256_expand,
-    hkdf_sha256_extract, hmac_sha256,
+    EncryptedEnvelope, EnvelopeKey, WrappedZoneKey, aead_open, aead_seal, constant_time_eq,
+    fill_random, hkdf_sha256_expand, hkdf_sha256_extract, hmac_sha256, random_bytes_32,
+    random_nonce,
 };
-pub use pairing::{MDNS_SERVICE_TYPE, MdnsAnnouncement, PairingSession, validate_six_digit_pin};
+pub use daemon::{
+    ServiceTemplateKind, WorkerCliAction, WorkerDaemonConfig, parse_worker_cli_args,
+    render_service_template, worker_cli_help,
+};
+pub use mdns::{
+    MDNS_MULTICAST_V4, MDNS_PORT, MDNS_SERVICE_TYPE, MdnsAnnouncement, MdnsBrowser, MdnsResponder,
+    decode_mdns_response, encode_mdns_query, encode_mdns_response, is_mdns_service_query,
+};
+pub use pairing::{
+    PairingClient, PairingGrant, PairingServer, PairingSession, Spake2CoordinatorExchange,
+    Spake2WorkerHandshake, validate_six_digit_pin,
+};
 pub use policy::{
     ArtifactPolicy, AttestedClaims, AttestedIdentity, DefaultPolicyEngine, LabelSelector,
     NodeProvisioner, PolicyEngine, ProvisionRequest, ProvisionedNode, RetentionPolicy,
@@ -33,13 +51,18 @@ pub use protocol::{
     deterministic_chunk_seed,
 };
 pub use pull::{PoliteWorkstationConfig, PullCoordinator, PullWorker};
+pub use tls::{
+    ATTESTED_CLAIMS_OID, CertRevocationList, NodeTlsIdentity, build_coordinator_server_config,
+    build_worker_client_config, extract_claims_from_cert_der, tls_crypto_provider,
+};
 pub use worker::{ClusterWorker, RemoteChunkContext};
 
-/// Errors returned by the distributed cluster transport, CAS, pairing, and trust-zone policy engine.
+/// Errors returned by the distributed cluster transport, TLS 1.3 mTLS, CAS, SPAKE2 pairing,
+/// and trust-zone policy engine.
 #[non_exhaustive]
 #[derive(Debug, thiserror::Error)]
 pub enum ClusterError {
-    /// Underlying TCP or filesystem I/O failure.
+    /// Underlying TCP, UDP, or filesystem I/O failure.
     #[error("cluster I/O error: {0}")]
     Io(#[from] std::io::Error),
 
@@ -47,6 +70,20 @@ pub enum ClusterError {
     #[error("cluster protocol error: {message}")]
     Protocol {
         /// Explanation of the malformed or unexpected wire message.
+        message: String,
+    },
+
+    /// Cryptographic primitive, OS CSPRNG, or key/certificate generation failure.
+    #[error("cluster cryptography error: {message}")]
+    Crypto {
+        /// Explanation of the cryptographic failure.
+        message: String,
+    },
+
+    /// TLS 1.3 mutual-TLS configuration, certificate verification, or handshake failure.
+    #[error("cluster TLS 1.3 error: {message}")]
+    Tls {
+        /// Explanation of the TLS failure.
         message: String,
     },
 
@@ -59,7 +96,7 @@ pub enum ClusterError {
         actual: BlobDigest,
     },
 
-    /// Client-side envelope encryption MAC, key-wrap, or plaintext digest verification failed.
+    /// Client-side AEAD envelope authentication, key-unwrap, or plaintext digest check failed.
     #[error("encrypted envelope authentication failed")]
     EnvelopeAuthFailed,
 
@@ -84,14 +121,14 @@ pub enum ClusterError {
         message: String,
     },
 
-    /// 6-digit pairing PIN handshake failed (invalid PIN, expired, or replayed).
+    /// SPAKE2 6-digit pairing PIN handshake failed (invalid PIN, expired, locked out, or replayed).
     #[error("cluster pairing failed: {message}")]
     PairingFailed {
         /// Explanation of the pairing rejection.
         message: String,
     },
 
-    /// Peer's cryptographic [`AttestedIdentity`] signature failed verification or expired.
+    /// Peer's cryptographic [`AttestedIdentity`] or X.509 certificate attestation failed.
     #[error("invalid peer attestation: {message}")]
     InvalidAttestation {
         /// Explanation of the attestation failure.

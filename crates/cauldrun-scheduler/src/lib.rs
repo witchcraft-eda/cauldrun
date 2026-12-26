@@ -6,6 +6,7 @@
 pub mod arbiter;
 pub mod calibrate;
 pub mod checkpoint;
+pub mod idle;
 pub mod memory;
 mod partition;
 pub mod policy;
@@ -33,6 +34,12 @@ pub use cauldrun_core::{
     fission_scratch_req_for_lanes,
 };
 pub use checkpoint::{ActiveWorkerGuard, CheckpointHook, PauseBarrier};
+pub use idle::{
+    DEFAULT_WORKSTATION_ACTIVE_IDLE_THRESHOLD, HostIdleTelemetry, classify_gpu_yield_state,
+    default_os_gpu_yield_probe, detect_gpu_busy_percent, detect_host_gpu_yield_state,
+    detect_linux_rapl_power_limit_uw, parse_linux_gpu_busy_percent, parse_linux_rapl_uw,
+    parse_windows_gpu_engine_busy_pct, sample_host_idle_telemetry, system_idle_duration,
+};
 pub use memory::{
     available_system_memory_bytes, parse_linux_meminfo_available_bytes, system_memory_budget,
 };

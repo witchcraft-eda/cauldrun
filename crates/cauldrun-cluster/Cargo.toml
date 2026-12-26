@@ -18,4 +18,16 @@ all-features = true
 
 [dependencies]
 cauldrun-core = { workspace = true, features = ["std"] }
+chacha20poly1305 = { version = "0.11", features = ["zeroize"] }
+ctrlc = { version = "3.5", features = ["termination"] }
+ed25519-dalek = { version = "3.0", features = ["alloc", "pkcs8", "zeroize"] }
+getrandom = "0.4"
+rcgen = { version = "0.14", default-features = false }
+rustls = { version = "0.23", default-features = false, features = ["std"] }
+rustls-pki-types = { version = "1.16", features = ["std"] }
+rustls-pure = "0.15"
+spake2 = "0.4"
 thiserror = { workspace = true, features = ["std"] }
+time = "0.3"
+x509-parser = { version = "0.18", default-features = false }
+zeroize = { version = "1.9", features = ["derive"] }

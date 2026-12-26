@@ -1,68 +1,161 @@
 //! Fine-grained cryptographically attested Trust-Zone policies ([`AttestedClaims`],
 //! [`AttestedIdentity`], [`TrustRoot`], [`ArtifactPolicy`]), strict policy intersection
-//! (`PDK ∩ netlist ∩ project`), and clean [`PolicyEngine`] / [`NodeProvisioner`] trait seams
-//! for delayed commercial Kubernetes / Slurm / LSF cluster tiers.
+//! (`PDK ∩ netlist ∩ project`), Ed25519 X.509 v3 certificate issuance & rotation, and clean
+//! [`PolicyEngine`] / [`NodeProvisioner`] trait seams for delayed commercial Kubernetes /
+//! Slurm / LSF cluster tiers.
 #![forbid(unsafe_code)]
 
-use crate::ClusterError;
-use crate::crypto::{constant_time_eq, hmac_sha256};
+use crate::crypto::{EnvelopeKey, random_bytes_32};
+use crate::tls::{
+    Ed25519RcgenKey, NodeTlsIdentity, build_self_signed_ca, issue_signed_coordinator_cert,
+    issue_signed_worker_cert,
+};
+use crate::{BlobDigest, ClusterError};
+use ed25519_dalek::{Signature, Signer, SigningKey, Verifier};
+use rcgen::CertificateParams;
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
 
-/// Cryptographic trust root minting and verifying attested worker and storage identities.
+const CLAIMS_PREFIX: &[u8] = b"cauldrun-claims-v1:";
+const MAX_CLAIMS_LABELS: usize = 256;
+
+/// Cryptographic Ed25519 cluster CA root minting and verifying attested X.509 v3 certificates
+/// and standalone signed [`AttestedIdentity`] tokens.
+///
+/// The private Ed25519 root key is automatically zeroized on drop via `ed25519-dalek`.
 #[derive(Clone)]
 pub struct TrustRoot {
-    secret: [u8; 32],
+    signing_key: SigningKey,
+    ca_params: CertificateParams,
+    ca_cert_der: Vec<u8>,
 }
 
 impl TrustRoot {
-    /// Construct a [`TrustRoot`] from a 32-byte root key.
-    #[inline]
-    pub const fn from_bytes(secret: [u8; 32]) -> Self {
-        Self { secret }
+    /// Generate a fresh random Ed25519 [`TrustRoot`] CA from the OS CSPRNG.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ClusterError::Crypto`] if OS entropy fails.
+    pub fn generate() -> Result<Self, ClusterError> {
+        let seed = random_bytes_32()?;
+        Ok(Self::from_bytes(seed))
     }
 
-    /// Derive a [`TrustRoot`] deterministically from a passphrase or organization seed.
-    pub fn derive(seed: &[u8]) -> Self {
-        let key = crate::crypto::EnvelopeKey::derive_from_secret(seed, b"cauldrun-trust-root-v1");
+    /// Construct a [`TrustRoot`] Ed25519 CA deterministically from a 32-byte root seed.
+    pub fn from_bytes(secret: [u8; 32]) -> Self {
+        let signing_key = SigningKey::from_bytes(&secret);
+        let fingerprint_hint = verifying_key_fingerprint(&signing_key);
+        let rcgen_key = Ed25519RcgenKey::from_signing_key(signing_key.clone());
+
+        let (ca_params, ca_cert_der) = build_self_signed_ca(&rcgen_key, &fingerprint_hint)
+            .expect("self-signed Ed25519 CA construction is infallible");
+
         Self {
-            secret: *key.as_bytes(),
+            signing_key,
+            ca_params,
+            ca_cert_der,
         }
     }
 
-    /// Stable public fingerprint (hex prefix of SHA-256 over the root public commitment) advertised
-    /// in mDNS discovery records and pairing QR URIs.
-    pub fn fingerprint(&self) -> String {
-        let commit = hmac_sha256(&self.secret, b"cauldrun-trust-root-fingerprint-v1");
-        commit[..8].iter().map(|b| format!("{b:02x}")).collect()
+    /// Derive a [`TrustRoot`] Ed25519 CA deterministically from a passphrase or organization seed.
+    pub fn derive(seed: &[u8]) -> Self {
+        let key = EnvelopeKey::derive_from_secret(seed, b"cauldrun-trust-root-ed25519-v2");
+        Self::from_bytes(*key.as_bytes())
     }
 
-    /// Cryptographically attest `claims` into an [`AttestedIdentity`].
+    /// Stable public fingerprint (16 lowercase hex chars of SHA-256 over the Ed25519 root public
+    /// key) advertised in mDNS discovery records and pairing URIs.
+    pub fn fingerprint(&self) -> String {
+        verifying_key_fingerprint(&self.signing_key)
+    }
+
+    /// DER-encoded self-signed Ed25519 X.509 v3 CA certificate for TLS 1.3 root pinning.
+    #[inline]
+    pub fn ca_cert_der(&self) -> &[u8] {
+        &self.ca_cert_der
+    }
+
+    /// Issue a fresh Ed25519 X.509 v3 server certificate for a [`crate::PullCoordinator`] covering
+    /// `san_hosts` (IP literals and/or DNS hostnames) for `validity`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ClusterError::Crypto`] if key generation or X.509 signing fails.
+    pub fn issue_coordinator_cert(
+        &self,
+        san_hosts: &[&str],
+        validity: Duration,
+    ) -> Result<NodeTlsIdentity, ClusterError> {
+        let ca_key = Ed25519RcgenKey::from_signing_key(self.signing_key.clone());
+
+        issue_signed_coordinator_cert(
+            &self.ca_params,
+            &ca_key,
+            &self.ca_cert_der,
+            san_hosts,
+            validity,
+        )
+    }
+
+    /// Issue a fresh Ed25519 X.509 v3 client certificate embedding `claims` inside the custom
+    /// [`crate::ATTESTED_CLAIMS_OID`] extension for TLS 1.3 mTLS authentication.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ClusterError::Crypto`] if key generation or X.509 signing fails.
+    pub fn issue_worker_cert(
+        &self,
+        claims: AttestedClaims,
+    ) -> Result<NodeTlsIdentity, ClusterError> {
+        let ca_key = Ed25519RcgenKey::from_signing_key(self.signing_key.clone());
+
+        issue_signed_worker_cert(&self.ca_params, &ca_key, &self.ca_cert_der, claims)
+    }
+
+    /// Issue a rotated Ed25519 X.509 v3 client certificate with a brand-new keypair and unique
+    /// serial number for `new_claims`.
+    ///
+    /// Callers may immediately revoke the previous certificate's `serial` in the coordinator's
+    /// [`crate::CertRevocationList`] while keeping the node online on its rotated credentials.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ClusterError::Crypto`] if key generation or X.509 signing fails.
+    pub fn rotate_worker_cert(
+        &self,
+        new_claims: AttestedClaims,
+    ) -> Result<NodeTlsIdentity, ClusterError> {
+        self.issue_worker_cert(new_claims)
+    }
+
+    /// Cryptographically attest `claims` into a standalone Ed25519-signed [`AttestedIdentity`].
     pub fn attest(&self, claims: AttestedClaims) -> AttestedIdentity {
         let canonical = claims.canonical_bytes();
-        let signature = hmac_sha256(&self.secret, &canonical);
+        let signature = self.signing_key.sign(&canonical).to_bytes();
+
         AttestedIdentity { claims, signature }
     }
 
-    /// Verify an [`AttestedIdentity`]'s signature in constant time and check expiration against
+    /// Verify a standalone [`AttestedIdentity`]'s Ed25519 signature and check expiration against
     /// `now_epoch_s` (`expires_at_s == 0` means non-expiring).
     ///
     /// # Errors
     ///
-    /// Returns [`ClusterError::InvalidAttestation`] if the signature fails verification or the
-    /// identity is expired.
+    /// Returns [`ClusterError::InvalidAttestation`] if the Ed25519 signature fails verification
+    /// or the identity is expired.
     pub fn verify(
         &self,
         identity: &AttestedIdentity,
         now_epoch_s: u64,
     ) -> Result<(), ClusterError> {
         let canonical = identity.claims.canonical_bytes();
-        let expected = hmac_sha256(&self.secret, &canonical);
+        let sig = Signature::from_bytes(&identity.signature);
+        let verifying_key = self.signing_key.verifying_key();
 
-        if !constant_time_eq(&expected, &identity.signature) {
+        if verifying_key.verify(&canonical, &sig).is_err() {
             return Err(ClusterError::InvalidAttestation {
                 message: format!(
-                    "cryptographic attestation signature invalid for node `{}`",
+                    "Ed25519 attestation signature invalid for node `{}`",
                     identity.claims.node_id
                 ),
             });
@@ -81,6 +174,16 @@ impl TrustRoot {
     }
 }
 
+fn verifying_key_fingerprint(key: &SigningKey) -> String {
+    let pub_bytes = key.verifying_key().to_bytes();
+    let digest = BlobDigest::compute(&pub_bytes);
+
+    digest.as_bytes()[..8]
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
+}
+
 impl std::fmt::Debug for TrustRoot {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("TrustRoot")
@@ -89,7 +192,8 @@ impl std::fmt::Debug for TrustRoot {
     }
 }
 
-/// Cryptographically bound identity claims embedded in a worker or storage peer's certificate.
+/// Cryptographically bound identity claims embedded in a worker or storage peer's Ed25519 X.509
+/// v3 certificate extension.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AttestedClaims {
     /// Unique peer identifier (e.g. `"mac-m6-studio"`, `"zen5-rx9070xt"`).
@@ -119,7 +223,7 @@ impl AttestedClaims {
         }
     }
 
-    /// Create empty claims with a custom `node_id` and `zone`.
+    /// Create claims with a custom `node_id` and `zone`.
     pub fn in_zone(node_id: impl Into<String>, zone: impl Into<String>) -> Self {
         let mut labels = BTreeMap::new();
         labels.insert("zone".into(), zone.into());
@@ -153,9 +257,11 @@ impl AttestedClaims {
         self.labels.get("zone").map(String::as_str)
     }
 
-    pub(crate) fn canonical_bytes(&self) -> Vec<u8> {
+    /// Canonical binary encoding embedded in X.509 extensions and signed by [`TrustRoot`].
+    pub fn canonical_bytes(&self) -> Vec<u8> {
         let mut out = Vec::with_capacity(64 + self.node_id.len());
-        out.extend_from_slice(b"cauldrun-claims-v1:");
+
+        out.extend_from_slice(CLAIMS_PREFIX);
         out.extend_from_slice(&(self.node_id.len() as u32).to_le_bytes());
         out.extend_from_slice(self.node_id.as_bytes());
         out.extend_from_slice(&self.issued_at_s.to_le_bytes());
@@ -171,15 +277,98 @@ impl AttestedClaims {
 
         out
     }
+
+    /// Decode canonical [`AttestedClaims`] bytes previously produced by [`Self::canonical_bytes`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ClusterError::Protocol`] if the buffer has an invalid header, is truncated,
+    /// contains non-UTF-8 strings, exceeds label count limits, or has trailing bytes.
+    pub fn from_canonical_bytes(bytes: &[u8]) -> Result<Self, ClusterError> {
+        let mut pos = 0usize;
+
+        let take = |pos: &mut usize, n: usize| -> Result<&[u8], ClusterError> {
+            let end = pos.checked_add(n).ok_or_else(|| ClusterError::Protocol {
+                message: "claims cursor overflow".into(),
+            })?;
+            if end > bytes.len() {
+                return Err(ClusterError::Protocol {
+                    message: "truncated attested claims".into(),
+                });
+            }
+
+            let slice = &bytes[*pos..end];
+            *pos = end;
+            Ok(slice)
+        };
+
+        if take(&mut pos, CLAIMS_PREFIX.len())? != CLAIMS_PREFIX {
+            return Err(ClusterError::Protocol {
+                message: "invalid attested claims prefix".into(),
+            });
+        }
+
+        let node_len = u32::from_le_bytes(take(&mut pos, 4)?.try_into().unwrap()) as usize;
+        let node_id = String::from_utf8(take(&mut pos, node_len)?.to_vec()).map_err(|_| {
+            ClusterError::Protocol {
+                message: "invalid UTF-8 node_id in attested claims".into(),
+            }
+        })?;
+
+        let issued_at_s = u64::from_le_bytes(take(&mut pos, 8)?.try_into().unwrap());
+        let expires_at_s = u64::from_le_bytes(take(&mut pos, 8)?.try_into().unwrap());
+        let label_count = u32::from_le_bytes(take(&mut pos, 4)?.try_into().unwrap()) as usize;
+
+        if label_count > MAX_CLAIMS_LABELS {
+            return Err(ClusterError::Protocol {
+                message: format!(
+                    "attested claims label count {label_count} exceeds limit {MAX_CLAIMS_LABELS}"
+                ),
+            });
+        }
+
+        let mut labels = BTreeMap::new();
+        for _ in 0..label_count {
+            let k_len = u32::from_le_bytes(take(&mut pos, 4)?.try_into().unwrap()) as usize;
+            let k = String::from_utf8(take(&mut pos, k_len)?.to_vec()).map_err(|_| {
+                ClusterError::Protocol {
+                    message: "invalid UTF-8 label key in attested claims".into(),
+                }
+            })?;
+
+            let v_len = u32::from_le_bytes(take(&mut pos, 4)?.try_into().unwrap()) as usize;
+            let v = String::from_utf8(take(&mut pos, v_len)?.to_vec()).map_err(|_| {
+                ClusterError::Protocol {
+                    message: "invalid UTF-8 label value in attested claims".into(),
+                }
+            })?;
+
+            labels.insert(k, v);
+        }
+
+        if pos != bytes.len() {
+            return Err(ClusterError::Protocol {
+                message: "trailing bytes in attested claims".into(),
+            });
+        }
+
+        Ok(Self {
+            node_id,
+            labels,
+            issued_at_s,
+            expires_at_s,
+        })
+    }
 }
 
-/// Signed peer identity carrying [`AttestedClaims`] authenticated by a [`TrustRoot`].
+/// Standalone Ed25519-signed peer identity carrying [`AttestedClaims`] authenticated by a
+/// [`TrustRoot`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AttestedIdentity {
     /// Attested peer claims.
     pub claims: AttestedClaims,
-    /// 32-byte cryptographic MAC/signature binding `claims` to the issuing [`TrustRoot`].
-    pub signature: [u8; 32],
+    /// 64-byte Ed25519 signature binding `claims` to the issuing [`TrustRoot`].
+    pub signature: [u8; 64],
 }
 
 /// Declarative key/value selector matching attested peer labels (`zone`, `storage`, `sandbox`, ...).
@@ -352,11 +541,13 @@ impl ArtifactPolicy {
                     .intersection(&other.allowed_key_zones)
                     .cloned()
                     .collect();
+
                 if inter.is_empty() {
                     return Err(ClusterError::PolicyConflict {
                         message: "disjoint allowed_key_zones across input artifact policies".into(),
                     });
                 }
+
                 inter
             }
         };
@@ -518,24 +709,23 @@ impl NodeProvisioner for StaticPeerProvisioner {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::tls::extract_claims_from_cert_der;
 
     #[test]
-    fn trust_root_attests_verifies_and_rejects_tampered_or_expired_claims() {
+    fn trust_root_attests_issues_x509_and_rejects_tampered_or_expired_claims() {
         let root = TrustRoot::derive(b"org-seed-42");
         let claims = AttestedClaims::personal("mac-studio")
             .with_label("gpu", "metal")
             .with_validity(100, 500);
 
-        let id = root.attest(claims);
+        let id = root.attest(claims.clone());
         assert!(root.verify(&id, 250).is_ok());
 
-        // Expired identity fails.
         assert!(matches!(
             root.verify(&id, 501),
             Err(ClusterError::InvalidAttestation { .. })
         ));
 
-        // Tampering with zone label breaks signature verification.
         let mut forged = id.clone();
         forged
             .claims
@@ -546,12 +736,24 @@ mod tests {
             Err(ClusterError::InvalidAttestation { .. })
         ));
 
-        // Wrong TrustRoot rejects valid identity.
         let other = TrustRoot::derive(b"different-root");
         assert!(matches!(
             other.verify(&id, 250),
             Err(ClusterError::InvalidAttestation { .. })
         ));
+
+        let cert_id = root
+            .issue_worker_cert(AttestedClaims::personal("mac-studio").with_label("gpu", "metal"))
+            .expect("issue worker X.509 cert");
+        let (serial, extracted) =
+            extract_claims_from_cert_der(&cert_id.cert_der).expect("extract claims extension");
+
+        assert_eq!(serial, cert_id.serial);
+        assert_eq!(extracted.node_id, "mac-studio");
+        assert_eq!(
+            extracted.labels.get("gpu").map(String::as_str),
+            Some("metal")
+        );
     }
 
     #[test]
@@ -592,10 +794,10 @@ mod tests {
         let ok_worker =
             AttestedClaims::in_zone("vpc-worker-1", "vpc-kms").with_label("sandbox", "microvm");
         let laptop = AttestedClaims::personal("laptop");
+
         assert!(engine.authorize_worker(&eff, &ok_worker));
         assert!(!engine.authorize_worker(&eff, &laptop));
 
-        // Conflicting zones (`vpc-kms` vs `personal`) fail loudly!
         let conflict = ArtifactPolicy::intersect_all(&[pdk, ArtifactPolicy::default_personal()]);
         assert!(matches!(conflict, Err(ClusterError::PolicyConflict { .. })));
     }

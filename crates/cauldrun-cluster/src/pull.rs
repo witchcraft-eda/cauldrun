@@ -1,33 +1,40 @@
-//! Pull-based peer worker pool ([`PullCoordinator`] + [`PullWorker`]) for owned hardware
-//! (zero open worker firewall ports, zero SSH), with attested trust-zone filtering, polite
-//! workstation throttling (`MemoryBudget` + desktop GPU yield + `PauseBarrier` drain),
-//! `< 50 ms` remote cancellation, and automatic worker-drop retry.
+//! TLS 1.3 mutual-TLS pull-based peer worker pool ([`PullCoordinator`] + [`PullWorker`]) for
+//! owned hardware (zero open worker firewall ports, zero SSH), enforcing X.509-embedded attested
+//! [`AttestedClaims`] trust-zone policies, live [`CertRevocationList`] checks, hot certificate
+//! rotation, polite workstation throttling (`MemoryBudget` + desktop GPU yield + `PauseBarrier`
+//! drain), `< 50 ms` remote cancellation, and automatic worker-drop retry.
 #![forbid(unsafe_code)]
 
-use crate::pairing::current_unix_seconds;
-use crate::policy::{
-    ArtifactPolicy, AttestedIdentity, DefaultPolicyEngine, PolicyEngine, TrustRoot,
+use crate::pairing::{PairingServer, PairingSession};
+use crate::policy::{ArtifactPolicy, AttestedClaims, DefaultPolicyEngine, PolicyEngine, TrustRoot};
+use crate::protocol::{FrameReader, WireMessage, deterministic_chunk_seed, write_frame};
+use crate::tls::{
+    CertRevocationList, NodeTlsIdentity, build_coordinator_server_config,
+    build_worker_client_config, extract_claims_from_cert_der,
 };
-use crate::protocol::{WireMessage, deterministic_chunk_seed, read_frame, write_frame};
 use crate::{
     BlobDigest, BlobStore, ChunkProgress, ChunkResult, ClusterCancelToken, ClusterError,
     ClusterJob, ClusterJobReport, RemoteChunkContext, WorkerCapabilities,
 };
 use cauldrun_core::{JobPriority, MemoryBudget};
+use rustls::{ClientConnection, ServerConfig, ServerConnection, StreamOwned};
+use rustls_pki_types::ServerName;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::ErrorKind;
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Condvar, Mutex, mpsc};
+use std::sync::{Arc, Condvar, Mutex, RwLock, mpsc};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 static NEXT_PULL_JOB_ID: AtomicU64 = AtomicU64::new(10_000);
+const DEFAULT_COORD_CERT_TTL: Duration = Duration::from_secs(30 * 24 * 3600);
+const TLS_POLL_TIMEOUT: Duration = Duration::from_millis(5);
 
 /// Polite workstation resource-governance configuration for a [`PullWorker`].
 ///
-/// Wires directly into CR13's [`MemoryBudget`], desktop GPU-yield probe (`HardwareArbiter`),
-/// and cooperative pause/drain probe (`PauseBarrier` / `SIGTERM`) so background peer workers
+/// Wires directly into [`MemoryBudget`], OS desktop GPU-yield probes (`HardwareArbiter`),
+/// and cooperative pause/drain probes (`PauseBarrier` / `SIGTERM`) so background peer workers
 /// never disrupt foreground desktop work or OOM-kill a shared workstation.
 #[derive(Clone, Default)]
 pub struct PoliteWorkstationConfig {
@@ -58,27 +65,84 @@ impl std::fmt::Debug for PoliteWorkstationConfig {
     }
 }
 
+struct TlsPeerIo {
+    stream: StreamOwned<ServerConnection, TcpStream>,
+    reader: FrameReader,
+}
+
+impl TlsPeerIo {
+    fn write_msg(&mut self, msg: &WireMessage) -> Result<(), ClusterError> {
+        write_frame(&mut self.stream, msg)
+    }
+
+    fn poll_msg(&mut self) -> Result<Option<WireMessage>, ClusterError> {
+        self.reader.poll_read_frame(&mut self.stream)
+    }
+
+    fn read_msg_blocking(&mut self, timeout: Duration) -> Result<WireMessage, ClusterError> {
+        let deadline = Instant::now() + timeout;
+
+        loop {
+            if let Some(msg) = self.poll_msg()? {
+                return Ok(msg);
+            }
+
+            if Instant::now() >= deadline {
+                return Err(ClusterError::Io(std::io::Error::new(
+                    ErrorKind::TimedOut,
+                    "timed out waiting for pull worker frame",
+                )));
+            }
+        }
+    }
+}
+
 struct RegisteredPullPeer {
-    identity: AttestedIdentity,
+    cert_serial: Vec<u8>,
+    claims: AttestedClaims,
     capabilities: WorkerCapabilities,
-    reader: Mutex<TcpStream>,
-    writer: Arc<Mutex<TcpStream>>,
+    io: Mutex<TlsPeerIo>,
+    pending_cancels: Mutex<Vec<u64>>,
     synced_blobs: Mutex<HashSet<BlobDigest>>,
     alive: AtomicBool,
 }
 
 impl RegisteredPullPeer {
-    fn send_cancel(&self, job_id: u64) {
+    fn request_cancel(&self, job_id: u64) {
         if !self.alive.load(Ordering::Acquire) {
             return;
         }
-        if let Ok(mut w) = self.writer.lock() {
-            let _ = write_frame(&mut *w, &WireMessage::CancelJob { job_id });
+
+        if let Ok(mut pending) = self.pending_cancels.lock()
+            && !pending.contains(&job_id)
+        {
+            pending.push(job_id);
+        }
+
+        // Fast-path immediate send if I/O is currently idle; otherwise the active chunk loop
+        // drains `pending_cancels` within <= 5 ms.
+        if let Ok(mut io) = self.io.try_lock() {
+            self.flush_pending_cancels_locked(&mut io);
         }
     }
 
-    fn ensure_blobs_synced(
+    fn flush_pending_cancels_locked(&self, io: &mut TlsPeerIo) {
+        let jobs = {
+            let mut pending = self
+                .pending_cancels
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            std::mem::take(&mut *pending)
+        };
+
+        for job_id in jobs {
+            let _ = io.write_msg(&WireMessage::CancelJob { job_id });
+        }
+    }
+
+    fn ensure_blobs_synced_locked(
         &self,
+        io: &mut TlsPeerIo,
         digests: &[BlobDigest],
         blobs: &HashMap<BlobDigest, Arc<[u8]>>,
     ) -> Result<u64, ClusterError> {
@@ -96,65 +160,47 @@ impl RegisteredPullPeer {
             return Ok(0);
         }
 
-        {
-            let mut w = self.writer.lock().unwrap_or_else(|e| e.into_inner());
-            write_frame(
-                &mut *w,
-                &WireMessage::CheckBlobs {
-                    digests: to_check.clone(),
-                },
-            )?;
-        }
+        io.write_msg(&WireMessage::CheckBlobs {
+            digests: to_check.clone(),
+        })?;
 
-        let missing = {
-            let mut r = self.reader.lock().unwrap_or_else(|e| e.into_inner());
-            let _ = r.set_read_timeout(Some(Duration::from_secs(10)));
-            match read_frame(&mut *r)? {
-                WireMessage::MissingBlobs { digests } => digests,
-                other => {
-                    return Err(ClusterError::Protocol {
-                        message: format!(
-                            "expected MissingBlobs from pull worker `{}`, got {other:?}",
-                            self.identity.claims.node_id
-                        ),
-                    });
-                }
+        let missing = match io.read_msg_blocking(Duration::from_secs(10))? {
+            WireMessage::MissingBlobs { digests } => digests,
+            other => {
+                return Err(ClusterError::Protocol {
+                    message: format!(
+                        "expected MissingBlobs from pull worker `{}`, got {other:?}",
+                        self.claims.node_id
+                    ),
+                });
             }
         };
 
         let mut uploaded = 0u64;
+
         for digest in missing {
             let data = blobs.get(&digest).ok_or_else(|| ClusterError::Protocol {
                 message: format!("chunk references unknown local blob {digest}"),
             })?;
 
-            {
-                let mut w = self.writer.lock().unwrap_or_else(|e| e.into_inner());
-                write_frame(
-                    &mut *w,
-                    &WireMessage::PutBlob {
-                        digest,
-                        data: data.to_vec(),
-                    },
-                )?;
-            }
+            io.write_msg(&WireMessage::PutBlob {
+                digest,
+                data: data.to_vec(),
+            })?;
 
-            {
-                let mut r = self.reader.lock().unwrap_or_else(|e| e.into_inner());
-                match read_frame(&mut *r)? {
-                    WireMessage::PutBlobAck {
-                        digest: ack_digest, ..
-                    } if ack_digest == digest => {
-                        uploaded += 1;
-                    }
-                    other => {
-                        return Err(ClusterError::Protocol {
-                            message: format!(
-                                "expected PutBlobAck from pull worker `{}`, got {other:?}",
-                                self.identity.claims.node_id
-                            ),
-                        });
-                    }
+            match io.read_msg_blocking(Duration::from_secs(30))? {
+                WireMessage::PutBlobAck {
+                    digest: ack_digest, ..
+                } if ack_digest == digest => {
+                    uploaded += 1;
+                }
+                other => {
+                    return Err(ClusterError::Protocol {
+                        message: format!(
+                            "expected PutBlobAck from pull worker `{}`, got {other:?}",
+                            self.claims.node_id
+                        ),
+                    });
                 }
             }
         }
@@ -170,11 +216,13 @@ impl RegisteredPullPeer {
     }
 }
 
-/// Coordinator listening on a single port for outbound connections from attested [`PullWorker`]
-/// nodes (workers require zero open inbound firewall ports and zero SSH).
+/// TLS 1.3 mutual-TLS coordinator listening on a single port for outbound connections from
+/// attested [`PullWorker`] nodes (workers require zero open inbound firewall ports and zero SSH).
 pub struct PullCoordinator {
     local_addr: SocketAddr,
     trust_root: TrustRoot,
+    revocations: Arc<CertRevocationList>,
+    tls_config: Arc<RwLock<Arc<ServerConfig>>>,
     policy_engine: Arc<dyn PolicyEngine>,
     peers: Arc<Mutex<Vec<Arc<RegisteredPullPeer>>>>,
     shutdown: Arc<AtomicBool>,
@@ -182,86 +230,86 @@ pub struct PullCoordinator {
 }
 
 impl PullCoordinator {
-    /// Bind a [`PullCoordinator`] on `addr` using `trust_root` and [`DefaultPolicyEngine`].
+    /// Bind a TLS 1.3 mTLS [`PullCoordinator`] on `addr` using `trust_root` and
+    /// [`DefaultPolicyEngine`].
+    ///
+    /// Automatically issues an Ed25519 X.509 server certificate covering `localhost`,
+    /// `127.0.0.1`, `::1`, and `addr.ip()`.
     ///
     /// # Errors
     ///
-    /// Returns [`ClusterError::Io`] if binding `addr` fails.
+    /// Returns [`ClusterError::Io`] or [`ClusterError::Tls`] if binding or TLS setup fails.
     pub fn bind(addr: SocketAddr, trust_root: TrustRoot) -> Result<Self, ClusterError> {
-        Self::bind_with_policy_engine(addr, trust_root, Arc::new(DefaultPolicyEngine))
+        Self::bind_with_options(addr, trust_root, &[], Arc::new(DefaultPolicyEngine))
     }
 
-    /// Bind a [`PullCoordinator`] with a custom [`PolicyEngine`] implementation.
+    /// Bind a TLS 1.3 mTLS [`PullCoordinator`] with a custom [`PolicyEngine`] implementation.
     ///
     /// # Errors
     ///
-    /// Returns [`ClusterError::Io`] if binding `addr` fails.
+    /// Returns [`ClusterError::Io`] or [`ClusterError::Tls`] if binding or TLS setup fails.
     pub fn bind_with_policy_engine(
         addr: SocketAddr,
         trust_root: TrustRoot,
+        policy_engine: Arc<dyn PolicyEngine>,
+    ) -> Result<Self, ClusterError> {
+        Self::bind_with_options(addr, trust_root, &[], policy_engine)
+    }
+
+    /// Bind a TLS 1.3 mTLS [`PullCoordinator`] with additional DNS/IP Subject Alternative Names
+    /// (for LAN, Tailscale, or WireGuard endpoints) and a custom [`PolicyEngine`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ClusterError::Io`] or [`ClusterError::Tls`] if binding or TLS setup fails.
+    pub fn bind_with_options(
+        addr: SocketAddr,
+        trust_root: TrustRoot,
+        extra_san_hosts: &[&str],
         policy_engine: Arc<dyn PolicyEngine>,
     ) -> Result<Self, ClusterError> {
         let listener = TcpListener::bind(addr)?;
         listener.set_nonblocking(true)?;
         let local_addr = listener.local_addr()?;
 
+        let bound_ip_str = local_addr.ip().to_string();
+        let mut san_list: Vec<&str> = vec!["localhost", "127.0.0.1", "::1"];
+        if !local_addr.ip().is_unspecified() {
+            san_list.push(&bound_ip_str);
+        }
+        san_list.extend_from_slice(extra_san_hosts);
+
+        let revocations = Arc::new(CertRevocationList::new());
+        let server_identity =
+            trust_root.issue_coordinator_cert(&san_list, DEFAULT_COORD_CERT_TTL)?;
+        let server_cfg = build_coordinator_server_config(
+            trust_root.ca_cert_der(),
+            &server_identity,
+            Arc::clone(&revocations),
+        )?;
+
+        let tls_config = Arc::new(RwLock::new(server_cfg));
         let peers: Arc<Mutex<Vec<Arc<RegisteredPullPeer>>>> = Arc::new(Mutex::new(Vec::new()));
         let shutdown = Arc::new(AtomicBool::new(false));
 
         let accept_peers = Arc::clone(&peers);
         let accept_shutdown = Arc::clone(&shutdown);
-        let accept_root = trust_root.clone();
+        let accept_tls = Arc::clone(&tls_config);
 
         let accept_thread = thread::Builder::new()
             .name("cauldrun-pull-coord-accept".into())
             .spawn(move || {
                 while !accept_shutdown.load(Ordering::Acquire) {
                     match listener.accept() {
-                        Ok((mut stream, _peer)) => {
-                            let _ = stream.set_nonblocking(false);
-                            let _ = stream.set_nodelay(true);
-                            let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
-
-                            if let Ok(WireMessage::RegisterPullWorker {
-                                identity,
-                                capabilities,
-                            }) = read_frame(&mut stream)
-                            {
-                                let verified =
-                                    accept_root.verify(&identity, current_unix_seconds());
-                                match verified {
-                                    Ok(()) => {
-                                        let ack = WireMessage::RegisterAck {
-                                            accepted: true,
-                                            message: String::new(),
-                                        };
-                                        if write_frame(&mut stream, &ack).is_ok()
-                                            && let Ok(writer_stream) = stream.try_clone()
-                                        {
-                                            let peer = Arc::new(RegisteredPullPeer {
-                                                identity,
-                                                capabilities,
-                                                reader: Mutex::new(stream),
-                                                writer: Arc::new(Mutex::new(writer_stream)),
-                                                synced_blobs: Mutex::new(HashSet::new()),
-                                                alive: AtomicBool::new(true),
-                                            });
-                                            let mut list = accept_peers
-                                                .lock()
-                                                .unwrap_or_else(|e| e.into_inner());
-                                            list.push(peer);
-                                        }
-                                    }
-                                    Err(err) => {
-                                        let _ = write_frame(
-                                            &mut stream,
-                                            &WireMessage::RegisterAck {
-                                                accepted: false,
-                                                message: err.to_string(),
-                                            },
-                                        );
-                                    }
-                                }
+                        Ok((stream, _peer)) => {
+                            let cfg = {
+                                let guard = accept_tls.read().unwrap_or_else(|e| e.into_inner());
+                                Arc::clone(&*guard)
+                            };
+                            if let Ok(peer) = accept_mtls_worker(stream, cfg) {
+                                let mut list =
+                                    accept_peers.lock().unwrap_or_else(|e| e.into_inner());
+                                list.push(peer);
                             }
                         }
                         Err(err) if err.kind() == ErrorKind::WouldBlock => {
@@ -281,6 +329,8 @@ impl PullCoordinator {
         Ok(Self {
             local_addr,
             trust_root,
+            revocations,
+            tls_config,
             policy_engine,
             peers,
             shutdown,
@@ -288,7 +338,7 @@ impl PullCoordinator {
         })
     }
 
-    /// Coordinator socket address for workers to dial outbound.
+    /// Coordinator socket address for workers to dial outbound over TLS 1.3 mTLS.
     #[inline]
     pub const fn local_addr(&self) -> SocketAddr {
         self.local_addr
@@ -300,7 +350,86 @@ impl PullCoordinator {
         self.trust_root.fingerprint()
     }
 
-    /// Number of currently live, cryptographically attested pull workers connected.
+    /// Borrow the live [`CertRevocationList`] enforced during every TLS 1.3 mTLS handshake.
+    #[inline]
+    pub fn revocation_list(&self) -> &Arc<CertRevocationList> {
+        &self.revocations
+    }
+
+    /// Immediately revoke `node_id` in the live CRL and disconnect any currently connected peer
+    /// holding that identity.
+    pub fn revoke_node(&self, node_id: &str) {
+        self.revocations.revoke_node(node_id);
+
+        let guard = self.peers.lock().unwrap_or_else(|e| e.into_inner());
+        for peer in guard.iter() {
+            if peer.claims.node_id == node_id {
+                peer.alive.store(false, Ordering::Release);
+            }
+        }
+    }
+
+    /// Immediately revoke a specific X.509 certificate `serial` in the live CRL (supporting
+    /// zero-downtime rotation where the node reconnects with a freshly rotated certificate).
+    pub fn revoke_cert_serial(&self, serial: &[u8]) {
+        self.revocations.revoke_serial(serial);
+
+        let guard = self.peers.lock().unwrap_or_else(|e| e.into_inner());
+        for peer in guard.iter() {
+            if peer.cert_serial.as_slice() == serial {
+                peer.alive.store(false, Ordering::Release);
+            }
+        }
+    }
+
+    /// Hot-rotate this coordinator's Ed25519 TLS 1.3 server certificate without restarting the
+    /// listener. All new mTLS handshakes immediately serve the rotated certificate.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ClusterError::Crypto`] or [`ClusterError::Tls`] if certificate issuance fails.
+    pub fn rotate_coordinator_cert(
+        &self,
+        extra_san_hosts: &[&str],
+        validity: Duration,
+    ) -> Result<NodeTlsIdentity, ClusterError> {
+        let bound_ip_str = self.local_addr.ip().to_string();
+        let mut san_list: Vec<&str> = vec!["localhost", "127.0.0.1", "::1"];
+        if !self.local_addr.ip().is_unspecified() {
+            san_list.push(&bound_ip_str);
+        }
+        san_list.extend_from_slice(extra_san_hosts);
+
+        let new_identity = self
+            .trust_root
+            .issue_coordinator_cert(&san_list, validity)?;
+        let new_cfg = build_coordinator_server_config(
+            self.trust_root.ca_cert_der(),
+            &new_identity,
+            Arc::clone(&self.revocations),
+        )?;
+
+        let mut guard = self.tls_config.write().unwrap_or_else(|e| e.into_inner());
+        *guard = new_cfg;
+
+        Ok(new_identity)
+    }
+
+    /// Open a temporary single-use SPAKE2 6-digit PIN [`PairingServer`] bound on `pair_addr`
+    /// that mints Ed25519 mTLS credentials trusted by this coordinator.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ClusterError::PairingFailed`] or [`ClusterError::Io`] on setup failure.
+    pub fn open_pairing_server(
+        &self,
+        pair_addr: SocketAddr,
+        session: Arc<PairingSession>,
+    ) -> Result<PairingServer, ClusterError> {
+        PairingServer::bind(pair_addr, self.trust_root.clone(), session)
+    }
+
+    /// Number of currently live, TLS 1.3 mTLS attested pull workers connected.
     pub fn live_worker_count(&self) -> usize {
         let guard = self.peers.lock().unwrap_or_else(|e| e.into_inner());
         guard
@@ -327,12 +456,12 @@ impl PullCoordinator {
         guard
             .iter()
             .filter(|p| p.alive.load(Ordering::Acquire))
-            .map(|p| (p.identity.claims.node_id.clone(), p.capabilities.clone()))
+            .map(|p| (p.claims.node_id.clone(), p.capabilities.clone()))
             .collect()
     }
 
     /// Submit `job` subject to the strict intersection of `input_policies` (`PDK ∩ netlist ∩ project`),
-    /// routing work strictly to attested pull workers matching the intersected trust-zone policy.
+    /// routing work strictly to attested TLS 1.3 mTLS pull workers matching the intersected policy.
     ///
     /// # Errors
     ///
@@ -386,9 +515,7 @@ impl PullCoordinator {
                 .iter()
                 .filter(|p| {
                     p.alive.load(Ordering::Acquire)
-                        && self
-                            .policy_engine
-                            .authorize_worker(&effective, &p.identity.claims)
+                        && self.policy_engine.authorize_worker(&effective, &p.claims)
                 })
                 .cloned()
                 .collect()
@@ -464,8 +591,9 @@ impl PullCoordinator {
                             }
                             w_shared.1.notify_all();
                         }
+
                         for peer in &w_peers {
-                            peer.send_cancel(job_id);
+                            peer.request_cancel(job_id);
                         }
                     }
                 })
@@ -512,56 +640,55 @@ impl PullCoordinator {
                             job.limits.chunk_timeout.as_millis().min(u64::MAX as u128) as u64;
 
                         let exec_res = (|| -> Result<(Vec<u8>, u64), ClusterError> {
-                            let uploaded =
-                                peer.ensure_blobs_synced(&spec.blob_digests, &job.blobs)?;
+                            let mut io = peer.io.lock().unwrap_or_else(|e| e.into_inner());
+                            let uploaded = peer.ensure_blobs_synced_locked(
+                                &mut io,
+                                &spec.blob_digests,
+                                &job.blobs,
+                            )?;
 
                             if cancel.is_cancelled() {
                                 return Err(ClusterError::Cancelled);
                             }
 
-                            {
-                                let mut w = peer.writer.lock().unwrap_or_else(|e| e.into_inner());
-                                write_frame(
-                                    &mut *w,
-                                    &WireMessage::RunChunk {
-                                        job_id,
-                                        generation: job.generation,
-                                        priority: job.priority,
-                                        chunk_id: spec.chunk_id,
-                                        seed,
-                                        max_memory_bytes: job.limits.max_memory_bytes,
-                                        timeout_ms,
-                                        blob_digests: spec.blob_digests.clone(),
-                                        payload: spec.payload.clone(),
-                                    },
-                                )?;
-                            }
+                            io.write_msg(&WireMessage::RunChunk {
+                                job_id,
+                                generation: job.generation,
+                                priority: job.priority,
+                                chunk_id: spec.chunk_id,
+                                seed,
+                                max_memory_bytes: job.limits.max_memory_bytes,
+                                timeout_ms,
+                                blob_digests: spec.blob_digests.clone(),
+                                payload: spec.payload.clone(),
+                            })?;
 
                             let deadline = Instant::now() + job.limits.chunk_timeout;
-                            let mut r = peer.reader.lock().unwrap_or_else(|e| e.into_inner());
-                            let _ = r.set_read_timeout(Some(Duration::from_millis(25)));
 
                             loop {
+                                peer.flush_pending_cancels_locked(&mut io);
+
                                 if cancel.is_cancelled() {
-                                    peer.send_cancel(job_id);
+                                    let _ = io.write_msg(&WireMessage::CancelJob { job_id });
                                     return Err(ClusterError::Cancelled);
                                 }
+
                                 if Instant::now() >= deadline {
-                                    peer.send_cancel(job_id);
+                                    let _ = io.write_msg(&WireMessage::CancelJob { job_id });
                                     return Err(ClusterError::Timeout {
                                         chunk_id: spec.chunk_id,
                                     });
                                 }
 
-                                match read_frame(&mut *r) {
-                                    Ok(WireMessage::ChunkCompleted {
+                                match io.poll_msg()? {
+                                    Some(WireMessage::ChunkCompleted {
                                         job_id: r_job,
                                         chunk_id: r_chunk,
                                         payload,
                                     }) if r_job == job_id && r_chunk == spec.chunk_id => {
                                         return Ok((payload, uploaded));
                                     }
-                                    Ok(WireMessage::ChunkFailed {
+                                    Some(WireMessage::ChunkFailed {
                                         cancelled,
                                         message,
                                         chunk_id,
@@ -575,16 +702,7 @@ impl PullCoordinator {
                                             message,
                                         });
                                     }
-                                    Ok(_) => continue,
-                                    Err(ClusterError::Io(ref err))
-                                        if matches!(
-                                            err.kind(),
-                                            ErrorKind::WouldBlock | ErrorKind::TimedOut
-                                        ) =>
-                                    {
-                                        continue;
-                                    }
-                                    Err(err) => return Err(err),
+                                    Some(_) | None => continue,
                                 }
                             }
                         })();
@@ -719,9 +837,10 @@ impl PullCoordinator {
             let mut guard = self.peers.lock().unwrap_or_else(|e| e.into_inner());
             std::mem::take(&mut *guard)
         };
+
         for peer in peers {
-            if let Ok(mut w) = peer.writer.lock() {
-                let _ = write_frame(&mut *w, &WireMessage::Shutdown);
+            if let Ok(mut io) = peer.io.lock() {
+                let _ = io.write_msg(&WireMessage::Shutdown);
             }
         }
     }
@@ -733,11 +852,72 @@ impl Drop for PullCoordinator {
     }
 }
 
+fn accept_mtls_worker(
+    mut stream: TcpStream,
+    server_cfg: Arc<ServerConfig>,
+) -> Result<Arc<RegisteredPullPeer>, ClusterError> {
+    let _ = stream.set_nonblocking(false);
+    let _ = stream.set_nodelay(true);
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
+
+    let mut conn = ServerConnection::new(server_cfg).map_err(|err| ClusterError::Tls {
+        message: format!("failed to initialize TLS server connection: {err}"),
+    })?;
+
+    while conn.is_handshaking() {
+        conn.complete_io(&mut stream)
+            .map_err(|err| ClusterError::Tls {
+                message: format!("TLS 1.3 mTLS client handshake rejected: {err}"),
+            })?;
+    }
+
+    let leaf_cert = conn
+        .peer_certificates()
+        .and_then(|certs| certs.first())
+        .ok_or_else(|| ClusterError::InvalidAttestation {
+            message: "peer presented no client certificate during TLS 1.3 mTLS handshake".into(),
+        })?;
+
+    let (cert_serial, claims) = extract_claims_from_cert_der(leaf_cert.as_ref())?;
+
+    let _ = stream.set_read_timeout(Some(TLS_POLL_TIMEOUT));
+    let _ = stream.set_write_timeout(None);
+
+    let mut io = TlsPeerIo {
+        stream: StreamOwned::new(conn, stream),
+        reader: FrameReader::new(),
+    };
+
+    match io.read_msg_blocking(Duration::from_secs(5))? {
+        WireMessage::RegisterPullWorker { capabilities } => {
+            io.write_msg(&WireMessage::RegisterAck {
+                accepted: true,
+                message: String::new(),
+            })?;
+
+            Ok(Arc::new(RegisteredPullPeer {
+                cert_serial,
+                claims,
+                capabilities,
+                io: Mutex::new(io),
+                pending_cancels: Mutex::new(Vec::new()),
+                synced_blobs: Mutex::new(HashSet::new()),
+                alive: AtomicBool::new(true),
+            }))
+        }
+        other => Err(ClusterError::Protocol {
+            message: format!("expected RegisterPullWorker after mTLS handshake, got {other:?}"),
+        }),
+    }
+}
+
 type PullHandlerFn =
     dyn Fn(&RemoteChunkContext<'_>, &[u8]) -> Result<Vec<u8>, String> + Send + Sync + 'static;
 
-/// Outbound pull-based peer worker dialing a [`PullCoordinator`] (requiring zero open inbound
-/// ports on the worker machine) with attested identity registration and polite workstation mode.
+/// Outbound TLS 1.3 mTLS pull-based peer worker dialing a [`PullCoordinator`] (requiring zero
+/// open inbound ports on the worker machine) with X.509-attested identity and polite workstation
+/// mode.
 pub struct PullWorker {
     shutdown: Arc<AtomicBool>,
     yield_count: Arc<AtomicU64>,
@@ -745,16 +925,18 @@ pub struct PullWorker {
 }
 
 impl PullWorker {
-    /// Dial `coordinator_addr` outbound, register `identity` + `capabilities`, and begin pulling
-    /// chunks under `polite` workstation resource governance.
+    /// Dial `coordinator_addr` outbound over TLS 1.3 mutual TLS using `identity` (presenting
+    /// the worker's Ed25519 X.509 client certificate and pinning `identity.ca_cert_der`),
+    /// register `capabilities`, and begin pulling chunks under `polite` workstation governance.
     ///
     /// # Errors
     ///
-    /// Returns [`ClusterError::Io`] on connection failure or [`ClusterError::InvalidAttestation`]
-    /// if the coordinator rejects `identity`.
+    /// Returns [`ClusterError::Io`] on TCP failure, [`ClusterError::Tls`] if the TLS 1.3 mTLS
+    /// handshake fails (wrong CA, expired, or revoked cert), or [`ClusterError::Protocol`] on
+    /// registration failure.
     pub fn connect<F>(
         coordinator_addr: SocketAddr,
-        identity: AttestedIdentity,
+        identity: NodeTlsIdentity,
         capabilities: WorkerCapabilities,
         blobs: Arc<BlobStore>,
         polite: PoliteWorkstationConfig,
@@ -763,19 +945,58 @@ impl PullWorker {
     where
         F: Fn(&RemoteChunkContext<'_>, &[u8]) -> Result<Vec<u8>, String> + Send + Sync + 'static,
     {
+        let client_cfg = build_worker_client_config(&identity)?;
+        let server_name = ServerName::from(coordinator_addr.ip());
+
         let mut stream = TcpStream::connect_timeout(&coordinator_addr, Duration::from_secs(5))?;
         let _ = stream.set_nodelay(true);
         let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+        let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
+
+        let mut conn =
+            ClientConnection::new(client_cfg, server_name).map_err(|err| ClusterError::Tls {
+                message: format!("failed to initialize TLS client connection: {err}"),
+            })?;
+
+        while conn.is_handshaking() {
+            conn.complete_io(&mut stream)
+                .map_err(|err| ClusterError::Tls {
+                    message: format!("TLS 1.3 mTLS handshake failed: {err}"),
+                })?;
+        }
+
+        let _ = stream.set_read_timeout(Some(TLS_POLL_TIMEOUT));
+        let _ = stream.set_write_timeout(None);
+
+        let mut tls_stream = StreamOwned::new(conn, stream);
+        let mut frame_reader = FrameReader::new();
 
         write_frame(
-            &mut stream,
-            &WireMessage::RegisterPullWorker {
-                identity,
-                capabilities,
-            },
+            &mut tls_stream,
+            &WireMessage::RegisterPullWorker { capabilities },
         )?;
 
-        match read_frame(&mut stream)? {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let ack = loop {
+            match frame_reader.poll_read_frame(&mut tls_stream) {
+                Ok(Some(msg)) => break msg,
+                Ok(None) => {
+                    if Instant::now() >= deadline {
+                        return Err(ClusterError::Tls {
+                            message: "timed out awaiting RegisterAck over TLS 1.3 mTLS".into(),
+                        });
+                    }
+                }
+                Err(ClusterError::Io(err)) => {
+                    return Err(ClusterError::Tls {
+                        message: format!("TLS 1.3 mTLS connection rejected by coordinator: {err}"),
+                    });
+                }
+                Err(err) => return Err(err),
+            }
+        };
+
+        match ack {
             WireMessage::RegisterAck { accepted: true, .. } => {}
             WireMessage::RegisterAck {
                 accepted: false,
@@ -799,7 +1020,9 @@ impl PullWorker {
 
         let worker_thread = thread::Builder::new()
             .name("cauldrun-pull-worker".into())
-            .spawn(move || serve_pull_worker(stream, blobs, polite, handler, sd, yc))
+            .spawn(move || {
+                serve_pull_worker(tls_stream, frame_reader, blobs, polite, handler, sd, yc)
+            })
             .map_err(ClusterError::Io)?;
 
         Ok(Self {
@@ -849,26 +1072,21 @@ struct PullQueuedChunk {
 }
 
 fn serve_pull_worker(
-    mut reader: TcpStream,
+    mut tls_stream: StreamOwned<ClientConnection, TcpStream>,
+    mut frame_reader: FrameReader,
     blobs: Arc<BlobStore>,
     polite: PoliteWorkstationConfig,
     handler: Arc<PullHandlerFn>,
     shutdown: Arc<AtomicBool>,
     yield_count: Arc<AtomicU64>,
 ) {
-    let Ok(writer_stream) = reader.try_clone() else {
-        return;
-    };
-
-    let _ = reader.set_read_timeout(Some(Duration::from_millis(25)));
-    let writer = Arc::new(Mutex::new(writer_stream));
     let cancel_flags: Arc<Mutex<HashMap<u64, Arc<AtomicBool>>>> =
         Arc::new(Mutex::new(HashMap::new()));
     let cancelled_jobs: Arc<Mutex<HashSet<u64>>> = Arc::new(Mutex::new(HashSet::new()));
 
-    let (tx, rx) = mpsc::channel::<PullQueuedChunk>();
+    let (chunk_tx, chunk_rx) = mpsc::channel::<PullQueuedChunk>();
+    let (reply_tx, reply_rx) = mpsc::channel::<WireMessage>();
 
-    let exec_writer = Arc::clone(&writer);
     let exec_blobs = Arc::clone(&blobs);
     let exec_handler = Arc::clone(&handler);
     let exec_shutdown = Arc::clone(&shutdown);
@@ -883,7 +1101,7 @@ fn serve_pull_worker(
                 polite.yield_poll_interval
             };
 
-            while let Ok(chunk) = rx.recv() {
+            while let Ok(chunk) = chunk_rx.recv() {
                 // Polite workstation mode: pause background batch chunks while desktop GPU yield
                 // or PauseBarrier is active, while keeping interactive chunks immediate.
                 while !exec_shutdown.load(Ordering::Acquire)
@@ -904,38 +1122,32 @@ fn serve_pull_worker(
                 if exec_shutdown.load(Ordering::Acquire)
                     || chunk.cancel_flag.load(Ordering::Acquire)
                 {
-                    let reply = WireMessage::ChunkFailed {
+                    let _ = reply_tx.send(WireMessage::ChunkFailed {
                         job_id: chunk.job_id,
                         chunk_id: chunk.chunk_id,
                         cancelled: true,
                         message: "cancelled before execution".into(),
-                    };
-                    if let Ok(mut w) = exec_writer.lock() {
-                        let _ = write_frame(&mut *w, &reply);
-                    }
+                    });
                     continue;
                 }
 
-                // Cooperative MemoryBudget reservation for polite workstation safety.
                 let need_bytes = if chunk.max_memory_bytes > 0 {
                     chunk.max_memory_bytes
                 } else {
                     polite.default_chunk_memory_bytes
                 };
+
                 let _mem_guard = if let Some(ref budget) = polite.memory_budget {
                     match budget.try_reserve(need_bytes) {
                         Ok(guard) => Some(guard),
                         Err(err) => {
                             exec_yields.fetch_add(1, Ordering::AcqRel);
-                            let reply = WireMessage::ChunkFailed {
+                            let _ = reply_tx.send(WireMessage::ChunkFailed {
                                 job_id: chunk.job_id,
                                 chunk_id: chunk.chunk_id,
                                 cancelled: false,
                                 message: err.to_string(),
-                            };
-                            if let Ok(mut w) = exec_writer.lock() {
-                                let _ = write_frame(&mut *w, &reply);
-                            }
+                            });
                             continue;
                         }
                     }
@@ -976,31 +1188,40 @@ fn serve_pull_worker(
                     },
                 };
 
-                if let Ok(mut w) = exec_writer.lock()
-                    && write_frame(&mut *w, &reply).is_err()
-                {
+                if reply_tx.send(reply).is_err() {
                     break;
                 }
             }
         });
 
+    // Single-owner TLS 1.3 I/O loop: drains outbound exec replies and polls incoming frames
+    // with 5 ms timeout, ensuring zero TLS record races and < 10 ms out-of-band cancellation.
     while !shutdown.load(Ordering::Acquire) {
-        let msg = match read_frame(&mut reader) {
-            Ok(msg) => msg,
-            Err(ClusterError::Io(ref err))
-                if matches!(err.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) =>
-            {
-                continue;
+        let mut write_failed = false;
+        while let Ok(outbound) = reply_rx.try_recv() {
+            if write_frame(&mut tls_stream, &outbound).is_err() {
+                write_failed = true;
+                break;
             }
+        }
+        if write_failed {
+            break;
+        }
+
+        let msg = match frame_reader.poll_read_frame(&mut tls_stream) {
+            Ok(Some(msg)) => msg,
+            Ok(None) => continue,
             Err(_) => break,
         };
 
         match msg {
             WireMessage::CheckBlobs { digests } => {
                 let missing = blobs.missing(&digests);
-                if let Ok(mut w) = writer.lock()
-                    && write_frame(&mut *w, &WireMessage::MissingBlobs { digests: missing })
-                        .is_err()
+                if write_frame(
+                    &mut tls_stream,
+                    &WireMessage::MissingBlobs { digests: missing },
+                )
+                .is_err()
                 {
                     break;
                 }
@@ -1015,9 +1236,7 @@ fn serve_pull_worker(
                         message: err.to_string(),
                     },
                 };
-                if let Ok(mut w) = writer.lock()
-                    && write_frame(&mut *w, &reply).is_err()
-                {
+                if write_frame(&mut tls_stream, &reply).is_err() {
                     break;
                 }
             }
@@ -1047,7 +1266,7 @@ fn serve_pull_worker(
                     Arc::clone(entry)
                 };
 
-                if tx
+                if chunk_tx
                     .send(PullQueuedChunk {
                         job_id,
                         generation,
@@ -1090,7 +1309,7 @@ fn serve_pull_worker(
         }
     }
 
-    drop(tx);
+    drop(chunk_tx);
     if let Ok(handle) = exec_thread {
         let _ = handle.join();
     }

@@ -387,6 +387,20 @@ impl HardwareArbiter {
         }
     }
 
+    /// Register the built-in OS interactive-idle and discrete-GPU utilization probe
+    /// ([`crate::idle::default_os_gpu_yield_probe`]) with [`register_desktop_gpu_yield_probe`].
+    pub fn install_os_gpu_yield_probe() {
+        register_desktop_gpu_yield_probe(crate::idle::default_os_gpu_yield_probe);
+    }
+
+    /// Sample live OS interactive-idle, discrete-GPU busy, RAPL power-limit, and thermal
+    /// telemetry using [`crate::idle::DEFAULT_WORKSTATION_ACTIVE_IDLE_THRESHOLD`].
+    pub fn host_idle_telemetry(&self) -> crate::idle::HostIdleTelemetry {
+        crate::idle::sample_host_idle_telemetry(
+            crate::idle::DEFAULT_WORKSTATION_ACTIVE_IDLE_THRESHOLD,
+        )
+    }
+
     /// Return `true` when a background compute worker should yield a shared discrete GPU
     /// (for example a workstation RX 9070 XT) to foreground interactive desktop/3D workloads.
     ///
