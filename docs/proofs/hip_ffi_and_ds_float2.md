@@ -13,7 +13,7 @@
 All `unsafe` dynamic library loading, raw HIP/HIPRTC calls, and handle lifecycles are quarantined inside `crates/cauldrun-hip/src/ffi.rs` under `#![deny(unsafe_op_in_unsafe_fn)]`, while `cauldrun-core` and `cauldrun-hip/src/ds.rs` retain `#![forbid(unsafe_code)]`.
 
 ### 1.1 Zero Build-Time Dependency & Identical Cross-Platform API
-- **Runtime discovery:** On Windows, `ffi.rs` probes `amdhip64_7.dll`, `amdhip64_6.dll`, `amdhip64.dll` (plus `%HIP_PATH%\bin` and `C:\Program Files\AMD\ROCm\*\bin`) and `hiprtc0702.dll` / `hiprtc*.dll` via `LoadLibraryExW` and `GetProcAddress`. On Linux, it probes `libamdhip64.so` / `libamdhip64.so.7` / `libamdhip64.so.6` and `libhiprtc.so` via `dlopen(RTLD_NOW | RTLD_LOCAL)` and `dlsym`.
+- **Runtime discovery:** On Windows, `ffi.rs` probes `amdhip64_7.dll`, `amdhip64_6.dll`, `amdhip64.dll` (plus `%HIP_PATH%\bin` and `C:\Program Files\AMD\ROCm\*\bin`) and `hiprtc0702.dll` / `hiprtc*.dll` via `LoadLibraryExW` and `GetProcAddress`. On Linux, it probes `libamdhip64.so.7` / `libamdhip64.so.6` / `libamdhip64.so` and `libhiprtc.so.7` / `libhiprtc.so.6` / `libhiprtc.so` via `dlopen(RTLD_LAZY | RTLD_LOCAL)` and `dlsym`.
 - **Stub parity:** On macOS, Miri, non-GPU Linux, `docs.rs`, and whenever `CAULDRUN_DISABLE_HIP=1` is set in the environment, `cauldrun-hip` exposes the exact same public types (`HipContext`, `HipDeviceInfo`, `HipPipeline`, `HipBuffer`, `PinnedHostBuffer`, `HipArena`, `HipFlight`, `HipEvent`, `HipKernelArgs`, `HipError`, `DS_FLOAT2_HIP_HEADER`). `HipContext::global()` returns `None`, `HipContext::devices()` returns `Vec::new()`, and fallible entry points deterministically return `Err(HipError::Unavailable)`.
 - **ABI safety:**
   - `RawHipDevicePropR0600` matches ROCm 6.0+/7.x `hipDeviceProp_tR0600` (`hipGetDevicePropertiesR0600`) with conservative trailing slack bytes to guard against minor-version struct growth.
@@ -137,3 +137,21 @@ All measurements recorded on AMD Ryzen 7 9800X3D (Zen 5 `AVX-512F`) + AMD Radeon
 | 2-Tone BJT RF Amp HB (`H1=12, H2=8, OS=4`) | `furrier-hip` `HipTorusPlan<f64>` (auto, `5` batches) | `2` Newton / `6` GMRES | `7.583e-16` | Auto `>= 65,536` cutoff |
 | 3-Tone Diode Mixer HB (`H=3,2,2`) | `furrier-hip` `HipTorusPlanNd<f64>` (`187` batches) | `5` Newton / `43` GMRES | `1.481e-16` | Identical iters vs CPU |
 | `benches_public` (16 open-PDK circuits) | Release (`hip,compact-models,osdi-static`) | `2,496.35 ms` sum (`rf_lna_2tone_hb_iip3 = 9.63 ms`) | All physics tolerances | `16/16 PASS` |
+
+---
+
+## 5. Linux / WSL2 Cross-OS Verification (`Ubuntu 24.04` + ROCm `7.2.0` `--no-dkms`)
+
+Verified on the same Zen 5 + RX 9070 XT workstation inside WSL2 (`Ubuntu 24.04`, kernel `6.6.87.2-microsoft-standard-WSL2`, ROCm `7.2.0` installed with `amdgpu-install --usecase=wsl,hip --no-dkms`, `/opt/rocm/lib/libamdhip64.so.7` + `libhiprtc.so.7`, Rust `1.101.0`, `gfortran 13.3.0`, `ngspice-47`):
+
+- **`rocminfo` detection:** `gfx1201` (`AMD Radeon RX 9070 XT`, wave32, `64 KiB` LDS, `16,580,064 KiB` VRAM, `amdgcn-amd-amdhsa--gfx1201`).
+- **Workspace suites on Linux Zen 5 + live WSL2 `gfx1201`:**
+  - `cauldrun` (`cauldrun-scheduler` Linux `/sys/devices/system/cpu` + `sched_setaffinity` Zen 5 CCD/L3 pinning, `cauldrun-hip` live `gfx1201` + `CAULDRUN_DISABLE_HIP=1`): **100% PASS** (`ds_gpu` real max error `9.807e-14`, complex max error `7.745e-15`, `dsc_exp_i = 3.049e-15`, identical `< 1e-13` certification to Windows).
+  - `broomstick`, `gemmstone` (incl. `gemmstone-hip`), `furrier` (incl. `furrier-hip`), `thaum`: **100% PASS**.
+- **`gemmstone-oss-suites` (Linux Zen 5 `AVX-512F`, `gfortran 13.3.0`):**
+  - **Netlib Reference BLAS-3 (`S/D/C/Z`):** Standard decks + extended `N <= 65` across all 5 backend configs (`auto:1`, `sme2:1`, `neon:1`, `scalar:1`, `auto:4`) — **100% PASS**.
+  - **Netlib Reference LAPACK 3.12.1 `LIN` (`S/D/C/Z`):** All `210,616` tests (`GE`, `PO`, `QR`, `Q3`, drivers, error exits) — **100% PASS** with `0` warnings and `0` unexpected fallbacks.
+  - **Netlib Reference LAPACK 3.12.1 `EIG` (`S/D/C/Z`):** `SVD`, `ES`, `GS` (`S/D/C/Z`) and `SEP` (`S/C`) — **100% PASS** (the two `N=70, type=9` `SEP` ratios `66.25`/`71.83` in `DST`/`ZST` occur in non-interposed Reference LAPACK `DSYEVR`/`ZHEEVR` and reproduce identically at `66.24`/`71.76` with pure Reference LAPACK without the shim).
+  - **SuiteSparse (`63` square matrices, all 11 direct/iterative solvers):** **100% PASS (`0` failures)**.
+- **`ginger-spice` Linux `benches_public` + `ngspice-47` Parity:**
+  - `16/16 PASS` (`2,281.2 ms` sum of medians, peak RSS `10.2–103.5 MiB`, including Linux `x86_64` `mmap`/`mprotect` W^X Tier-1 Verilog-A JIT `ms_type2_pll_va_jit`, live `ngspice-47` comparisons on all 7 compatible circuits, and live WSL2 `gfx1201` `hip_batch_mc` + `furrier-hip` HB/QPSS tests).
