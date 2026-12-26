@@ -392,6 +392,31 @@ impl WorkScheduler {
         self.core.fast_domains.len()
     }
 
+    /// Return the hierarchical victim-steal domain order for `domain_id`
+    /// (`self -> same-NUMA sibling domains -> remote-NUMA domains`), if `domain_id` is in range.
+    #[inline]
+    pub fn fast_domain_victim_order(&self, domain_id: usize) -> Option<&[usize]> {
+        self.core
+            .fast_domains
+            .get(domain_id)
+            .map(|d| &d.victim_domains[..])
+    }
+
+    /// Return the NUMA node identifier hosting fast locality domain `domain_id`, if in range.
+    #[inline]
+    pub fn fast_domain_numa_node(&self, domain_id: usize) -> Option<usize> {
+        self.core.fast_domains.get(domain_id).map(|d| d.numa_node)
+    }
+
+    /// Return the number of fast lanes assigned to locality domain `domain_id`, if in range.
+    #[inline]
+    pub fn fast_domain_lanes(&self, domain_id: usize) -> Option<usize> {
+        self.core
+            .fast_domains
+            .get(domain_id)
+            .map(|d| d.lane_end.saturating_sub(d.lane_start))
+    }
+
     /// Number of fast lanes including the driver, before applying lane caps.
     #[inline]
     pub fn fast_lanes(&self) -> usize {

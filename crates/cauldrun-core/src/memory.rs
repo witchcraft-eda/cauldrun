@@ -323,4 +323,123 @@ mod tests {
         assert_eq!(err.used_bytes, 128);
         assert_eq!(budget.used_bytes(), 128);
     }
+
+    #[test]
+    fn exhaustive_memory_budget_conservation_and_lane_throttling_properties() {
+        let cases: &[(u64, u64, u64, usize)] = &[
+            (0, 0, 1, 8),
+            (64, 32, 32, 4),
+            (100, 30, 50, 12),
+            (1024, 256, 300, 16),
+            (u64::MAX, 1024, u64::MAX, 64),
+        ];
+
+        for &(limit, a, b, lanes) in cases {
+            let budget = MemoryBudget::new(limit);
+
+            let ra = budget.try_reserve(a);
+            if let Ok(mut guard_a) = ra {
+                assert!(budget.used_bytes() <= limit);
+                assert_eq!(budget.used_bytes(), a);
+
+                let rb = budget.try_reserve(b);
+                if let Ok(guard_b) = rb {
+                    assert_eq!(budget.used_bytes(), a + b);
+                    assert!(budget.used_bytes() <= limit);
+                    drop(guard_b);
+                }
+
+                guard_a.shrink(a / 2);
+                assert_eq!(budget.used_bytes(), a / 2);
+                drop(guard_a);
+            }
+
+            assert_eq!(budget.used_bytes(), 0);
+
+            if a > 0 {
+                match budget.try_reserve_lanes(lanes, a) {
+                    Ok((granted, guard)) => {
+                        assert!((1..=lanes).contains(&granted));
+                        assert_eq!(guard.bytes(), (granted as u64) * a);
+                        assert!(guard.bytes() <= limit);
+                        drop(guard);
+                    }
+                    Err(err) => {
+                        assert!(a > limit);
+                        assert_eq!(err.limit_bytes, limit);
+                    }
+                }
+            }
+
+            assert_eq!(budget.used_bytes(), 0);
+        }
+    }
+}
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+
+    #[kani::proof]
+    fn verify_memory_budget_conservation_and_no_underflow() {
+        let limit: u64 = kani::any();
+        let a: u64 = kani::any();
+        let b: u64 = kani::any();
+        let shrink_to: u64 = kani::any();
+
+        let budget = MemoryBudget::new(limit);
+
+        if let Ok(mut ra) = budget.try_reserve(a) {
+            assert_eq!(budget.used_bytes(), a);
+            assert!(budget.used_bytes() <= limit);
+            assert!(budget.peak_bytes() >= a && budget.peak_bytes() <= limit);
+
+            if let Ok(rb) = budget.try_reserve(b) {
+                assert_eq!(budget.used_bytes(), a + b);
+                assert!(budget.used_bytes() <= limit);
+                assert!(budget.peak_bytes() >= a + b && budget.peak_bytes() <= limit);
+                drop(rb);
+                assert_eq!(budget.used_bytes(), a);
+            }
+
+            let expected_after_shrink = a.min(shrink_to);
+            ra.shrink(shrink_to);
+            assert_eq!(ra.bytes(), expected_after_shrink);
+            assert_eq!(budget.used_bytes(), expected_after_shrink);
+
+            drop(ra);
+        }
+
+        assert_eq!(budget.used_bytes(), 0);
+    }
+
+    #[kani::proof]
+    fn verify_memory_budget_try_reserve_lanes_bounds() {
+        let limit: u64 = kani::any();
+        let requested_lanes: usize = kani::any();
+        kani::assume((1..=256).contains(&requested_lanes));
+        let per_lane: u64 = kani::any();
+
+        let budget = MemoryBudget::new(limit);
+
+        match budget.try_reserve_lanes(requested_lanes, per_lane) {
+            Ok((granted, guard)) => {
+                assert!((1..=requested_lanes).contains(&granted));
+                let expected = (granted as u64).checked_mul(per_lane).unwrap();
+                assert_eq!(guard.bytes(), expected);
+                assert!(expected <= limit);
+                assert_eq!(budget.used_bytes(), expected);
+
+                drop(guard);
+                assert_eq!(budget.used_bytes(), 0);
+            }
+            Err(err) => {
+                assert!(per_lane > limit);
+                assert_eq!(err.requested_bytes, per_lane);
+                assert_eq!(err.used_bytes, 0);
+                assert_eq!(err.limit_bytes, limit);
+                assert_eq!(budget.used_bytes(), 0);
+            }
+        }
+    }
 }

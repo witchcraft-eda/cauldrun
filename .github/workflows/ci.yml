@@ -38,6 +38,10 @@ jobs:
         env:
           CAULDRUN_DISABLE_METAL: "1"
         run: cargo test -p cauldrun-metal --all-features
+      - name: Test HIP disable fallback via CAULDRUN_DISABLE_HIP=1
+        env:
+          CAULDRUN_DISABLE_HIP: "1"
+        run: cargo test -p cauldrun-hip --all-features
       - name: Test Apple Silicon Metal GPU under MTL_DEBUG_LAYER=1
         if: runner.os == 'macOS'
         env:
@@ -83,9 +87,14 @@ jobs:
             topology::tests::two_tier \
             topology::tests::linux_capacity \
             topology::tests::linux_arm64 \
-            topology::tests::windows_lpi_ex
+            topology::tests::windows_lpi_ex \
+            memory::tests \
+            thermal::tests \
+            calibrate::tests
           cargo +nightly miri test -p cauldrun-scheduler --test cr07_ergonomics_and_panic_safety -- hierarchical_and_deadline_cancel_tokens
           cargo +nightly miri test -p cauldrun-metal --lib -- sha256 ds::tests dispatch::tests::receipt align_metal_bytes
+          cargo +nightly miri test -p cauldrun-hip --lib -- ds::tests
+          cargo +nightly miri test -p cauldrun-cluster --lib
 
   loom:
     runs-on: ubuntu-latest

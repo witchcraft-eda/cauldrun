@@ -218,6 +218,8 @@ struct RangeShape {
     total: usize,
     grain: usize,
     ecore_tail_reserve: usize,
+    allowed_domain: Option<usize>,
+    allowed_numa: Option<usize>,
 }
 
 impl JobSlot {
@@ -391,13 +393,44 @@ impl JobSlot {
     }
 
     #[inline]
-    fn all_ranges_empty(&self) -> bool {
-        for range in &self.lane_ranges[..] {
-            let (cur, end) = unpack_range(range.load(Ordering::Acquire));
-            if cur < end {
-                return false;
+    fn all_ranges_empty(
+        &self,
+        core: &SchedulerCore,
+        allowed_domain: Option<usize>,
+        allowed_numa: Option<usize>,
+    ) -> bool {
+        if allowed_domain.is_none() && allowed_numa.is_none() {
+            for range in &self.lane_ranges[..] {
+                let (cur, end) = unpack_range(range.load(Ordering::Acquire));
+                if cur < end {
+                    return false;
+                }
+            }
+            return true;
+        }
+
+        let range_len = self.lane_ranges.len();
+        for (dom_idx, dom) in core.fast_domains.iter().enumerate() {
+            if let Some(req_dom) = allowed_domain
+                && dom_idx != req_dom
+            {
+                continue;
+            }
+            if let Some(req_numa) = allowed_numa
+                && dom.numa_node != req_numa
+            {
+                continue;
+            }
+
+            let end_lane = dom.lane_end.min(range_len);
+            for range in &self.lane_ranges[dom.lane_start..end_lane] {
+                let (cur, end) = unpack_range(range.load(Ordering::Acquire));
+                if cur < end {
+                    return false;
+                }
             }
         }
+
         true
     }
 
@@ -419,6 +452,8 @@ impl JobSlot {
             total,
             grain,
             ecore_tail_reserve,
+            allowed_domain,
+            allowed_numa,
         } = shape;
         let can_claim_tail = is_fast_core || is_driver;
         let grain_u32 = (grain as u32).max(1);
@@ -488,15 +523,35 @@ impl JobSlot {
         }
 
         // 3. Locality-ordered work stealing: same cache domain -> same NUMA -> remote NUMA.
+        // Rotate starting victim index per thief inside each domain to avoid O(P) stampede
+        // cache-line bouncing on `dom.lane_start` across 64-256 core multi-socket servers.
         let my_domain = core.lane_domain_id(lane_id);
         let can_deposit = has_private_home && !single_chunk_only;
 
         loop {
             for &dom_idx in &core.fast_domains[my_domain].victim_domains[..] {
-                let dom = &core.fast_domains[dom_idx];
-                let v_end = dom.lane_end.min(range_len);
+                if let Some(req_dom) = allowed_domain
+                    && dom_idx != req_dom
+                {
+                    continue;
+                }
 
-                for v in dom.lane_start..v_end {
+                let dom = &core.fast_domains[dom_idx];
+                if let Some(req_numa) = allowed_numa
+                    && dom.numa_node != req_numa
+                {
+                    continue;
+                }
+
+                let v_end = dom.lane_end.min(range_len);
+                let dom_len = v_end.saturating_sub(dom.lane_start);
+                if dom_len == 0 {
+                    continue;
+                }
+
+                let start_off = lane_id % dom_len;
+                for step in 0..dom_len {
+                    let v = dom.lane_start + ((start_off + step) % dom_len);
                     if has_private_home && v == lane_id {
                         continue;
                     }
@@ -572,7 +627,9 @@ impl JobSlot {
             // Confirm exhaustion only when no peer is mid-split-publish.
             if self.splitting.load(Ordering::Acquire) == 0 {
                 std::sync::atomic::fence(Ordering::SeqCst);
-                if self.all_ranges_empty() && self.splitting.load(Ordering::Acquire) == 0 {
+                if self.all_ranges_empty(core, allowed_domain, allowed_numa)
+                    && self.splitting.load(Ordering::Acquire) == 0
+                {
                     self.exhausted.store(true, Ordering::Release);
                     return None;
                 }
@@ -767,6 +824,8 @@ impl JobSlot {
             total,
             grain,
             ecore_tail_reserve,
+            allowed_domain: payload.allowed_domain,
+            allowed_numa: payload.allowed_numa,
         };
         let claim_next = || {
             if dynamic_tasks {
@@ -1163,8 +1222,12 @@ where
     };
 
     if use_range_deques {
+        // Read-before-write avoids issuing cross-socket RFO invalidations on already-empty
+        // remote NUMA cache lines during LocalDomain / LocalNuma dispatches.
         for r in &slot.lane_ranges[..] {
-            r.store(pack_range(0, 0), Ordering::Relaxed);
+            if r.load(Ordering::Relaxed) != 0 {
+                r.store(pack_range(0, 0), Ordering::Relaxed);
+            }
         }
 
         let target_home_lanes = max_lanes.min(fast_limit_for_job).min(num_chunks).max(1);

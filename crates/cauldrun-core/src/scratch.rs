@@ -276,4 +276,100 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn exhaustive_fission_alignment_disjointness_and_overflow_bounds() {
+        for lanes in [1usize, 2, 3, 4, 6, 8, 16, 32] {
+            for align_shift in 0..=10u32 {
+                let align = 1usize << align_shift;
+                for size in [0usize, 1, 7, 64, 128, 129, 256, 513] {
+                    let per_lane = StackReq::new_aligned::<u8>(size, align);
+                    let req = fission_scratch_req_for_lanes(lanes, per_lane);
+
+                    assert!(req.layout().is_ok(), "valid layout must not overflow");
+
+                    if lanes == 1 {
+                        assert_eq!(req.size_bytes(), per_lane.size_bytes());
+                        assert_eq!(req.align_bytes(), per_lane.align_bytes());
+                    } else {
+                        assert!(req.align_bytes() >= LANE_ALIGN);
+                        let lane_stride = req.size_bytes() / lanes;
+                        assert_eq!(lane_stride % LANE_ALIGN, 0);
+                        assert_eq!(lane_stride * lanes, req.size_bytes());
+                        assert!(lane_stride >= size + align.saturating_sub(LANE_ALIGN));
+                    }
+                }
+            }
+        }
+
+        // Near-isize::MAX requirements must propagate layout error rather than silently wrapping.
+        let near_max = StackReq::new_aligned::<u8>((isize::MAX as usize) - 256, LANE_ALIGN);
+        let overflowed = fission_scratch_req_for_lanes(2, near_max);
+        assert!(overflowed.layout().is_err());
+    }
+}
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+
+    #[kani::proof]
+    fn verify_fission_alignment_and_disjointness() {
+        let lanes: usize = kani::any();
+        kani::assume((1..=16).contains(&lanes));
+
+        let align_shift: u32 = kani::any();
+        kani::assume(align_shift <= 10);
+        let align = 1usize << align_shift;
+
+        let size: usize = kani::any();
+        kani::assume(size <= 4096);
+
+        let per_lane = StackReq::new_aligned::<u8>(size, align);
+        let total = fission_scratch_req_for_lanes(lanes, per_lane);
+        assert!(total.layout().is_ok());
+
+        if lanes == 1 {
+            assert_eq!(total.size_bytes(), per_lane.size_bytes());
+            assert_eq!(total.align_bytes(), per_lane.align_bytes());
+            return;
+        }
+
+        assert!(total.align_bytes() >= LANE_ALIGN);
+        let stride = total.size_bytes() / lanes;
+        assert_eq!(stride % LANE_ALIGN, 0);
+        assert_eq!(stride * lanes, total.size_bytes());
+
+        // Worst-case misalignment padding inside any `LANE_ALIGN`-aligned sub-slice for `align`.
+        let max_pad = align.saturating_sub(LANE_ALIGN);
+        assert!(stride >= size + max_pad);
+
+        // Adjacent lanes `[i * stride, (i + 1) * stride)` are pairwise disjoint and cacheline-aligned.
+        let i: usize = kani::any();
+        kani::assume(i + 1 < lanes);
+        let start_i = i * stride;
+        let end_i = start_i + stride;
+        let start_next = (i + 1) * stride;
+        assert_eq!(start_i % LANE_ALIGN, 0);
+        assert_eq!(start_next % LANE_ALIGN, 0);
+        assert!(end_i <= start_next);
+    }
+
+    #[kani::proof]
+    fn verify_fission_overflow_never_wraps_silently() {
+        let lanes: usize = kani::any();
+        kani::assume((2..=64).contains(&lanes));
+
+        let size: usize = kani::any();
+        kani::assume(size >= (isize::MAX as usize) / 2);
+
+        let per_lane = StackReq::new_aligned::<u8>(size, LANE_ALIGN);
+        let req = fission_scratch_req_for_lanes(lanes, per_lane);
+
+        // Any valid returned layout must still be strictly >= `lanes * size`.
+        if let Ok(layout) = req.layout() {
+            assert!(layout.size() >= size);
+            assert!(layout.size() / lanes >= size);
+        }
+    }
 }

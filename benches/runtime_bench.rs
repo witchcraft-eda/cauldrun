@@ -6,7 +6,8 @@
 
 use cauldrun::metal::{MetalContext, SharedMetalArena};
 use cauldrun::{
-    HardwareTopology, LANE_ALIGN, MemBuffer, MemStack, Sme2Governor, StackReq, WorkScheduler,
+    HardwareTopology, LANE_ALIGN, LocalityPolicy, MemBuffer, MemStack, SchedulerPolicy,
+    Sme2Governor, StackReq, WorkScheduler,
 };
 use std::hint::black_box;
 use std::time::Instant;
@@ -144,6 +145,49 @@ fn bench_metal() {
     );
 }
 
+fn bench_numa_locality() {
+    let host = WorkScheduler::global();
+    let lanes = host.fast_lanes().max(4);
+    let half = (lanes / 2).max(1);
+    let rem = lanes.saturating_sub(half).max(1);
+
+    let mut policy = SchedulerPolicy::default_for_host().clone();
+    policy.pin_workers_to_domains = false;
+    policy.efficiency_lanes = 0;
+    policy.use_ecores_for_coarse_batch = false;
+    policy = policy.with_fast_domains(vec![half, rem], vec![0, 1]);
+
+    let sched = WorkScheduler::with_policy(policy);
+    let mut data = vec![1.0_f64; 16_384];
+    sched.par_first_touch_fill(&mut data, 1.0);
+
+    let iters = 100usize;
+    let measure = |loc: LocalityPolicy, buf: &mut [f64]| -> f64 {
+        let t0 = Instant::now();
+        for _ in 0..iters {
+            sched
+                .batch(100)
+                .fast_only()
+                .locality(loc)
+                .for_each_mut(buf, |x, _| {
+                    *x = (*x * 1.000_000_1) + 0.25;
+                })
+                .unwrap();
+        }
+        t0.elapsed().as_secs_f64() * 1e6 / iters as f64
+    };
+
+    let us_dom = measure(LocalityPolicy::LocalDomain, &mut data);
+    let us_numa = measure(LocalityPolicy::LocalNuma, &mut data);
+    let us_all = measure(LocalityPolicy::AllDomains, &mut data);
+    black_box(&data);
+
+    println!(
+        "NUMA 2-node locality ({} lanes): LocalDomain={us_dom:.1} us | LocalNuma={us_numa:.1} us | AllDomains={us_all:.1} us",
+        sched.fast_lanes()
+    );
+}
+
 fn main() {
     let topo = HardwareTopology::detect();
     let sched = WorkScheduler::global();
@@ -152,5 +196,6 @@ fn main() {
     bench_dispatch(sched);
     bench_fission(sched);
     bench_sme2_governor();
+    bench_numa_locality();
     bench_metal();
 }

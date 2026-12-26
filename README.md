@@ -7,28 +7,30 @@ Zero-allocation parallel execution, topology-aware work-stealing, and pure-Rust 
 cauldrun = "0.2"
 ```
 
-Default features enable `scheduler` (`core` + `std`). Disable default features for `#![no_std]` + `alloc`, or enable `features = ["full"]` for `scheduler`, `metal`, and `hip`.
+Default features enable `scheduler` (`core` + `std`). Disable default features for `#![no_std]` + `alloc`, or enable `features = ["full"]` for `scheduler`, `metal`, `hip`, and `cluster`.
 
 ## Crate Features
 
-| Feature     | What it provides                                                                                                          |
-|:----------- |:------------------------------------------------------------------------------------------------------------------------- |
-| `core`      | `#![forbid(unsafe_code)]` `no_std + alloc` `Executor`, `MemStack` lane fission, `Scratch`, `DeterministicFold`, governors |
-| `std`       | `std::error::Error`, global governor/scheduler registration, and `CAULDRUN_DISABLE_{METAL,HIP}` probes                    |
-| `scheduler` | `WorkScheduler`, `Scope`, `ThreadPool`, topology/NUMA/QoS discovery, hierarchical `CancelToken`, `Sme2Governor`, `HardwareArbiter` |
-| `metal`     | Zero-copy Unified-Memory Apple Metal runtime, async `MetalFlight`, `MTLBinaryArchive` cache, LRU arena, `ds_float2` / `ds_complex` |
-| `hip`       | Dynamic-FFI AMD HIP/ROCm runtime (zero build-time SDK), HSACO cache, async `HipFlight`, LRU arena, `ds_float2` / `ds_complex` |
-| `full`      | `scheduler` + `metal` + `hip`                                                                                             |
-| `trace`     | Opt-in zero-cost Chrome Trace (`chrome://tracing` / Perfetto) lock-free ring instrumentation                              |
+| Feature     | What it provides                                                                                                                       |
+|:----------- |:-------------------------------------------------------------------------------------------------------------------------------------- |
+| `core`      | `#![forbid(unsafe_code)]` `no_std + alloc` `Executor`, `MemStack` fission, `Scratch`, `DeterministicFold`, `MemoryBudget`, `compute`   |
+| `std`       | `std::error::Error`, global governor/scheduler registration, and `CAULDRUN_DISABLE_{METAL,HIP}` probes                                 |
+| `scheduler` | `WorkScheduler`, `Scope`, `ThreadPool`, topology/NUMA/QoS, `CancelToken`, `PauseBarrier`, `ThermalState`, `Sme2Governor`, `HardwareArbiter`, `calibrate_host` |
+| `metal`     | Zero-copy Unified-Memory Apple Metal runtime, async `MetalFlight`, `MTLBinaryArchive` cache, LRU arena, `ds_float2` / `ds_complex`     |
+| `hip`       | Dynamic-FFI AMD HIP/ROCm runtime (zero build-time SDK), HSACO cache, async `HipFlight`, LRU arena, `ds_float2` / `ds_complex`          |
+| `cluster`   | `#![forbid(unsafe_code)]` distributed TCP offload, SHA-256 content-addressed `BlobStore`, `< 50 ms` cancel preemption, worker-drop retry |
+| `full`      | `scheduler` + `metal` + `hip` + `cluster`                                                                                              |
+| `trace`     | Opt-in zero-cost Chrome Trace (`chrome://tracing` / Perfetto) lock-free ring instrumentation                                           |
 
 ## Runtime Environment Overrides
 
-`CAULDRUN_FAST_LANES`, `CAULDRUN_ECORE_BATCH`, `CAULDRUN_SME2_UNITS`, `CAULDRUN_PIN_DOMAINS`, `CAULDRUN_DISABLE_METAL`, `CAULDRUN_METAL_CACHE_DIR`, `CAULDRUN_DISABLE_HIP`, `CAULDRUN_HIP_CACHE_DIR`.
+`CAULDRUN_FAST_LANES`, `CAULDRUN_ECORE_BATCH`, `CAULDRUN_SME2_UNITS`, `CAULDRUN_PIN_DOMAINS`, `CAULDRUN_PROFILE_CACHE`, `CAULDRUN_DISABLE_METAL`, `CAULDRUN_METAL_CACHE_DIR`, `CAULDRUN_DISABLE_HIP`, `CAULDRUN_HIP_CACHE_DIR`.
 
 ## Verification & Proof Notes
 
-Cauldrun's concurrency protocols, memory provenance, FFI boundaries, and ~48-bit double-single GPU math are verified by Miri (`-Zmiri-strict-provenance`), exhaustive `loom` models, ThreadSanitizer, `100,000`-dispatch GPU soak tests, and 60-digit exact decimal GPU oracles:
+Cauldrun's concurrency protocols, memory provenance, FFI boundaries, and ~48-bit double-single GPU math are verified by Miri (`-Zmiri-strict-provenance`), exhaustive `loom` models, ThreadSanitizer, `#[cfg(kani)]` harnesses, formal `TLA+` specs, `100,000`-dispatch GPU soak tests, and 60-digit exact decimal GPU oracles:
 
+- [`docs/proofs/README.md`](https://github.com/witchcraft-eda/cauldrun/blob/main/docs/proofs/README.md) — full verification index, `#[cfg(kani)]` harnesses, and `TLA+` model-checking specs (`docs/proofs/tla/`)
 - [`docs/proofs/memstack_fission.md`](https://github.com/witchcraft-eda/cauldrun/blob/main/docs/proofs/memstack_fission.md) — `MemStack` disjointness, `LANE_ALIGN`, overflow safety, `Scratch::Growable`, and `DeterministicFold`
 - [`docs/proofs/scheduler_concurrency.md`](https://github.com/witchcraft-eda/cauldrun/blob/main/docs/proofs/scheduler_concurrency.md) — work-stealing deque, `JobSlot` epoch ABA-freedom, `CancelToken`, and unwind soundness
 - [`docs/proofs/arbiter_and_sme2_liveness.md`](https://github.com/witchcraft-eda/cauldrun/blob/main/docs/proofs/arbiter_and_sme2_liveness.md) — `Sme2Governor` conservation/re-entrancy and `HardwareArbiter` sliding-TTL invariants
