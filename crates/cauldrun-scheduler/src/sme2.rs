@@ -70,22 +70,25 @@ pub struct Sme2Governor {
 }
 
 static GLOBAL_SME2_GOVERNOR: OnceLock<Sme2Governor> = OnceLock::new();
+static GLOBAL_SME2_GOVERNOR_REGISTERED: OnceLock<&'static Sme2Governor> = OnceLock::new();
 
 impl Sme2Governor {
     /// Return the process-wide [`Sme2Governor`] sized to `SchedulerPolicy::default_for_host().max_concurrent_sme2`,
     /// registering it as the default [`MatrixUnitGovernor`] in `cauldrun-core`.
     #[inline]
     pub fn global() -> &'static Self {
-        let gov = GLOBAL_SME2_GOVERNOR.get_or_init(|| {
-            let policy = SchedulerPolicy::default_for_host();
-            Self::new_inner(
-                policy.max_concurrent_sme2,
-                policy.coprocessor_thresholds(),
-                ArbiterBinding::Global,
-            )
-        });
-        register_default_matrix_governor(gov);
-        gov
+        GLOBAL_SME2_GOVERNOR_REGISTERED.get_or_init(|| {
+            let gov = GLOBAL_SME2_GOVERNOR.get_or_init(|| {
+                let policy = SchedulerPolicy::default_for_host();
+                Self::new_inner(
+                    policy.max_concurrent_sme2,
+                    policy.coprocessor_thresholds(),
+                    ArbiterBinding::Global,
+                )
+            });
+            register_default_matrix_governor(gov);
+            gov
+        })
     }
 
     /// Construct an isolated [`Sme2Governor`] allowing at most `max_permits` (`>= 1`) concurrent
@@ -214,7 +217,7 @@ impl Sme2Governor {
     #[inline]
     pub fn try_acquire_for(&self, priority: JobPriority) -> Option<Sme2Permit<'_>> {
         match &self.arbiter {
-            ArbiterBinding::None => self.try_acquire_with_reserved(0),
+            ArbiterBinding::None => self.try_acquire_with_reserved_and_shm(0, None),
             ArbiterBinding::Global => {
                 self.try_acquire_with_arbiter(priority, HardwareArbiter::global())
             }
@@ -247,7 +250,11 @@ impl Sme2Governor {
         } else {
             (0, false)
         };
-        let permit = self.try_acquire_with_reserved(reserved);
+        let shm = match &self.arbiter {
+            ArbiterBinding::None => None,
+            ArbiterBinding::Global | ArbiterBinding::Local(_) => arbiter.shm_arbiter(),
+        };
+        let permit = self.try_acquire_with_reserved_and_shm(reserved, shm);
         if permit.is_none() && reserved > 0 && self.available.load(Ordering::Relaxed) > 0 {
             arbiter.record_batch_sme2_reservation();
         }
@@ -255,7 +262,11 @@ impl Sme2Governor {
     }
 
     #[inline]
-    fn try_acquire_with_reserved(&self, reserved: usize) -> Option<Sme2Permit<'_>> {
+    fn try_acquire_with_reserved_and_shm(
+        &self,
+        reserved: usize,
+        shm: Option<&crate::shm::ShmArbiter>,
+    ) -> Option<Sme2Permit<'_>> {
         let my_id = self.id();
         let (owner, depth) = REENTRANT_OWNER.with(Cell::get);
         if owner == my_id && depth > 0 {
@@ -280,7 +291,7 @@ impl Sme2Governor {
             ) {
                 Ok(_) => {
                     self.sme2_acquired.fetch_add(1, Ordering::Relaxed);
-                    if let Some(shm) = self.bound_shm_arbiter() {
+                    if let Some(shm) = shm {
                         shm.add_sme2_permits(1);
                     }
                     cauldrun_core::trace::record_instant(
@@ -315,7 +326,7 @@ impl Sme2Governor {
         match &self.arbiter {
             ArbiterBinding::None => self.acquire_or_yield_inner(
                 priority,
-                || (self.try_acquire_with_reserved(0), false),
+                || (self.try_acquire_with_reserved_and_shm(0, None), false),
                 || (false, false),
             ),
             ArbiterBinding::Global => {
@@ -502,8 +513,10 @@ impl Sme2Governor {
         if let Some(shm) = self.bound_shm_arbiter() {
             shm.sub_sme2_permits(1);
         }
+        // `fetch_add(SeqCst)` followed by `load(SeqCst)` establishes a strict SeqCst Dekker total
+        // order against the waiter's `waiter_counter.fetch_add(SeqCst); fence(SeqCst);
+        // available.load(Acquire)` without emitting a redundant second barrier on x86_64.
         self.available.fetch_add(1, Ordering::SeqCst);
-        std::sync::atomic::fence(Ordering::SeqCst);
         let has_interactive = self.interactive_waiters.load(Ordering::SeqCst) > 0;
         let has_batch = self.batch_waiters.load(Ordering::SeqCst) > 0;
 

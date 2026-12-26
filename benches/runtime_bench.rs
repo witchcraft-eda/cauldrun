@@ -15,11 +15,12 @@ use cauldrun::metal::{
 };
 use cauldrun::{
     HardwareArbiter, HardwareTopology, JobPriority, LANE_ALIGN, LocalityPolicy, MemBuffer,
-    MemStack, SchedulerPolicy, Sme2Governor, StackReq, WorkScheduler,
+    MemStack, SchedulerPolicy, ShmArbiter, ShmBulkArena, ShmRing, Sme2Governor, StackReq,
+    WorkScheduler,
 };
 use std::hint::black_box;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 fn bench_dispatch(sched: &WorkScheduler) {
@@ -375,9 +376,166 @@ fn bench_numa_locality() {
     let us_all = measure(LocalityPolicy::AllDomains, &mut data);
     black_box(&data);
 
+    // Measure CCD/L3-domain work-stealing latency (`ns/chunk`) and verify zero cross-CCD leaks
+    // under `LocalityPolicy::LocalDomain`.
+    let n_chunks = 256usize;
+    let steal_iters = 2_000usize;
+    let cross_ccd_hits = AtomicUsize::new(0);
+    let t_dom_steal = Instant::now();
+    for _ in 0..steal_iters {
+        sched
+            .batch(100)
+            .fast_only()
+            .locality(LocalityPolicy::LocalDomain)
+            .grain(1)
+            .for_each_index(n_chunks, |i, ctx| {
+                if ctx.lane_id >= half {
+                    cross_ccd_hits.fetch_add(1, Ordering::Relaxed);
+                }
+                black_box(i);
+            })
+            .unwrap();
+    }
+    let dom_steal_ns = t_dom_steal.elapsed().as_secs_f64() * 1e9 / (steal_iters * n_chunks) as f64;
+    let dom_steal_us = t_dom_steal.elapsed().as_secs_f64() * 1e6 / steal_iters as f64;
+    let cross_hits = cross_ccd_hits.load(Ordering::Relaxed);
+    assert_eq!(
+        cross_hits, 0,
+        "LocalDomain must never leak work across CCD/NUMA domains"
+    );
+
     println!(
         "NUMA 2-node locality ({} lanes): LocalDomain={us_dom:.1} us | LocalNuma={us_numa:.1} us | AllDomains={us_all:.1} us",
         sched.fast_lanes()
+    );
+    println!(
+        "CCD LocalDomain 256x1 steal: {dom_steal_us:.2} us / barrier ({dom_steal_ns:.1} ns / chunk, cross_ccd={cross_hits})"
+    );
+}
+
+fn bench_shm_and_arbiter() {
+    let pid = std::process::id() % 100_000;
+
+    // 1. 256 MiB zero-copy ShmBulkArena handoff latency (target < 10 ms).
+    const BULK_BYTES: usize = 256 * 1024 * 1024;
+    let bulk_name = format!("rb_blk_{pid}");
+    let mut bulk_tx = ShmBulkArena::create(&bulk_name, BULK_BYTES).expect("create 256 MiB bulk");
+    let bulk_rx = ShmBulkArena::open(&bulk_name, BULK_BYTES).expect("open 256 MiB bulk");
+    {
+        // Pre-fault pages once so OS commit cost is excluded from steady-state IPC handoff.
+        let dst = bulk_tx.payload_mut();
+        let mut off = 0usize;
+        while off < dst.len() {
+            dst[off] = (off >> 12) as u8;
+            off += 4096;
+        }
+        dst[0] = 0x5A;
+        dst[BULK_BYTES - 1] = 0xA5;
+    }
+    let bulk_rounds = 16usize;
+    let t_bulk = Instant::now();
+    for _ in 0..bulk_rounds {
+        let seq = bulk_tx.publish(BULK_BYTES).expect("bulk publish");
+        let (got_seq, got_len) = bulk_rx.published();
+        debug_assert_eq!(got_seq, seq);
+        let view = bulk_rx.payload_slice(got_len).expect("bulk view");
+        black_box((view[0], view[BULK_BYTES - 1]));
+        bulk_rx.acknowledge(got_seq);
+        black_box(bulk_tx.acknowledged_seq());
+    }
+    let bulk_us = t_bulk.elapsed().as_secs_f64() * 1e6 / bulk_rounds as f64;
+
+    // 2. Sustained 256 MiB SPSC ShmRing streaming throughput (64 KiB frames in 4 MiB ring).
+    const STREAM_BYTES: usize = 256 * 1024 * 1024;
+    const FRAME_BYTES: usize = 64 * 1024;
+    const RING_CAP: usize = 4 * 1024 * 1024;
+    const FRAMES: usize = STREAM_BYTES / FRAME_BYTES;
+    let ring_name = format!("rb_rng_{pid}");
+    let ring_tx = Arc::new(ShmRing::create(&ring_name, RING_CAP).expect("create ShmRing"));
+    let ring_rx = Arc::new(ShmRing::open(&ring_name, RING_CAP).expect("open ShmRing"));
+    let payload = vec![0x3Cu8; FRAME_BYTES];
+
+    // Warmup both producer and consumer.
+    let mut warm_buf = Vec::with_capacity(FRAME_BYTES);
+    ring_tx.try_send(0, &payload).expect("warm send");
+    ring_rx.try_recv(&mut warm_buf).expect("warm recv");
+
+    let tx_t = Arc::clone(&ring_tx);
+    let rx_t = Arc::clone(&ring_rx);
+    let t_ring = Instant::now();
+    std::thread::scope(|s| {
+        let h_rx = s.spawn(move || {
+            let mut out = Vec::with_capacity(FRAME_BYTES);
+            let mut got = 0usize;
+            while got < FRAMES {
+                if rx_t.try_recv(&mut out).expect("recv").is_some() {
+                    black_box(out[0]);
+                    got += 1;
+                } else {
+                    std::hint::spin_loop();
+                }
+            }
+        });
+        for i in 0..FRAMES {
+            while tx_t.try_send(i as u32, &payload).is_err() {
+                std::hint::spin_loop();
+            }
+        }
+        h_rx.join().expect("ring rx join");
+    });
+    let ring_ms = t_ring.elapsed().as_secs_f64() * 1e3;
+    let ring_gbps = (STREAM_BYTES as f64) / (ring_ms * 1e-3) / 1e9;
+
+    // 3. 4 KB ShmArbiter uncontended check + 8-thread contention across independent cache lines.
+    let arb_name = format!("rb_arb_{pid}");
+    let arb = Arc::new(ShmArbiter::create_ephemeral(&arb_name).expect("create ShmArbiter"));
+    let idle_iters = 500_000usize;
+    let t_idle = Instant::now();
+    for _ in 0..idle_iters {
+        black_box(arb.is_interactive_active());
+    }
+    let arb_idle_ns = t_idle.elapsed().as_secs_f64() * 1e9 / idle_iters as f64;
+
+    let threads = 8usize;
+    let ops_per_thread = 100_000usize;
+    let t_cont = Instant::now();
+    std::thread::scope(|s| {
+        for tid in 0..threads {
+            let a = Arc::clone(&arb);
+            s.spawn(move || match tid % 4 {
+                0 => {
+                    for _ in 0..ops_per_thread {
+                        black_box(a.is_interactive_active());
+                    }
+                }
+                1 => {
+                    for _ in 0..ops_per_thread {
+                        a.add_sme2_permits(1);
+                        a.sub_sme2_permits(1);
+                    }
+                }
+                2 => {
+                    for _ in 0..ops_per_thread {
+                        black_box(a.bump_gpu_yield_epoch());
+                    }
+                }
+                _ => {
+                    for _ in 0..ops_per_thread {
+                        a.add_committed_ram_bytes(4096);
+                        a.sub_committed_ram_bytes(4096);
+                    }
+                }
+            });
+        }
+    });
+    let cont_ms = t_cont.elapsed().as_secs_f64() * 1e3;
+    let cont_ns_per_op = (cont_ms * 1e6) / (threads * ops_per_thread) as f64;
+
+    println!(
+        "SHM IPC (256 MiB)         : BulkArena zero-copy={bulk_us:.2} us | ShmRing 64K stream={ring_ms:.2} ms ({ring_gbps:.2} GB/s)"
+    );
+    println!(
+        "ShmArbiter 4 KB page      : idle check={arb_idle_ns:.2} ns | 8T 4-line contention={cont_ns_per_op:.1} ns/op ({cont_ms:.2} ms)"
     );
 }
 
@@ -806,6 +964,7 @@ fn main() {
     bench_sme2_governor();
     bench_arbiter_preemption(sched);
     bench_numa_locality();
+    bench_shm_and_arbiter();
     bench_metal();
     bench_hip();
 }

@@ -251,6 +251,7 @@ pub struct HardwareArbiter {
 }
 
 static GLOBAL_HARDWARE_ARBITER: OnceLock<HardwareArbiter> = OnceLock::new();
+static GLOBAL_HARDWARE_ARBITER_REGISTERED: OnceLock<&'static HardwareArbiter> = OnceLock::new();
 
 impl cauldrun_core::accelerator::DeviceScheduler for HardwareArbiter {
     fn priority(&self) -> JobPriority {
@@ -281,16 +282,18 @@ impl HardwareArbiter {
     /// empirical [`SchedulerPolicy`].
     #[inline]
     pub fn global() -> &'static Self {
-        let host = GLOBAL_HARDWARE_ARBITER.get_or_init(|| {
-            Self::new_inner(
-                SchedulerPolicy::default_for_host().clone(),
-                GovernorBinding::Global,
-                ShmArbiterBinding::Global,
-                true,
-            )
-        });
-        cauldrun_core::accelerator::register_device_scheduler(host);
-        host
+        GLOBAL_HARDWARE_ARBITER_REGISTERED.get_or_init(|| {
+            let host = GLOBAL_HARDWARE_ARBITER.get_or_init(|| {
+                Self::new_inner(
+                    SchedulerPolicy::default_for_host().clone(),
+                    GovernorBinding::Global,
+                    ShmArbiterBinding::Global,
+                    true,
+                )
+            });
+            cauldrun_core::accelerator::register_device_scheduler(host);
+            host
+        })
     }
 
     /// Construct an isolated [`HardwareArbiter`] for deterministic unit & stress testing

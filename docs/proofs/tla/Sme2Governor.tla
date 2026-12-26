@@ -118,9 +118,10 @@ Next ==
     \/ ToggleLease
 
 Spec ==
-    Init /\ [][Next]_vars
+    /\ Init
+    /\ [][Next]_vars
     /\ \A t \in Threads : WF_vars(ReleaseNested(t)) /\ WF_vars(ReleaseOutermost(t))
-    /\ \A t \in InteractiveT : WF_vars(AcquireInteractive(t))
+    /\ \A it \in InteractiveT : WF_vars(AcquireInteractive(it))
 
 \* Safety Invariant 1: Exact permit conservation (`avail + HeldCount = K`).
 PermitConservation ==

@@ -46,7 +46,12 @@ On **Apple M6** (`12` physical cores: `2 Super + 4 Performance + 6 Efficiency`, 
 - `Sme2Governor` acquire/drop: `4.8 ns` uncontended · `2.2 ns` re-entrant
 - `Metal` empty command-buffer floor: `16.8 µs` · `SharedMetalArena` warm lease: `15.2 ns`
 
-On **AMD Ryzen 7 9800X3D (Zen 5) + Radeon RX 9070 XT (`gfx1201`)**:
+On **AMD Ryzen 7 9800X3D (Zen 5, 8 physical / 16 logical CPUs, 96 MiB L3) + Radeon RX 9070 XT (`gfx1201`)**:
+- `MemStack` 8-lane fission barrier: `0.97 µs` (Windows) · `1.23 µs` (WSL2) (`0` heap allocations)
+- Work-stealing `256×1` chunks: `5.3–6.0 ns/chunk` (`CCD LocalDomain`: `5.3 ns/chunk`, `cross_ccd = 0`, `0` heap allocations)
+- `Sme2Governor` acquire/drop: `13.4 ns` uncontended · `5.5 ns` re-entrant · `HardwareArbiter` preemption `p50 = 1.9 µs` / `p99 = 18.8 µs`
+- Local SHM IPC (`256 MiB`): `ShmBulkArena` zero-copy `0.16–0.18 µs` · `ShmRing` `64 KiB` stream `4.8–7.1 ms` (`38–56 GB/s`, `0` heap allocations) · `4 KB` `ShmArbiter` `0.28–0.38 ns` idle / `5.3–6.2 ns/op` under 8-thread contention
+- `HipArena` `64 KiB` steady-state lease: `31.2–32.8 ns` (`0` stalls, `0` Rust heap allocations) · `HipGraphExec` 1,000-launch replay `44.2 µs` CPU enqueue (`12.5×` vs `HipFlight` on ROCm 7.2) · 3-stream `24×16 MiB` pipeline `59.2–62.3 ms` (`12.9–13.6 GB/s`)
 - `100,000` `ds_add` HIP dispatches: `1.31 s` (`76,091` dispatches/s, `0.00 MiB` VRAM drift, `< 1e-13` per-op `ds_float2` / `ds_complex` error)
 
 See [`examples/`](https://github.com/witchcraft-eda/cauldrun/tree/main/examples) (`work_scheduler`, `hardware_arbiter`, `metal_compute`, `metal_flight`, `hip_compute`) and [`benches/runtime_bench.rs`](https://github.com/witchcraft-eda/cauldrun/blob/main/benches/runtime_bench.rs).

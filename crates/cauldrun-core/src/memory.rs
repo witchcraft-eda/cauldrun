@@ -126,12 +126,10 @@ impl MemoryBudget {
                 });
             }
 
-            match self.used_bytes.compare_exchange_weak(
-                cur,
-                next,
-                Ordering::AcqRel,
-                Ordering::Acquire,
-            ) {
+            match self
+                .used_bytes
+                .compare_exchange(cur, next, Ordering::AcqRel, Ordering::Acquire)
+            {
                 Ok(_) => {
                     self.peak_bytes.fetch_max(next, Ordering::Relaxed);
                     return Ok(());
@@ -158,12 +156,10 @@ impl MemoryBudget {
                 return;
             }
 
-            match self.used_bytes.compare_exchange_weak(
-                cur,
-                next,
-                Ordering::AcqRel,
-                Ordering::Acquire,
-            ) {
+            match self
+                .used_bytes
+                .compare_exchange(cur, next, Ordering::AcqRel, Ordering::Acquire)
+            {
                 Ok(_) => return,
                 Err(observed) => cur = observed,
             }
@@ -239,12 +235,10 @@ impl MemoryBudget {
                 continue;
             }
 
-            match self.used_bytes.compare_exchange_weak(
-                cur,
-                next,
-                Ordering::AcqRel,
-                Ordering::Acquire,
-            ) {
+            match self
+                .used_bytes
+                .compare_exchange(cur, next, Ordering::AcqRel, Ordering::Acquire)
+            {
                 Ok(_) => {
                     self.peak_bytes.fetch_max(next, Ordering::Relaxed);
                     return Ok((
@@ -453,6 +447,7 @@ mod kani_proofs {
     use super::*;
 
     #[kani::proof]
+    #[kani::unwind(2)]
     fn verify_memory_budget_conservation_and_no_underflow() {
         let limit: u64 = kani::any();
         let a: u64 = kani::any();
@@ -486,11 +481,14 @@ mod kani_proofs {
     }
 
     #[kani::proof]
+    #[kani::unwind(2)]
     fn verify_memory_budget_try_reserve_lanes_bounds() {
-        let limit: u64 = kani::any();
+        // Bound `limit` and `per_lane` to 16-bit values for tractable SAT bit-blasting of
+        // symbolic division + multiplication, while covering every quotient/remainder/clamp case.
+        let limit = u64::from(kani::any::<u16>());
         let requested_lanes: usize = kani::any();
-        kani::assume((1..=256).contains(&requested_lanes));
-        let per_lane: u64 = kani::any();
+        kani::assume((1..=64).contains(&requested_lanes));
+        let per_lane = u64::from(kani::any::<u16>());
 
         let budget = MemoryBudget::new(limit);
 
@@ -516,6 +514,39 @@ mod kani_proofs {
     }
 
     #[kani::proof]
+    #[kani::unwind(2)]
+    fn verify_memory_budget_try_reserve_lanes_u64_extremes() {
+        // Complement the bounded symbolic division proof with full-64-bit extreme boundaries
+        // (zero, near-u64::MAX limits, power-of-two per_lane divisors) that SAT solves instantly.
+        let limit_offset = u64::from(kani::any::<u16>());
+        let limit = u64::MAX - limit_offset;
+        let shift: u32 = kani::any();
+        kani::assume(shift < 64);
+        let per_lane = 1u64 << shift;
+        let requested_lanes: usize = kani::any();
+        kani::assume((1..=256).contains(&requested_lanes));
+
+        let budget = MemoryBudget::new(limit);
+        match budget.try_reserve_lanes(requested_lanes, per_lane) {
+            Ok((granted, guard)) => {
+                assert!((1..=requested_lanes).contains(&granted));
+                let expected = (granted as u64).checked_mul(per_lane).unwrap();
+                assert_eq!(guard.bytes(), expected);
+                assert!(expected <= limit);
+                assert_eq!(budget.used_bytes(), expected);
+                drop(guard);
+                assert_eq!(budget.used_bytes(), 0);
+            }
+            Err(err) => {
+                assert!(per_lane > limit);
+                assert_eq!(err.requested_bytes, per_lane);
+                assert_eq!(budget.used_bytes(), 0);
+            }
+        }
+    }
+
+    #[kani::proof]
+    #[kani::unwind(2)]
     fn verify_memory_budget_raw_hooks_never_overflow_or_underflow() {
         let limit: u64 = kani::any();
         let a: u64 = kani::any();

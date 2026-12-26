@@ -346,7 +346,7 @@ mod kani_proofs {
 
         // Adjacent lanes `[i * stride, (i + 1) * stride)` are pairwise disjoint and cacheline-aligned.
         let i: usize = kani::any();
-        kani::assume(i + 1 < lanes);
+        kani::assume(i < lanes - 1);
         let start_i = i * stride;
         let end_i = start_i + stride;
         let start_next = (i + 1) * stride;

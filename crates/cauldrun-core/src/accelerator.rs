@@ -116,8 +116,11 @@ static HOST: OnceLock<&'static dyn DeviceScheduler> = OnceLock::new();
 
 /// Install the host's default [`DeviceScheduler`] coordinator on first registration.
 #[cfg(feature = "std")]
+#[inline]
 pub fn register_device_scheduler(host: &'static dyn DeviceScheduler) {
-    let _ = HOST.set(host);
+    if HOST.get().is_none() {
+        let _ = HOST.set(host);
+    }
 }
 
 /// Return the process-wide [`DeviceScheduler`] (defaults to an unthrottled no-op coordinator).

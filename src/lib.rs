@@ -194,8 +194,9 @@ pub use cauldrun_hip::{
     DS_FLOAT2_HIP_HEADER, Dim3, HIP_BUFFER_ALIGN, HipArchFamily, HipArena, HipArenaStats,
     HipBuffer, HipBufferLease, HipCacheStats, HipCompileOptions, HipComputeGraph, HipContext,
     HipDeviceInfo, HipError, HipEvent, HipFlight, HipFp64Preference, HipGraph, HipGraphExec,
-    HipKernelArgs, HipPipeline, HipPipelineTelemetry, HipPod, HipTripleBufferedPipeline,
-    PinnedBufferLease, PinnedHostBuffer, align_hip_bytes, checked_align_hip_bytes,
+    HipKernelArgs, HipMultiGpuBalancer, HipPeerLink, HipPipeline, HipPipelineTelemetry, HipPod,
+    HipTripleBufferedPipeline, PinnedBufferLease, PinnedHostBuffer, align_hip_bytes,
+    checked_align_hip_bytes, estimate_hip_throughput_weight,
 };
 
 #[cfg(feature = "cluster")]

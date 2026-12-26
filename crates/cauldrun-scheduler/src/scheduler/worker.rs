@@ -327,17 +327,20 @@ impl SchedulerCore {
                 }
             }
         }
+        let mut bmask = if is_fast_core {
+            self.batch_mask.load(Ordering::Acquire)
+        } else {
+            self.ecore_batch_mask.load(Ordering::Acquire)
+        };
+        if bmask == 0 {
+            return false;
+        }
         if is_fast_core && lane_id > 0 {
             let reserved = self.arbiter().reserved_super_lanes_for(&self.policy);
             if reserved > 0 && lane_id <= reserved {
                 return false;
             }
         }
-        let mut bmask = if is_fast_core {
-            self.batch_mask.load(Ordering::Acquire)
-        } else {
-            self.ecore_batch_mask.load(Ordering::Acquire)
-        };
         while bmask != 0 {
             let idx = bmask.trailing_zeros() as usize;
             bmask &= bmask - 1;
@@ -419,6 +422,15 @@ impl SchedulerCore {
             }
         }
 
+        let mut bmask = if is_fast_core {
+            self.batch_mask.load(Ordering::Acquire)
+        } else {
+            self.ecore_batch_mask.load(Ordering::Acquire)
+        };
+        if bmask == 0 {
+            return 0;
+        }
+
         // 2. Check Lane 1 Batch (or E-core-eligible batch mask for Efficiency workers).
         // When this scheduler's arbiter holds an active interactive lease, reserve the first
         // `reserved_super` FastPool worker lanes (`lane_id = 1..=reserved_super`) exclusively for
@@ -429,12 +441,6 @@ impl SchedulerCore {
                 return 0;
             }
         }
-
-        let mut bmask = if is_fast_core {
-            self.batch_mask.load(Ordering::Acquire)
-        } else {
-            self.ecore_batch_mask.load(Ordering::Acquire)
-        };
 
         while bmask != 0 {
             let idx = bmask.trailing_zeros() as usize;

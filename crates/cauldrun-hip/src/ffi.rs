@@ -496,6 +496,7 @@ mod native {
             unsafe extern "C" fn(*mut RawHipDevicePropR0600, c_int) -> c_int,
         hip_get_error_string: unsafe extern "C" fn(c_int) -> *const c_char,
         hip_mem_get_info: Option<unsafe extern "C" fn(*mut usize, *mut usize) -> c_int>,
+        hip_device_can_access_peer: Option<unsafe extern "C" fn(*mut c_int, c_int, c_int) -> c_int>,
         hip_malloc: unsafe extern "C" fn(*mut *mut c_void, usize) -> c_int,
         hip_free: unsafe extern "C" fn(*mut c_void) -> c_int,
         hip_host_malloc: unsafe extern "C" fn(*mut *mut c_void, usize, c_uint) -> c_int,
@@ -613,6 +614,11 @@ mod native {
                     &hip_lib,
                     b"hipMemGetInfo\0",
                     unsafe extern "C" fn(*mut usize, *mut usize) -> c_int
+                ),
+                hip_device_can_access_peer: load_opt_sym!(
+                    &hip_lib,
+                    b"hipDeviceCanAccessPeer\0",
+                    unsafe extern "C" fn(*mut c_int, c_int, c_int) -> c_int
                 ),
                 hip_malloc: load_sym!(
                     &hip_lib,
@@ -1014,6 +1020,31 @@ mod native {
             let rc = unsafe { f(&mut free, &mut total) };
             self.check("hipMemGetInfo", rc)?;
             Ok((free as u64, total as u64))
+        }
+
+        pub(crate) fn can_access_peer(
+            &self,
+            device_id: i32,
+            peer_device_id: i32,
+        ) -> Result<bool, HipError> {
+            if device_id < 0 || peer_device_id < 0 {
+                return Err(HipError::InvalidArgument {
+                    message: format!(
+                        "invalid negative HIP device ordinal ({device_id}, {peer_device_id})"
+                    ),
+                });
+            }
+            if device_id == peer_device_id {
+                return Ok(false);
+            }
+            let Some(f) = self.hip_device_can_access_peer else {
+                return Ok(false);
+            };
+            let mut can_access: c_int = 0;
+            // SAFETY: Valid writable out-pointer and non-negative HIP device ordinals.
+            let rc = unsafe { f(&mut can_access, device_id as c_int, peer_device_id as c_int) };
+            self.check("hipDeviceCanAccessPeer", rc)?;
+            Ok(can_access != 0)
         }
 
         pub(crate) fn device_synchronize(&self, device_id: i32) -> Result<(), HipError> {

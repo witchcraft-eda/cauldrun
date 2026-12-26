@@ -186,11 +186,19 @@ FinishDrain ==
     /\ UNCHANGED <<epoch, inFlight, rangeCur, rangeEnd, splitting, stolenLo, stolenHi,
                    executed, exhausted>>
 
+\* Bounded-horizon terminal stutter once all `MaxEpoch` epochs have drained cleanly.
+Done ==
+    /\ slotState = "FREE"
+    /\ epoch = MaxEpoch
+    /\ inFlight = {}
+    /\ UNCHANGED vars
+
 Next ==
     \/ PublishJob
     \/ BeginDrain
     \/ DriverPark
     \/ FinishDrain
+    \/ Done
     \/ \E w \in Workers :
            EnterSlot(w)
         \/ PopLocal(w)

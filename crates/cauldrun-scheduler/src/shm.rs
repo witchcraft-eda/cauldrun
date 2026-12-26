@@ -8,6 +8,7 @@
 //! - **Miri:** Safe in-process registry backing for strict-provenance verification.
 #![deny(unsafe_op_in_unsafe_fn)]
 
+use crate::scheduler::CachePadded;
 use cauldrun_core::shm::{
     SHM_ARBITER_PAGE_BYTES, SHM_FRAME_HEADER_BYTES, SHM_HEADER_BYTES, SHM_KIND_BULK, SHM_KIND_RING,
     ShmArbiterPage, ShmArbiterSnapshot, ShmError, ShmRingHeader, aligned_frame_bytes,
@@ -15,7 +16,7 @@ use cauldrun_core::shm::{
     encode_frame_header, ring_read_bytes, ring_write_bytes,
 };
 use std::sync::OnceLock;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 /// Maximum sanitized shared-memory identifier length (`28` ASCII bytes, leaving room for a
@@ -193,11 +194,14 @@ impl std::fmt::Debug for ShmRegion {
 /// backed by [`ShmRegion`].
 ///
 /// Transfers arbitrarily framed payloads across isolated OS processes at pure RAM bandwidth
-/// without syscalls or loopback TCP copies.
+/// without syscalls or loopback TCP copies. Local monotonic cursor shadows (`cached_read_pos` /
+/// `cached_write_pos`) eliminate cross-core MESI cacheline bouncing on steady-state streaming.
 #[derive(Debug)]
 pub struct ShmRing {
     region: ShmRegion,
     data_capacity: usize,
+    cached_read_pos: CachePadded<AtomicU64>,
+    cached_write_pos: CachePadded<AtomicU64>,
 }
 
 impl ShmRing {
@@ -222,6 +226,8 @@ impl ShmRing {
         Ok(Self {
             region,
             data_capacity,
+            cached_read_pos: CachePadded::new(AtomicU64::new(0)),
+            cached_write_pos: CachePadded::new(AtomicU64::new(0)),
         })
     }
 
@@ -240,13 +246,16 @@ impl ShmRing {
         })?;
 
         let region = ShmRegion::open(name, total)?;
-        region
-            .header()
-            .validate(SHM_KIND_RING, data_capacity as u64)?;
+        let hdr = region.header();
+        hdr.validate(SHM_KIND_RING, data_capacity as u64)?;
+        let r_init = hdr.read_pos(Ordering::Acquire);
+        let w_init = hdr.write_pos(Ordering::Acquire);
 
         Ok(Self {
             region,
             data_capacity,
+            cached_read_pos: CachePadded::new(AtomicU64::new(r_init)),
+            cached_write_pos: CachePadded::new(AtomicU64::new(w_init)),
         })
     }
 
@@ -292,12 +301,20 @@ impl ShmRing {
 
         let hdr = self.region.header();
         let w = hdr.write_pos(Ordering::Relaxed);
-        let r = hdr.read_pos(Ordering::Acquire);
-        let used = w.saturating_sub(r) as usize;
-        let free = self.data_capacity.saturating_sub(used);
+        let mut r = self.cached_read_pos.load(Ordering::Relaxed);
+        let mut free = self
+            .data_capacity
+            .saturating_sub(w.saturating_sub(r) as usize);
 
         if frame_bytes > free {
-            return Err(ShmError::Full);
+            r = hdr.read_pos(Ordering::Acquire);
+            self.cached_read_pos.store(r, Ordering::Relaxed);
+            free = self
+                .data_capacity
+                .saturating_sub(w.saturating_sub(r) as usize);
+            if frame_bytes > free {
+                return Err(ShmError::Full);
+            }
         }
 
         let seq = hdr.next_seq(Ordering::Relaxed);
@@ -307,12 +324,20 @@ impl ShmRing {
         // `used + frame_bytes <= data_capacity` and the consumer only reads `< w`.
         let ring_mut =
             unsafe { std::slice::from_raw_parts_mut(self.region.data_ptr(), self.data_capacity) };
-        ring_write_bytes(ring_mut, w, &frame_hdr);
-        ring_write_bytes(
-            ring_mut,
-            w.wrapping_add(SHM_FRAME_HEADER_BYTES as u64),
-            payload,
-        );
+        let start = (w as usize) & (self.data_capacity - 1);
+        let contiguous_len = SHM_FRAME_HEADER_BYTES + payload.len();
+        if start + contiguous_len <= self.data_capacity {
+            ring_mut[start..start + SHM_FRAME_HEADER_BYTES].copy_from_slice(&frame_hdr);
+            let p_start = start + SHM_FRAME_HEADER_BYTES;
+            ring_mut[p_start..p_start + payload.len()].copy_from_slice(payload);
+        } else {
+            ring_write_bytes(ring_mut, w, &frame_hdr);
+            ring_write_bytes(
+                ring_mut,
+                w.wrapping_add(SHM_FRAME_HEADER_BYTES as u64),
+                payload,
+            );
+        }
 
         hdr.set_next_seq(seq.wrapping_add(1), Ordering::Relaxed);
         hdr.set_write_pos(w.wrapping_add(frame_bytes as u64), Ordering::Release);
@@ -321,7 +346,8 @@ impl ShmRing {
     }
 
     /// Non-blocking SPSC receive writing the next frame payload into `out` (reusing `out`'s
-    /// capacity), returning `Ok(Some((tag, seq)))` or `Ok(None)` when the ring is empty.
+    /// capacity with zero redundant zero-fill), returning `Ok(Some((tag, seq)))` or `Ok(None)`
+    /// when the ring is empty.
     ///
     /// # Errors
     ///
@@ -329,25 +355,34 @@ impl ShmRing {
     pub fn try_recv(&self, out: &mut Vec<u8>) -> Result<Option<(u32, u64)>, ShmError> {
         let hdr = self.region.header();
         let r = hdr.read_pos(Ordering::Relaxed);
-        let w = hdr.write_pos(Ordering::Acquire);
-        let avail = w.saturating_sub(r) as usize;
-
-        if avail == 0 {
-            return Ok(None);
-        }
+        let mut w = self.cached_write_pos.load(Ordering::Relaxed);
+        let mut avail = w.saturating_sub(r) as usize;
 
         if avail < SHM_FRAME_HEADER_BYTES {
-            return Err(ShmError::CorruptHeader {
-                message: "truncated frame header in SHM ring".into(),
-            });
+            w = hdr.write_pos(Ordering::Acquire);
+            self.cached_write_pos.store(w, Ordering::Relaxed);
+            avail = w.saturating_sub(r) as usize;
+            if avail == 0 {
+                return Ok(None);
+            }
+            if avail < SHM_FRAME_HEADER_BYTES {
+                return Err(ShmError::CorruptHeader {
+                    message: "truncated frame header in SHM ring".into(),
+                });
+            }
         }
 
         // SAFETY: Consumer exclusively reads `[r, w)` published with `Release` by the producer.
         let ring =
             unsafe { std::slice::from_raw_parts(self.region.data_ptr(), self.data_capacity) };
+        let start = (r as usize) & (self.data_capacity - 1);
 
         let mut raw_hdr = [0u8; SHM_FRAME_HEADER_BYTES];
-        ring_read_bytes(ring, r, &mut raw_hdr);
+        if start + SHM_FRAME_HEADER_BYTES <= self.data_capacity {
+            raw_hdr.copy_from_slice(&ring[start..start + SHM_FRAME_HEADER_BYTES]);
+        } else {
+            ring_read_bytes(ring, r, &mut raw_hdr);
+        }
         let (payload_len_u32, tag, seq) = decode_frame_header(&raw_hdr);
         let payload_len = payload_len_u32 as usize;
 
@@ -356,21 +391,32 @@ impl ShmRing {
                 message: "frame length overflow in SHM ring".into(),
             })?;
 
+        if frame_bytes > avail {
+            // Refresh producer write cursor once in case `cached_write_pos` lagged behind.
+            w = hdr.write_pos(Ordering::Acquire);
+            self.cached_write_pos.store(w, Ordering::Relaxed);
+            avail = w.saturating_sub(r) as usize;
+        }
+
         if frame_bytes > avail || frame_bytes > self.data_capacity {
             return Err(ShmError::CorruptHeader {
                 message: format!("SHM frame size {frame_bytes} exceeds available bytes {avail}"),
             });
         }
 
-        out.resize(payload_len, 0);
-        ring_read_bytes(
-            ring,
-            r.wrapping_add(SHM_FRAME_HEADER_BYTES as u64),
-            out.as_mut_slice(),
-        );
+        out.clear();
+        out.reserve(payload_len);
+        let p_start = (start + SHM_FRAME_HEADER_BYTES) & (self.data_capacity - 1);
+        if p_start + payload_len <= self.data_capacity {
+            out.extend_from_slice(&ring[p_start..p_start + payload_len]);
+        } else {
+            let first = self.data_capacity - p_start;
+            out.extend_from_slice(&ring[p_start..self.data_capacity]);
+            out.extend_from_slice(&ring[..payload_len - first]);
+        }
 
+        hdr.set_ack_seq(seq.wrapping_add(1), Ordering::Relaxed);
         hdr.set_read_pos(r.wrapping_add(frame_bytes as u64), Ordering::Release);
-        hdr.set_ack_seq(seq.wrapping_add(1), Ordering::Release);
 
         Ok(Some((tag, seq)))
     }

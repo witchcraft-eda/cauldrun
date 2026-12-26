@@ -312,21 +312,37 @@ pub const fn decode_frame_header(raw: &[u8; SHM_FRAME_HEADER_BYTES]) -> (u32, u3
 /// Copy `src` into circular buffer `ring` starting at monotonic offset `pos`.
 #[inline]
 pub fn ring_write_bytes(ring: &mut [u8], pos: u64, src: &[u8]) {
-    let ((s1, l1), (s2, l2)) = ring_wrap_segments(pos, src.len(), ring.len());
-    ring[s1..s1 + l1].copy_from_slice(&src[..l1]);
-    if l2 > 0 {
-        ring[s2..s2 + l2].copy_from_slice(&src[l1..l1 + l2]);
+    let cap = ring.len();
+    let start = (pos as usize) & (cap - 1);
+    let len = src.len();
+    if let Some(end) = start.checked_add(len)
+        && end <= cap
+    {
+        ring[start..end].copy_from_slice(src);
+        return;
     }
+
+    let first = cap - start;
+    ring[start..cap].copy_from_slice(&src[..first]);
+    ring[..len - first].copy_from_slice(&src[first..]);
 }
 
 /// Copy `dst.len()` bytes out of circular buffer `ring` starting at monotonic offset `pos`.
 #[inline]
 pub fn ring_read_bytes(ring: &[u8], pos: u64, dst: &mut [u8]) {
-    let ((s1, l1), (s2, l2)) = ring_wrap_segments(pos, dst.len(), ring.len());
-    dst[..l1].copy_from_slice(&ring[s1..s1 + l1]);
-    if l2 > 0 {
-        dst[l1..l1 + l2].copy_from_slice(&ring[s2..s2 + l2]);
+    let cap = ring.len();
+    let start = (pos as usize) & (cap - 1);
+    let len = dst.len();
+    if let Some(end) = start.checked_add(len)
+        && end <= cap
+    {
+        dst.copy_from_slice(&ring[start..end]);
+        return;
     }
+
+    let first = cap - start;
+    dst[..first].copy_from_slice(&ring[start..cap]);
+    dst[first..].copy_from_slice(&ring[..len - first]);
 }
 
 #[repr(C, align(64))]
@@ -559,7 +575,10 @@ fn saturating_fetch_add_relaxed(cell: &AtomicU64, delta: u64) -> u64 {
 
         match cell.compare_exchange_weak(cur, next, Ordering::Relaxed, Ordering::Relaxed) {
             Ok(_) => return next,
-            Err(observed) => cur = observed,
+            Err(observed) => {
+                core::hint::spin_loop();
+                cur = observed;
+            }
         }
     }
 }
@@ -580,7 +599,10 @@ fn saturating_fetch_sub_relaxed(cell: &AtomicU64, delta: u64) -> u64 {
 
         match cell.compare_exchange_weak(cur, next, Ordering::Relaxed, Ordering::Relaxed) {
             Ok(_) => return next,
-            Err(observed) => cur = observed,
+            Err(observed) => {
+                core::hint::spin_loop();
+                cur = observed;
+            }
         }
     }
 }

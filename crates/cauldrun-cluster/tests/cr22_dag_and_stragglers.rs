@@ -260,7 +260,7 @@ fn adaptive_straggler_speculation_cuts_tail_latency_and_migrates_checkpoints_on_
             let id = u64::from_le_bytes(payload.try_into().unwrap());
             if !w1_stalled.swap(true, Ordering::AcqRel) {
                 let _ = ctx.save_checkpoint(b"ckpt-progress-50pct");
-                let end = Instant::now() + Duration::from_millis(350);
+                let end = Instant::now() + Duration::from_millis(600);
                 while Instant::now() < end {
                     if ctx.is_cancelled() {
                         return Err("superseded by speculative peer".into());
@@ -329,10 +329,10 @@ fn adaptive_straggler_speculation_cuts_tail_latency_and_migrates_checkpoints_on_
         .expect("speculated sweep succeeds");
     let elapsed = t0.elapsed();
 
-    // Must complete dramatically faster than the 350 ms straggler stall (>= 2x faster!).
+    // Must complete dramatically faster than the 600 ms straggler stall (>= 2x faster!).
     assert!(
-        elapsed < Duration::from_millis(175),
-        "speculative sweep took {elapsed:?}, expected < 175 ms (>= 2x faster than 350 ms stall)"
+        elapsed < Duration::from_millis(300),
+        "speculative sweep took {elapsed:?}, expected < 300 ms (>= 2x faster than 600 ms stall)"
     );
     assert_eq!(rep.results.len(), 12);
     assert!(

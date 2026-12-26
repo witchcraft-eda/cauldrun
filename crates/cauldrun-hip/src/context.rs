@@ -57,6 +57,24 @@ mod imp {
             syms.enumerate_devices()
         }
 
+        /// Open a live [`HipContext`] for every available AMD HIP device on this host in
+        /// ascending device-ordinal order.
+        ///
+        /// Returns an empty `Vec` cleanly when `CAULDRUN_DISABLE_HIP=1` is set, on non-HIP hosts
+        /// (macOS, Miri), or when no AMD HIP runtime is installed.
+        pub fn all_devices() -> Vec<Self> {
+            let Some(syms) = load_symbols() else {
+                return Vec::new();
+            };
+            let mut out = Vec::new();
+            for info in syms.enumerate_devices() {
+                if let Ok(ctx) = Self::from_parts(Arc::clone(syms), info) {
+                    out.push(ctx);
+                }
+            }
+            out
+        }
+
         /// Return the global default [`HipContext`] if AMD HIP + `hiprtc` are available and not
         /// disabled via `CAULDRUN_DISABLE_HIP=1`.
         ///
@@ -177,6 +195,20 @@ mod imp {
         /// Returns [`HipError::Unavailable`] or [`HipError::ExecutionFailed`] on query failure.
         pub fn mem_info(&self) -> Result<(u64, u64), HipError> {
             self.syms.mem_info(self.info.device_id)
+        }
+
+        /// Query `hipDeviceCanAccessPeer` to determine whether this GPU can directly access
+        /// memory resident on `peer_device_id` over PCIe/xGMI peer-to-peer DMA.
+        ///
+        /// Returns `Ok(false)` when `peer_device_id == self.device_id()`.
+        ///
+        /// # Errors
+        ///
+        /// Returns [`HipError::InvalidArgument`] on negative ordinals or
+        /// [`HipError::ExecutionFailed`] if `hipDeviceCanAccessPeer` fails.
+        pub fn can_access_peer(&self, peer_device_id: i32) -> Result<bool, HipError> {
+            self.syms
+                .can_access_peer(self.info.device_id, peer_device_id)
         }
 
         /// Block until all outstanding work on this device completes.
@@ -548,6 +580,12 @@ mod imp {
             Vec::new()
         }
 
+        /// Return an empty context list on targets without HIP.
+        #[inline]
+        pub fn all_devices() -> Vec<Self> {
+            Vec::new()
+        }
+
         /// Return `None` on targets without HIP.
         #[inline]
         pub fn global() -> Option<&'static Self> {
@@ -617,6 +655,15 @@ mod imp {
         ///
         /// Always returns [`HipError::Unavailable`].
         pub fn mem_info(&self) -> Result<(u64, u64), HipError> {
+            Err(HipError::Unavailable)
+        }
+
+        /// Unavailable on targets without HIP.
+        ///
+        /// # Errors
+        ///
+        /// Always returns [`HipError::Unavailable`].
+        pub fn can_access_peer(&self, _peer_device_id: i32) -> Result<bool, HipError> {
             Err(HipError::Unavailable)
         }
 

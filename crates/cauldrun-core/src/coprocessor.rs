@@ -109,8 +109,11 @@ static DEFAULT_MATRIX_GOVERNOR: OnceLock<&'static dyn MatrixUnitGovernor> = Once
 
 /// Register a process-wide default [`MatrixUnitGovernor`]. First registration wins.
 #[cfg(feature = "std")]
+#[inline]
 pub fn register_default_matrix_governor(governor: &'static dyn MatrixUnitGovernor) {
-    let _ = DEFAULT_MATRIX_GOVERNOR.set(governor);
+    if DEFAULT_MATRIX_GOVERNOR.get().is_none() {
+        let _ = DEFAULT_MATRIX_GOVERNOR.set(governor);
+    }
 }
 
 /// Return the registered process-wide [`MatrixUnitGovernor`], if any.

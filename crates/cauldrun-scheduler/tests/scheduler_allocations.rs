@@ -1,8 +1,8 @@
 //! Verify zero heap allocations inside steady-state `WorkScheduler::par_for_each_indexed`
 //! with persistent per-worker 128-byte-aligned `MemStack` arenas.
 use cauldrun_scheduler::{
-    HardwareArbiter, HardwareTopology, JobPriority, LANE_ALIGN, PerfLevel, PerfTierKind,
-    SchedulerPolicy, Sme2Governor, StackReq, WorkScheduler,
+    HardwareArbiter, HardwareTopology, JobPriority, LANE_ALIGN, LocalityPolicy, PerfLevel,
+    PerfTierKind, SchedulerPolicy, Sme2Governor, StackReq, WorkScheduler,
 };
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst};
@@ -151,4 +151,68 @@ fn work_scheduler_steady_state_par_for_each_is_zero_allocation() {
         FIRST_ALIGN.load(SeqCst)
     );
     assert_eq!(total.load(SeqCst), 16 * (1..=32).sum::<usize>() + 8 * 35);
+
+    // Also verify zero steady-state allocations across multi-CCD / multi-NUMA locality policies
+    // (`LocalDomain`, `LocalNuma`, `AllDomains`) and zero cross-CCD lane leakage under `LocalDomain`.
+    let mut ccd_policy = SchedulerPolicy::from_hardware_base(&topo);
+    ccd_policy.pin_workers_to_domains = false;
+    ccd_policy.worker_arena_bytes = 64 * 1024;
+    ccd_policy = ccd_policy.with_fast_domains(vec![2, 2], vec![0, 1]);
+    let ccd_sched = WorkScheduler::with_policy(ccd_policy);
+    ccd_sched.prewarm_driver_arena(StackReq::new_aligned::<f64>(64, LANE_ALIGN));
+
+    // Warm up both CCD domains once before tracking allocations.
+    ccd_sched
+        .batch(100)
+        .fast_only()
+        .locality(LocalityPolicy::AllDomains)
+        .grain(1)
+        .for_each_index(32, |_, _| {})
+        .unwrap();
+
+    let cross_ccd_leaks = AtomicUsize::new(0);
+    let ccd_total = AtomicUsize::new(0);
+    FIRST_SIZE.store(0, SeqCst);
+    FIRST_ALIGN.store(0, SeqCst);
+    ALLOCATIONS.store(0, SeqCst);
+    TRACK.store(true, SeqCst);
+    for _ in 0..8 {
+        for loc in [
+            LocalityPolicy::LocalDomain,
+            LocalityPolicy::LocalNuma,
+            LocalityPolicy::AllDomains,
+        ] {
+            ccd_sched
+                .batch(100)
+                .fast_only()
+                .locality(loc)
+                .grain(1)
+                .for_each_index(32, |i, ctx| {
+                    if matches!(loc, LocalityPolicy::LocalDomain | LocalityPolicy::LocalNuma)
+                        && ctx.lane_id >= 2
+                    {
+                        cross_ccd_leaks.fetch_add(1, SeqCst);
+                    }
+                    let (vals, _) = ctx.stack.make_aligned_uninit::<f64>(16, LANE_ALIGN);
+                    vals[0].write(i as f64);
+                    ccd_total.fetch_add(i + 1, SeqCst);
+                })
+                .unwrap();
+        }
+    }
+    TRACK.store(false, SeqCst);
+
+    assert_eq!(
+        ALLOCATIONS.load(SeqCst),
+        0,
+        "unexpected multi-CCD alloc: first_size={}, first_align={}",
+        FIRST_SIZE.load(SeqCst),
+        FIRST_ALIGN.load(SeqCst)
+    );
+    assert_eq!(
+        cross_ccd_leaks.load(SeqCst),
+        0,
+        "LocalDomain/LocalNuma leaked work to remote CCD lanes"
+    );
+    assert_eq!(ccd_total.load(SeqCst), 24 * (1..=32).sum::<usize>());
 }

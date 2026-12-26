@@ -23,7 +23,9 @@ mod pipeline;
 pub use arena::{HipArena, HipArenaStats, HipBufferLease, PinnedBufferLease};
 pub use buffer::{HipBuffer, HipKernelArgs, HipPod, PinnedHostBuffer};
 pub use cauldrun_core::accelerator::hip_disabled_by_env;
-pub use compute_impl::HipComputeGraph;
+pub use compute_impl::{
+    HipComputeGraph, HipMultiGpuBalancer, HipPeerLink, estimate_hip_throughput_weight,
+};
 pub use context::HipContext;
 pub use device::{HipArchFamily, HipDeviceInfo, HipFp64Preference};
 pub use ds::{
@@ -134,6 +136,8 @@ mod tests {
             assert!(HipContext::global().is_none());
             assert!(!HipContext::is_available());
             assert!(HipContext::devices().is_empty());
+            assert!(HipContext::all_devices().is_empty());
+            assert!(HipMultiGpuBalancer::discover().is_empty());
             assert!(HipArena::global().is_none());
             assert!(matches!(
                 HipContext::for_device(0),

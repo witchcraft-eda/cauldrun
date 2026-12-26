@@ -89,15 +89,17 @@ fi
 if [[ "$RUN_TLC" -eq 1 ]]; then
     echo "=== [2/5] Running TLC model checker on TLA+ specifications ==="
     SPECS=(Sme2Governor HardwareArbiter WorkStealingDeque)
+    TLC_META_DIR="${TMPDIR:-/tmp}/cauldrun-tlc-states"
     if command -v tlc >/dev/null 2>&1; then
         for spec in "${SPECS[@]}"; do
             echo "--- Checking docs/proofs/tla/${spec}.tla ---"
-            tlc -deadlock -config "docs/proofs/tla/${spec}.cfg" "docs/proofs/tla/${spec}.tla"
+            tlc -metadir "$TLC_META_DIR" -config "docs/proofs/tla/${spec}.cfg" "docs/proofs/tla/${spec}.tla"
         done
     elif JAR_PATH="$(find_tla_jar)"; then
         for spec in "${SPECS[@]}"; do
             echo "--- Checking docs/proofs/tla/${spec}.tla ---"
             java -XX:+UseParallelGC -cp "$JAR_PATH" tlc2.TLC \
+                -metadir "$TLC_META_DIR" \
                 -config "docs/proofs/tla/${spec}.cfg" \
                 "docs/proofs/tla/${spec}.tla"
         done

@@ -32,7 +32,7 @@ scripts/verify_formal.sh --miri --loom --fuzz
 
 ### Bounded Model-Checking Harnesses (`#[cfg(kani)]`)
 - `crates/cauldrun-core/src/scratch.rs` (`verify_fission_alignment_and_disjointness`, `verify_fission_overflow_never_wraps_silently`)
-- `crates/cauldrun-core/src/memory.rs` (`verify_memory_budget_conservation_and_no_underflow`, `verify_memory_budget_try_reserve_lanes_bounds`)
+- `crates/cauldrun-core/src/memory.rs` (`verify_memory_budget_conservation_and_no_underflow`, `verify_memory_budget_try_reserve_lanes_bounds`, `verify_memory_budget_try_reserve_lanes_u64_extremes`, `verify_memory_budget_raw_hooks_never_overflow_or_underflow`)
 
 ### Fuzzing Targets (`crates/cauldrun-cluster/fuzz/`)
 - `fuzz_wire_frame` — binary wire framing & partial-read `FrameReader`

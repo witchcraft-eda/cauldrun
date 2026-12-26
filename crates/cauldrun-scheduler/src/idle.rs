@@ -4,8 +4,10 @@
 //! - **macOS:** `CoreGraphics` `CGEventSourceSecondsSinceLastEventType` for live keyboard/pointer
 //!   idle time combined with `NSProcessInfo` [`ThermalState`].
 //! - **Windows:** `user32.dll` `GetLastInputInfo` + `kernel32.dll` `GetTickCount64` for live
-//!   interactive user idle time, plus pure-Rust 3D-engine GPU utilization parsers ready for
-//!   live DXGI/PDH polling on Windows GPU workstations.
+//!   interactive user idle time, live dynamic-FFI `dxgi.dll` (`IDXGIFactory1` / `IDXGIAdapter3`
+//!   hardware LUID & local VRAM budget) + `pdh.dll` (`\GPU Engine(*engtype_3D*)\Utilization
+//!   Percentage`) 3D-engine utilization polling, and `shell32.dll` `SHQueryUserNotificationState`
+//!   for Direct3D fullscreen-exclusive detection.
 //! - **Linux:** `/sys/class/drm/card*/device/gpu_busy_percent` (AMD `amdgpu` / DRM sysfs) and
 //!   `/sys/class/powercap/intel-rapl*` power-limit telemetry.
 #![deny(unsafe_op_in_unsafe_fn)]
@@ -56,6 +58,90 @@ pub fn parse_windows_gpu_engine_busy_pct(raw: &str) -> Option<u8> {
     }
 
     Some((val + 0.5).clamp(0.0, 100.0) as u8)
+}
+
+/// Extract `(luid_high, luid_low)` from a Windows PDH `\GPU Engine(...)` instance name such as
+/// `pid_10912_luid_0x00000000_0x0001814C_phys_0_eng_0_engtype_3D`.
+#[cfg_attr(
+    not(any(all(target_os = "windows", not(miri)), test)),
+    allow(dead_code)
+)]
+fn parse_windows_gpu_engine_luid(instance_name: &str) -> Option<(i32, u32)> {
+    let lower = instance_name.to_ascii_lowercase();
+    let after_luid = lower.split("luid_").nth(1)?;
+    let mut parts = after_luid.split('_');
+    let hi_str = parts.next()?.strip_prefix("0x")?;
+    let lo_str = parts.next()?.strip_prefix("0x")?;
+    let hi = u32::from_str_radix(hi_str, 16).ok()? as i32;
+    let lo = u32::from_str_radix(lo_str, 16).ok()?;
+    Some((hi, lo))
+}
+
+/// Extract the `(luid_high, luid_low, phys, eng)` engine identity from a Windows PDH
+/// `\GPU Engine(...)` `engtype_3D` instance name so per-PID utilization rows sum cleanly per
+/// physical 3D engine without double-counting across unrelated engines.
+#[cfg_attr(
+    not(any(all(target_os = "windows", not(miri)), test)),
+    allow(dead_code)
+)]
+fn parse_windows_3d_engine_key(instance_name: &str) -> Option<(i32, u32, u32, u32)> {
+    let lower = instance_name.to_ascii_lowercase();
+    if !lower.contains("engtype_3d") {
+        return None;
+    }
+    let (hi, lo) = parse_windows_gpu_engine_luid(&lower)?;
+    let after_phys = lower.split("_phys_").nth(1)?;
+    let phys = after_phys.split('_').next()?.parse::<u32>().ok()?;
+    let after_eng = lower.split("_eng_").nth(1)?;
+    let eng = after_eng.split('_').next()?.parse::<u32>().ok()?;
+    Some((hi, lo, phys, eng))
+}
+
+/// Aggregate raw Windows PDH `\GPU Engine(*engtype_3D*)\Utilization Percentage` instance samples
+/// into a peak hardware 3D-engine utilization percentage (`0..=100`).
+///
+/// When `hardware_luids` is `Some` and non-empty (from DXGI hardware adapter enumeration),
+/// software renderers (such as Microsoft Basic Render Driver) are filtered out.
+#[cfg_attr(
+    not(any(all(target_os = "windows", not(miri)), test)),
+    allow(dead_code)
+)]
+fn aggregate_windows_gpu_engine_3d_samples(
+    samples: &[(&str, f64)],
+    hardware_luids: Option<&[(i32, u32)]>,
+) -> Option<u8> {
+    let filter_luids = hardware_luids.filter(|l| !l.is_empty());
+    let mut per_engine: std::collections::BTreeMap<(i32, u32, u32, u32), f64> =
+        std::collections::BTreeMap::new();
+    let mut matched_any = false;
+
+    for &(name, val) in samples {
+        if !val.is_finite() || val < 0.0 {
+            continue;
+        }
+        let Some(key) = parse_windows_3d_engine_key(name) else {
+            continue;
+        };
+        if let Some(allowed) = filter_luids
+            && !allowed.contains(&(key.0, key.1))
+        {
+            continue;
+        }
+        matched_any = true;
+        let acc = per_engine.entry(key).or_insert(0.0);
+        *acc = (*acc + val).min(100.0);
+    }
+
+    if !matched_any {
+        return None;
+    }
+
+    let peak = per_engine
+        .values()
+        .copied()
+        .fold(0.0_f64, f64::max)
+        .clamp(0.0, 100.0);
+    Some((peak + 0.5).clamp(0.0, 100.0) as u8)
 }
 
 /// Classify host GPU busy percentage, interactive user idle duration, and [`ThermalState`] into
@@ -120,6 +206,8 @@ pub fn system_idle_duration() -> Option<Duration> {
 /// Query peak GPU busy percentage (`0..=100`) from host OS GPU telemetry when exposed.
 ///
 /// - **Linux:** scans `/sys/class/drm/card*/device/gpu_busy_percent` (AMD `amdgpu` / DRM).
+/// - **Windows:** queries live DXGI hardware adapter LUIDs (`dxgi.dll`) paired with Windows PDH
+///   `\GPU Engine(*engtype_3D*)\Utilization Percentage` (`pdh.dll`) across hardware 3D engines.
 /// - **Other targets / Miri:** returns `None`.
 pub fn detect_gpu_busy_percent() -> Option<u8> {
     #[cfg(all(target_os = "linux", not(miri)))]
@@ -127,7 +215,15 @@ pub fn detect_gpu_busy_percent() -> Option<u8> {
         sample_linux_gpu_busy_percent()
     }
 
-    #[cfg(not(all(target_os = "linux", not(miri))))]
+    #[cfg(all(target_os = "windows", not(miri)))]
+    {
+        sample_windows_gpu_busy_percent()
+    }
+
+    #[cfg(not(any(
+        all(target_os = "linux", not(miri)),
+        all(target_os = "windows", not(miri))
+    )))]
     {
         None
     }
@@ -155,8 +251,15 @@ pub fn sample_host_idle_telemetry(active_idle_threshold: Duration) -> HostIdleTe
     let gpu_busy_percent = detect_gpu_busy_percent();
     let rapl_power_limit_uw = detect_linux_rapl_power_limit_uw();
     let thermal = detect_thermal_state();
-    let recommended_gpu_yield =
+    let base_yield =
         classify_gpu_yield_state(gpu_busy_percent, user_idle, active_idle_threshold, thermal);
+
+    #[cfg(all(target_os = "windows", not(miri)))]
+    let recommended_gpu_yield =
+        merge_windows_foreground_yield_state(base_yield, sample_windows_dxgi_and_d3d_yield());
+
+    #[cfg(not(all(target_os = "windows", not(miri))))]
+    let recommended_gpu_yield = base_yield;
 
     HostIdleTelemetry {
         user_idle,
@@ -237,6 +340,589 @@ fn sample_windows_idle_duration() -> Option<Duration> {
     let now_ms = unsafe { GetTickCount64() } as u32;
     let elapsed_ms = now_ms.wrapping_sub(info.dw_time);
     Some(Duration::from_millis(u64::from(elapsed_ms)))
+}
+
+#[cfg(all(target_os = "windows", not(miri)))]
+fn merge_windows_foreground_yield_state(
+    base: DesktopGpuYieldState,
+    extra: DesktopGpuYieldState,
+) -> DesktopGpuYieldState {
+    match (base, extra) {
+        (DesktopGpuYieldState::FullscreenExclusive, _)
+        | (_, DesktopGpuYieldState::FullscreenExclusive) => {
+            DesktopGpuYieldState::FullscreenExclusive
+        }
+        (DesktopGpuYieldState::InteractiveForeground, _)
+        | (_, DesktopGpuYieldState::InteractiveForeground) => {
+            DesktopGpuYieldState::InteractiveForeground
+        }
+        _ => DesktopGpuYieldState::Available,
+    }
+}
+
+#[cfg(all(target_os = "windows", not(miri)))]
+mod win_gpu_probe {
+    use super::*;
+    use std::ffi::c_void;
+    use std::ptr;
+    use std::sync::{Mutex, OnceLock};
+    use std::time::Instant;
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn LoadLibraryW(lp_lib_file_name: *const u16) -> *mut c_void;
+        fn GetProcAddress(h_module: *mut c_void, lp_proc_name: *const u8) -> *const c_void;
+    }
+
+    fn load_system_dll(name: &str) -> Option<*mut c_void> {
+        let wide: Vec<u16> = name.encode_utf16().chain(std::iter::once(0)).collect();
+        // SAFETY: `wide` is a valid NUL-terminated UTF-16 DLL name; handle stays resident for
+        // the lifetime of the process inside `OnceLock` tables.
+        let h = unsafe { LoadLibraryW(wide.as_ptr()) };
+        if h.is_null() { None } else { Some(h) }
+    }
+
+    unsafe fn get_proc(module: *mut c_void, symbol: &[u8]) -> Option<*const c_void> {
+        debug_assert!(symbol.last() == Some(&0));
+        // SAFETY: `module` is a valid loaded `HMODULE` and `symbol` is NUL-terminated ASCII.
+        let p = unsafe { GetProcAddress(module, symbol.as_ptr()) };
+        if p.is_null() { None } else { Some(p) }
+    }
+
+    // ---- Dynamic DXGI (`dxgi.dll`) hardware adapter & local VRAM budget probe ----
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct Guid {
+        data1: u32,
+        data2: u16,
+        data3: u16,
+        data4: [u8; 8],
+    }
+
+    // `IID_IDXGIFactory1` = `{770aae78-f26f-4dba-a829-253c83d1b387}` (verified against Windows SDK `dxgi.h`)
+    const IID_IDXGIFACTORY1: Guid = Guid {
+        data1: 0x770a_ae78,
+        data2: 0xf26f,
+        data3: 0x4dba,
+        data4: [0xa8, 0x29, 0x25, 0x3c, 0x83, 0xd1, 0xb3, 0x87],
+    };
+
+    // `IID_IDXGIAdapter3` = `{645967A4-1392-4310-A798-8053CE3E93FD}` (verified against Windows SDK `dxgi1_4.h`)
+    const IID_IDXGIADAPTER3: Guid = Guid {
+        data1: 0x6459_67a4,
+        data2: 0x1392,
+        data3: 0x4310,
+        data4: [0xa7, 0x98, 0x80, 0x53, 0xce, 0x3e, 0x93, 0xfd],
+    };
+
+    const DXGI_ADAPTER_FLAG_SOFTWARE: u32 = 2;
+    const DXGI_MEMORY_SEGMENT_GROUP_LOCAL: u32 = 0;
+
+    #[repr(C)]
+    struct DxgiAdapterDesc1 {
+        description: [u16; 128],
+        vendor_id: u32,
+        device_id: u32,
+        sub_sys_id: u32,
+        revision: u32,
+        dedicated_video_memory: usize,
+        dedicated_system_memory: usize,
+        shared_system_memory: usize,
+        adapter_luid_low: u32,
+        adapter_luid_high: i32,
+        flags: u32,
+    }
+
+    #[repr(C)]
+    struct DxgiQueryVideoMemoryInfo {
+        budget: u64,
+        current_usage: u64,
+        available_for_reservation: u64,
+        current_reservation: u64,
+    }
+
+    struct ComObject(*mut c_void);
+
+    impl ComObject {
+        #[inline]
+        unsafe fn vtbl(&self) -> *const *const c_void {
+            // SAFETY: COM interface pointers point to an object whose first word is its vtable.
+            unsafe { *(self.0.cast::<*const *const c_void>()) }
+        }
+    }
+
+    impl Drop for ComObject {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                // SAFETY: `IUnknown::Release` is always COM vtable slot 2.
+                unsafe {
+                    let vtbl = self.vtbl();
+                    let release: unsafe extern "system" fn(*mut c_void) -> u32 =
+                        std::mem::transmute(*vtbl.add(2));
+                    let _ = release(self.0);
+                }
+            }
+        }
+    }
+
+    #[derive(Clone, Copy, Debug)]
+    pub(super) struct DxgiHardwareAdapterSample {
+        pub(super) luid_high: i32,
+        pub(super) luid_low: u32,
+        pub(super) dedicated_vram_bytes: u64,
+        pub(super) budget_bytes: u64,
+        pub(super) current_usage_bytes: u64,
+    }
+
+    type CreateDxgiFactory1Fn = unsafe extern "system" fn(*const Guid, *mut *mut c_void) -> i32;
+
+    fn create_dxgi_factory1_fn() -> Option<CreateDxgiFactory1Fn> {
+        static FN: OnceLock<Option<CreateDxgiFactory1Fn>> = OnceLock::new();
+        *FN.get_or_init(|| {
+            let lib = load_system_dll("dxgi.dll")?;
+            // SAFETY: Exact C ABI signature of `CreateDXGIFactory1` in `dxgi.h`.
+            let sym = unsafe { get_proc(lib, b"CreateDXGIFactory1\0") }?;
+            Some(unsafe { std::mem::transmute::<*const c_void, CreateDxgiFactory1Fn>(sym) })
+        })
+    }
+
+    pub(super) fn probe_dxgi_hardware_adapters() -> Vec<DxgiHardwareAdapterSample> {
+        let Some(create_factory) = create_dxgi_factory1_fn() else {
+            return Vec::new();
+        };
+
+        let mut raw_factory: *mut c_void = ptr::null_mut();
+        // SAFETY: Valid `IID_IDXGIFactory1` and writable out-pointer.
+        let hr = unsafe { create_factory(&IID_IDXGIFACTORY1, &mut raw_factory) };
+        if hr < 0 || raw_factory.is_null() {
+            return Vec::new();
+        }
+        let factory = ComObject(raw_factory);
+        let mut adapters = Vec::new();
+
+        for idx in 0..16u32 {
+            let mut raw_adapter: *mut c_void = ptr::null_mut();
+            // SAFETY: `IDXGIFactory1::EnumAdapters1` is COM vtable slot 12 (verified against `dxgi.h`).
+            let enum_hr = unsafe {
+                let vtbl = factory.vtbl();
+                let enum_fn: unsafe extern "system" fn(*mut c_void, u32, *mut *mut c_void) -> i32 =
+                    std::mem::transmute(*vtbl.add(12));
+                enum_fn(factory.0, idx, &mut raw_adapter)
+            };
+            if enum_hr < 0 || raw_adapter.is_null() {
+                break;
+            }
+            let adapter = ComObject(raw_adapter);
+
+            // SAFETY: `DxgiAdapterDesc1` is plain zeroable POD matching `DXGI_ADAPTER_DESC1`.
+            let mut desc: DxgiAdapterDesc1 = unsafe { std::mem::zeroed() };
+            // SAFETY: `IDXGIAdapter1::GetDesc1` is COM vtable slot 10 (verified against `dxgi.h`).
+            let desc_hr = unsafe {
+                let vtbl = adapter.vtbl();
+                let get_desc1: unsafe extern "system" fn(
+                    *mut c_void,
+                    *mut DxgiAdapterDesc1,
+                ) -> i32 = std::mem::transmute(*vtbl.add(10));
+                get_desc1(adapter.0, &mut desc)
+            };
+            if desc_hr < 0 || (desc.flags & DXGI_ADAPTER_FLAG_SOFTWARE) != 0 {
+                continue;
+            }
+
+            let mut budget_bytes = 0u64;
+            let mut current_usage_bytes = 0u64;
+            let mut raw_adapter3: *mut c_void = ptr::null_mut();
+            // SAFETY: `IUnknown::QueryInterface` is COM vtable slot 0.
+            let qi_hr = unsafe {
+                let vtbl = adapter.vtbl();
+                let qi: unsafe extern "system" fn(
+                    *mut c_void,
+                    *const Guid,
+                    *mut *mut c_void,
+                ) -> i32 = std::mem::transmute(*vtbl.add(0));
+                qi(adapter.0, &IID_IDXGIADAPTER3, &mut raw_adapter3)
+            };
+            if qi_hr >= 0 && !raw_adapter3.is_null() {
+                let adapter3 = ComObject(raw_adapter3);
+                let mut mem_info = DxgiQueryVideoMemoryInfo {
+                    budget: 0,
+                    current_usage: 0,
+                    available_for_reservation: 0,
+                    current_reservation: 0,
+                };
+                // SAFETY: `IDXGIAdapter3::QueryVideoMemoryInfo` is COM vtable slot 14
+                // (verified against `dxgi1_4.h`).
+                let qm_hr = unsafe {
+                    let vtbl = adapter3.vtbl();
+                    let query_vmem: unsafe extern "system" fn(
+                        *mut c_void,
+                        u32,
+                        u32,
+                        *mut DxgiQueryVideoMemoryInfo,
+                    ) -> i32 = std::mem::transmute(*vtbl.add(14));
+                    query_vmem(
+                        adapter3.0,
+                        0,
+                        DXGI_MEMORY_SEGMENT_GROUP_LOCAL,
+                        &mut mem_info,
+                    )
+                };
+                if qm_hr >= 0 {
+                    budget_bytes = mem_info.budget;
+                    current_usage_bytes = mem_info.current_usage;
+                }
+            }
+
+            adapters.push(DxgiHardwareAdapterSample {
+                luid_high: desc.adapter_luid_high,
+                luid_low: desc.adapter_luid_low,
+                dedicated_vram_bytes: desc.dedicated_video_memory as u64,
+                budget_bytes,
+                current_usage_bytes,
+            });
+        }
+
+        adapters
+    }
+
+    fn cached_dxgi_hardware_luids() -> &'static [(i32, u32)] {
+        static LUIDS: OnceLock<Vec<(i32, u32)>> = OnceLock::new();
+        LUIDS.get_or_init(|| {
+            probe_dxgi_hardware_adapters()
+                .into_iter()
+                .map(|a| (a.luid_high, a.luid_low))
+                .collect()
+        })
+    }
+
+    // ---- Dynamic `shell32.dll` `SHQueryUserNotificationState` fullscreen D3D probe ----
+
+    type ShQueryUserNotificationStateFn = unsafe extern "system" fn(*mut i32) -> i32;
+
+    fn sh_query_user_notification_state() -> Option<i32> {
+        static FN: OnceLock<Option<ShQueryUserNotificationStateFn>> = OnceLock::new();
+        let query_fn = (*FN.get_or_init(|| {
+            let lib = load_system_dll("shell32.dll")?;
+            // SAFETY: Exact C ABI signature of `SHQueryUserNotificationState` in `shellapi.h`.
+            let sym = unsafe { get_proc(lib, b"SHQueryUserNotificationState\0") }?;
+            Some(unsafe {
+                std::mem::transmute::<*const c_void, ShQueryUserNotificationStateFn>(sym)
+            })
+        }))?;
+
+        let mut state: i32 = 0;
+        // SAFETY: Valid writable out-pointer.
+        let hr = unsafe { query_fn(&mut state) };
+        if hr >= 0 { Some(state) } else { None }
+    }
+
+    pub(super) fn probe_dxgi_and_d3d_yield_state() -> DesktopGpuYieldState {
+        // `QUNS_RUNNING_D3D_FULL_SCREEN = 3`, `QUNS_PRESENTATION_MODE = 4`.
+        if let Some(quns) = sh_query_user_notification_state() {
+            if quns == 3 {
+                return DesktopGpuYieldState::FullscreenExclusive;
+            }
+            if quns == 4 {
+                return DesktopGpuYieldState::InteractiveForeground;
+            }
+        }
+
+        // Check DXGI local VRAM oversubscription on hardware discrete GPUs (`>= 90%` of budget).
+        for adapter in probe_dxgi_hardware_adapters() {
+            if adapter.budget_bytes > 0 && adapter.dedicated_vram_bytes >= 512 * 1024 * 1024 {
+                let pct = adapter
+                    .current_usage_bytes
+                    .saturating_mul(100)
+                    .checked_div(adapter.budget_bytes)
+                    .unwrap_or(0);
+                if pct >= 90 {
+                    return DesktopGpuYieldState::FullscreenExclusive;
+                }
+            }
+        }
+
+        DesktopGpuYieldState::Available
+    }
+
+    // ---- Dynamic PDH (`pdh.dll`) `\GPU Engine(*engtype_3D*)\Utilization Percentage` probe ----
+
+    const PDH_ERROR_SUCCESS: i32 = 0;
+    const PDH_MORE_DATA: i32 = 0x8000_07D2u32 as i32;
+    const PDH_FMT_DOUBLE: u32 = 0x0000_0200;
+    const PDH_CSTATUS_VALID_DATA: u32 = 0x0000_0000;
+    const PDH_CSTATUS_NEW_DATA: u32 = 0x0000_0001;
+
+    #[repr(C)]
+    struct PdhFmtCounterValue {
+        c_status: u32,
+        double_value: f64,
+    }
+
+    #[repr(C)]
+    struct PdhFmtCounterValueItemW {
+        sz_name: *const u16,
+        fmt_value: PdhFmtCounterValue,
+    }
+
+    type PdhOpenQueryWFn = unsafe extern "system" fn(*const u16, usize, *mut *mut c_void) -> i32;
+    type PdhAddEnglishCounterWFn =
+        unsafe extern "system" fn(*mut c_void, *const u16, usize, *mut *mut c_void) -> i32;
+    type PdhCollectQueryDataFn = unsafe extern "system" fn(*mut c_void) -> i32;
+    type PdhGetFormattedCounterArrayWFn = unsafe extern "system" fn(
+        *mut c_void,
+        u32,
+        *mut u32,
+        *mut u32,
+        *mut PdhFmtCounterValueItemW,
+    ) -> i32;
+    type PdhCloseQueryFn = unsafe extern "system" fn(*mut c_void) -> i32;
+
+    struct PdhSymbols {
+        open_query: PdhOpenQueryWFn,
+        add_english_counter: PdhAddEnglishCounterWFn,
+        collect_query_data: PdhCollectQueryDataFn,
+        get_formatted_counter_array: PdhGetFormattedCounterArrayWFn,
+        close_query: PdhCloseQueryFn,
+    }
+
+    // SAFETY: All fields are immutable process-wide DLL function pointers backed by `pdh.dll`.
+    unsafe impl Send for PdhSymbols {}
+    unsafe impl Sync for PdhSymbols {}
+
+    impl PdhSymbols {
+        fn load() -> Option<&'static Self> {
+            static SYMS: OnceLock<Option<PdhSymbols>> = OnceLock::new();
+            SYMS.get_or_init(|| {
+                let lib = load_system_dll("pdh.dll")?;
+                // SAFETY: Exact C ABI signatures verified against Windows SDK `Pdh.h`.
+                unsafe {
+                    Some(PdhSymbols {
+                        open_query: std::mem::transmute::<*const c_void, PdhOpenQueryWFn>(
+                            get_proc(lib, b"PdhOpenQueryW\0")?,
+                        ),
+                        add_english_counter: std::mem::transmute::<
+                            *const c_void,
+                            PdhAddEnglishCounterWFn,
+                        >(get_proc(
+                            lib,
+                            b"PdhAddEnglishCounterW\0",
+                        )?),
+                        collect_query_data: std::mem::transmute::<
+                            *const c_void,
+                            PdhCollectQueryDataFn,
+                        >(get_proc(
+                            lib,
+                            b"PdhCollectQueryData\0",
+                        )?),
+                        get_formatted_counter_array: std::mem::transmute::<
+                            *const c_void,
+                            PdhGetFormattedCounterArrayWFn,
+                        >(get_proc(
+                            lib,
+                            b"PdhGetFormattedCounterArrayW\0",
+                        )?),
+                        close_query: std::mem::transmute::<*const c_void, PdhCloseQueryFn>(
+                            get_proc(lib, b"PdhCloseQuery\0")?,
+                        ),
+                    })
+                }
+            })
+            .as_ref()
+        }
+    }
+
+    struct WindowsPdhGpu3dSampler {
+        syms: &'static PdhSymbols,
+        query: *mut c_void,
+        counter: *mut c_void,
+        scratch: Vec<u8>,
+        last_collect: Instant,
+        last_sample: Option<u8>,
+    }
+
+    // SAFETY: Access is serialized inside a `Mutex<Option<WindowsPdhGpu3dSampler>>`.
+    unsafe impl Send for WindowsPdhGpu3dSampler {}
+
+    impl Drop for WindowsPdhGpu3dSampler {
+        fn drop(&mut self) {
+            if !self.query.is_null() {
+                // SAFETY: `self.query` came from `PdhOpenQueryW` and is owned uniquely here.
+                unsafe {
+                    let _ = (self.syms.close_query)(self.query);
+                }
+            }
+        }
+    }
+
+    impl WindowsPdhGpu3dSampler {
+        fn open() -> Option<Self> {
+            let syms = PdhSymbols::load()?;
+            let mut query: *mut c_void = ptr::null_mut();
+            // SAFETY: Valid out-pointer for real-time PDH query.
+            if unsafe { (syms.open_query)(ptr::null(), 0, &mut query) } != PDH_ERROR_SUCCESS
+                || query.is_null()
+            {
+                return None;
+            }
+
+            let counter_path: Vec<u16> = "\\GPU Engine(*engtype_3D*)\\Utilization Percentage"
+                .encode_utf16()
+                .chain(std::iter::once(0))
+                .collect();
+            let mut counter: *mut c_void = ptr::null_mut();
+            // SAFETY: Valid open `query` and NUL-terminated UTF-16 English counter path.
+            let add_rc = unsafe {
+                (syms.add_english_counter)(query, counter_path.as_ptr(), 0, &mut counter)
+            };
+            if add_rc != PDH_ERROR_SUCCESS || counter.is_null() {
+                // SAFETY: Clean up `query` on failure.
+                unsafe {
+                    let _ = (syms.close_query)(query);
+                }
+                return None;
+            }
+
+            // Collect baseline tick so the next sample can compute a rate delta.
+            // SAFETY: Valid open `query`.
+            let _ = unsafe { (syms.collect_query_data)(query) };
+
+            Some(Self {
+                syms,
+                query,
+                counter,
+                scratch: Vec::with_capacity(16 * 1024),
+                last_collect: Instant::now(),
+                last_sample: None,
+            })
+        }
+
+        fn sample_busy_percent(&mut self) -> Option<u8> {
+            let elapsed = self.last_collect.elapsed();
+            if let Some(cached) = self.last_sample
+                && elapsed < Duration::from_millis(100)
+            {
+                return Some(cached);
+            }
+
+            // PDH rate counters require two distinct ticks separated in time. On the initial cold
+            // sample right after opening the query, wait briefly so we return a live measurement.
+            if self.last_sample.is_none() && elapsed < Duration::from_millis(20) {
+                std::thread::sleep(Duration::from_millis(25));
+            }
+
+            // SAFETY: `self.query` is a valid open `PDH_HQUERY`.
+            if unsafe { (self.syms.collect_query_data)(self.query) } != PDH_ERROR_SUCCESS {
+                return self.last_sample;
+            }
+            self.last_collect = Instant::now();
+
+            let mut buf_size: u32 = 0;
+            let mut item_count: u32 = 0;
+            // SAFETY: Null buffer query returns required `buf_size` and `item_count`.
+            let rc = unsafe {
+                (self.syms.get_formatted_counter_array)(
+                    self.counter,
+                    PDH_FMT_DOUBLE,
+                    &mut buf_size,
+                    &mut item_count,
+                    ptr::null_mut(),
+                )
+            };
+            if rc != PDH_MORE_DATA || buf_size == 0 || item_count == 0 {
+                return self.last_sample;
+            }
+
+            let needed = (buf_size as usize).saturating_add(16);
+            if self.scratch.len() < needed {
+                self.scratch.resize(needed, 0);
+            }
+            let align = std::mem::align_of::<PdhFmtCounterValueItemW>();
+            let base_ptr = self.scratch.as_mut_ptr();
+            let align_off = base_ptr.align_offset(align);
+            if align_off.saturating_add(buf_size as usize) > self.scratch.len() {
+                self.scratch
+                    .resize(align_off + buf_size as usize + align, 0);
+            }
+            let aligned_ptr =
+                // SAFETY: `scratch` has been resized to accommodate `align_off + buf_size`.
+                unsafe { self.scratch.as_mut_ptr().add(self.scratch.as_mut_ptr().align_offset(align)) };
+
+            let mut actual_bytes = buf_size;
+            let mut actual_count: u32 = 0;
+            // SAFETY: `aligned_ptr` is properly aligned for `PdhFmtCounterValueItemW` and holds
+            // `actual_bytes` writable bytes.
+            let rc2 = unsafe {
+                (self.syms.get_formatted_counter_array)(
+                    self.counter,
+                    PDH_FMT_DOUBLE,
+                    &mut actual_bytes,
+                    &mut actual_count,
+                    aligned_ptr.cast::<PdhFmtCounterValueItemW>(),
+                )
+            };
+            if rc2 != PDH_ERROR_SUCCESS || actual_count == 0 {
+                return self.last_sample;
+            }
+
+            let max_items =
+                (actual_bytes as usize) / std::mem::size_of::<PdhFmtCounterValueItemW>();
+            let count = (actual_count as usize).min(max_items);
+            // SAFETY: `PdhGetFormattedCounterArrayW` populated `count` contiguous items starting at
+            // `aligned_ptr` with valid NUL-terminated UTF-16 `sz_name` pointers pointing inside the
+            // same buffer.
+            let items = unsafe {
+                std::slice::from_raw_parts(aligned_ptr.cast::<PdhFmtCounterValueItemW>(), count)
+            };
+
+            let mut parsed: Vec<(String, f64)> = Vec::with_capacity(count);
+            for item in items {
+                let status = item.fmt_value.c_status;
+                if (status != PDH_CSTATUS_VALID_DATA && status != PDH_CSTATUS_NEW_DATA)
+                    || item.sz_name.is_null()
+                {
+                    continue;
+                }
+                // SAFETY: `sz_name` is a NUL-terminated UTF-16 string owned by `self.scratch`.
+                let name = unsafe {
+                    let mut len = 0usize;
+                    while *item.sz_name.add(len) != 0 && len < 512 {
+                        len += 1;
+                    }
+                    String::from_utf16_lossy(std::slice::from_raw_parts(item.sz_name, len))
+                };
+                parsed.push((name, item.fmt_value.double_value));
+            }
+
+            let borrowed: Vec<(&str, f64)> = parsed.iter().map(|(s, v)| (s.as_str(), *v)).collect();
+            let hw_luids = cached_dxgi_hardware_luids();
+            let pct = aggregate_windows_gpu_engine_3d_samples(
+                &borrowed,
+                (!hw_luids.is_empty()).then_some(hw_luids),
+            );
+            if pct.is_some() {
+                self.last_sample = pct;
+            }
+            pct.or(self.last_sample)
+        }
+    }
+
+    pub(super) fn sample_pdh_gpu_3d_busy_percent() -> Option<u8> {
+        static SAMPLER: OnceLock<Mutex<Option<WindowsPdhGpu3dSampler>>> = OnceLock::new();
+        let mu = SAMPLER.get_or_init(|| Mutex::new(WindowsPdhGpu3dSampler::open()));
+        let mut guard = mu.lock().unwrap_or_else(|e| e.into_inner());
+        guard.as_mut()?.sample_busy_percent()
+    }
+}
+
+#[cfg(all(target_os = "windows", not(miri)))]
+fn sample_windows_gpu_busy_percent() -> Option<u8> {
+    win_gpu_probe::sample_pdh_gpu_3d_busy_percent()
+}
+
+#[cfg(all(target_os = "windows", not(miri)))]
+fn sample_windows_dxgi_and_d3d_yield() -> DesktopGpuYieldState {
+    win_gpu_probe::probe_dxgi_and_d3d_yield_state()
 }
 
 #[cfg(all(target_os = "linux", not(miri)))]
@@ -338,6 +1024,54 @@ mod tests {
     }
 
     #[test]
+    fn windows_pdh_3d_engine_parser_and_dxgi_luid_aggregator_work_cross_platform() {
+        assert_eq!(
+            parse_windows_gpu_engine_luid(
+                "pid_10912_luid_0x00000000_0x0001814C_phys_0_eng_0_engtype_3D"
+            ),
+            Some((0, 0x0001_814C))
+        );
+        assert_eq!(parse_windows_gpu_engine_luid("malformed_instance"), None);
+
+        let rx9070_luid = (0i32, 0x0001_814Cu32);
+        let sw_warp_luid = (0i32, 0x0000_0001u32);
+        let samples = [
+            // Two processes sharing RX 9070 XT 3D engine 0 -> sums to 62.4% (rounds to 62).
+            (
+                "pid_1001_luid_0x00000000_0x0001814C_phys_0_eng_0_engtype_3D",
+                22.1,
+            ),
+            (
+                "pid_1002_luid_0x00000000_0x0001814C_phys_0_eng_0_engtype_3D",
+                40.3,
+            ),
+            // Compute / Copy engine must be ignored for foreground-3D yield.
+            (
+                "pid_2000_luid_0x00000000_0x0001814C_phys_0_eng_1_engtype_Compute",
+                99.0,
+            ),
+            // Software WARP adapter at 95% must be filtered out when hardware LUIDs are supplied.
+            (
+                "pid_3000_luid_0x00000000_0x00000001_phys_0_eng_0_engtype_3D",
+                95.0,
+            ),
+        ];
+
+        assert_eq!(
+            aggregate_windows_gpu_engine_3d_samples(&samples, Some(&[rx9070_luid])),
+            Some(62)
+        );
+        assert_eq!(
+            aggregate_windows_gpu_engine_3d_samples(&samples, None),
+            Some(95)
+        );
+        assert_eq!(
+            aggregate_windows_gpu_engine_3d_samples(&[], Some(&[sw_warp_luid])),
+            None
+        );
+    }
+
+    #[test]
     fn live_host_idle_telemetry_probe_runs_without_panicking() {
         let telemetry = sample_host_idle_telemetry(DEFAULT_WORKSTATION_ACTIVE_IDLE_THRESHOLD);
         assert!(matches!(
@@ -346,5 +1080,29 @@ mod tests {
                 | DesktopGpuYieldState::InteractiveForeground
                 | DesktopGpuYieldState::FullscreenExclusive
         ));
+
+        #[cfg(all(target_os = "windows", not(miri)))]
+        {
+            assert!(
+                telemetry.user_idle.is_some(),
+                "Windows GetLastInputInfo should report live user idle duration"
+            );
+            let adapters = win_gpu_probe::probe_dxgi_hardware_adapters();
+            assert!(
+                !adapters.is_empty(),
+                "Windows DXGI should enumerate at least one hardware GPU adapter"
+            );
+            assert!(
+                adapters.iter().any(|a| a.dedicated_vram_bytes > 0),
+                "Windows DXGI should report dedicated VRAM for discrete RX 9070 XT"
+            );
+            if let Some(pct) = telemetry.gpu_busy_percent {
+                assert!(pct <= 100);
+            }
+            assert!(
+                telemetry.gpu_busy_percent.is_some(),
+                "Windows PDH GPU Engine 3D probe should return live utilization percentage"
+            );
+        }
     }
 }

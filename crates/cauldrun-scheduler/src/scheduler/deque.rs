@@ -434,9 +434,61 @@ impl JobSlot {
         true
     }
 
+    /// Fast-path L1-local pop from this lane's private `lane_ranges[lane_id]` without touching
+    /// any peer cache line or entering the cold work-stealing loop.
+    #[inline(always)]
+    fn try_pop_home_range(home: &AtomicU64, grain_u32: u32) -> Option<(usize, usize)> {
+        let mut packed = home.load(Ordering::Relaxed);
+        loop {
+            let (cur, end) = unpack_range(packed);
+            if cur >= end {
+                return None;
+            }
+
+            let take_end = cur.saturating_add(grain_u32).min(end);
+            match home.compare_exchange_weak(
+                packed,
+                pack_range(take_end, end),
+                Ordering::AcqRel,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => return Some((cur as usize, take_end as usize)),
+                Err(actual) => packed = actual,
+            }
+        }
+    }
+
     /// Claim the next `[start, end)` chunk from `self.lane_ranges` using L1-local home-range pops
     /// first, then locality-ordered half-range stealing (same cache domain -> same NUMA -> remote).
+    #[inline]
     fn claim_range_chunk(
+        &self,
+        core: &SchedulerCore,
+        mode: DrainMode,
+        shape: RangeShape,
+    ) -> Option<(usize, usize)> {
+        let can_claim_tail = mode.is_fast_core || mode.is_driver;
+        let grain_u32 = (shape.grain as u32).max(1);
+        let range_len = self.lane_ranges.len();
+
+        // Fast path: L1-local home-range pop with zero function call or peer cache-line access.
+        if can_claim_tail
+            && mode.lane_id < range_len
+            && (mode.is_driver || mode.lane_id > 0)
+            && let Some(chunk) =
+                Self::try_pop_home_range(&self.lane_ranges[mode.lane_id], grain_u32)
+        {
+            return Some(chunk);
+        }
+
+        self.claim_range_steal(core, mode, shape)
+    }
+
+    /// Cold work-stealing path (locality-ordered half-range stealing + E-core cutoff + Dekker
+    /// exhaustion confirmation), kept out-of-line so the L1-local home-range pop stays inline.
+    #[cold]
+    #[inline(never)]
+    fn claim_range_steal(
         &self,
         core: &SchedulerCore,
         mode: DrainMode,
@@ -496,44 +548,25 @@ impl JobSlot {
             return None;
         }
 
-        // 2. Fast worker / driver path: pop from own home range first (strictly L1-local!).
-        let has_private_home = lane_id < range_len && (is_driver || lane_id > 0);
-        if has_private_home {
-            let home = &self.lane_ranges[lane_id];
-            let mut packed = home.load(Ordering::Acquire);
-            loop {
-                let (cur, end) = unpack_range(packed);
-                if cur >= end {
-                    break;
-                }
-
-                let take_end = cur.saturating_add(grain_u32).min(end);
-                match home.compare_exchange_weak(
-                    packed,
-                    pack_range(take_end, end),
-                    Ordering::AcqRel,
-                    Ordering::Relaxed,
-                ) {
-                    Ok(_) => return Some((cur as usize, take_end as usize)),
-                    Err(actual) => packed = actual,
-                }
-            }
-        }
-
-        // 3. Locality-ordered work stealing: same cache domain -> same NUMA -> remote NUMA.
+        // 2. Locality-ordered work stealing: same cache domain -> same NUMA -> remote NUMA.
         // Rotate starting victim index per thief inside each domain to avoid O(P) stampede
         // cache-line bouncing on `dom.lane_start` across 64-256 core multi-socket servers.
+        let has_private_home = lane_id < range_len && (is_driver || lane_id > 0);
         let my_domain = core.lane_domain_id(lane_id);
         let can_deposit = has_private_home && !single_chunk_only;
 
-        loop {
-            for &dom_idx in &core.fast_domains[my_domain].victim_domains[..] {
-                if let Some(req_dom) = allowed_domain
-                    && dom_idx != req_dom
-                {
-                    continue;
-                }
+        // Under `LocalityPolicy::LocalDomain`, restrict the scan strictly to the single allowed
+        // CCD/LLC domain slice so remote `FastDomainMeta` descriptors and remote CCD ranges are
+        // never even read across Infinity Fabric.
+        let single_domain = [allowed_domain.unwrap_or(my_domain)];
+        let victim_domains: &[usize] = if allowed_domain.is_some() {
+            &single_domain
+        } else {
+            &core.fast_domains[my_domain].victim_domains[..]
+        };
 
+        loop {
+            for &dom_idx in victim_domains {
                 let dom = &core.fast_domains[dom_idx];
                 if let Some(req_numa) = allowed_numa
                     && dom.numa_node != req_numa
@@ -825,7 +858,24 @@ impl JobSlot {
             allowed_domain: payload.allowed_domain,
             allowed_numa: payload.allowed_numa,
         };
+        let grain_u32 = (grain as u32).max(1);
+        let fast_home: Option<&AtomicU64> = if !dynamic_tasks
+            && use_ranges
+            && (is_fast_core || is_driver)
+            && (is_driver || lane_id > 0)
+            && lane_id < self.lane_ranges.len()
+        {
+            Some(&self.lane_ranges[lane_id])
+        } else {
+            None
+        };
         let claim_next = || {
+            if let Some(home) = fast_home {
+                if let Some(chunk) = Self::try_pop_home_range(home, grain_u32) {
+                    return Some(chunk);
+                }
+                return self.claim_range_steal(core, mode, shape);
+            }
             if dynamic_tasks {
                 self.claim_dynamic_chunk()
             } else if use_ranges {
@@ -1219,16 +1269,37 @@ where
     };
 
     if use_range_deques {
-        // Read-before-write avoids issuing cross-socket RFO invalidations on already-empty
-        // remote NUMA cache lines during LocalDomain / LocalNuma dispatches.
-        for r in &slot.lane_ranges[..] {
-            if r.load(Ordering::Relaxed) != 0 {
+        let range_len = slot.lane_ranges.len();
+        let clear_if_nonempty = |r: &AtomicU64| {
+            let (cur, end) = unpack_range(r.load(Ordering::Relaxed));
+            if cur < end {
                 r.store(pack_range(0, 0), Ordering::Relaxed);
+            }
+        };
+
+        // Under `LocalDomain` / `LocalNuma`, touch ONLY the allowed domain(s)' `lane_ranges` so
+        // remote CCDs / NUMA nodes suffer zero Infinity Fabric cache-line reads or RFO writes.
+        // Under `AllDomains`, test `cur < end` (not `!= 0`, since drained ranges hold `(e, e)`).
+        if allowed_domain.is_none() && allowed_numa.is_none() {
+            for r in &slot.lane_ranges[..] {
+                clear_if_nonempty(r);
+            }
+        } else {
+            if driver_is_fast && driver_lane_id < range_len {
+                clear_if_nonempty(&slot.lane_ranges[driver_lane_id]);
+            }
+            for (dom_idx, dom) in core.fast_domains.iter().enumerate() {
+                if !domain_allowed(dom_idx) {
+                    continue;
+                }
+                let end_lane = dom.lane_end.min(range_len);
+                for r in &slot.lane_ranges[dom.lane_start..end_lane] {
+                    clear_if_nonempty(r);
+                }
             }
         }
 
         let target_home_lanes = max_lanes.min(fast_limit_for_job).min(num_chunks).max(1);
-        let range_len = slot.lane_ranges.len();
 
         // Pass 1 (zero allocations): count eligible fast lanes in locality order.
         let mut eligible_count = 0usize;

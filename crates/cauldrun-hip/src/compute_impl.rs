@@ -1,11 +1,14 @@
 //! [`cauldrun_core::compute`] zero-overhead trait implementations for AMD HIP/ROCm.
 #![forbid(unsafe_code)]
 
-use crate::{HipArena, HipBuffer, HipBufferLease, HipContext, HipError, HipFlight, HipPipeline};
+use crate::{
+    HipArchFamily, HipArena, HipBuffer, HipBufferLease, HipContext, HipDeviceInfo, HipError,
+    HipFlight, HipPipeline,
+};
 use cauldrun_core::compute::{
     ComputeArena, ComputeBackendKind, ComputeBuffer, ComputeDevice, ComputeDeviceInfo,
     ComputeDispatchReceipt, ComputeError, ComputeFlight, ComputeGraph, ComputePipeline,
-    MemoryArchitecture,
+    GpuDeviceSlot, GpuDispatchRequest, MemoryArchitecture, MultiGpuBalancer,
 };
 use std::time::Instant;
 
@@ -174,9 +177,9 @@ impl ComputeDevice for HipContext {
             },
             unified_memory: unified,
             native_fp64,
-            native_fp64_ratio: if native_fp64 { 0.5 } else { 1.0 / 32.0 },
-            fp16_wmma: info.is_rdna() || info.is_cdna(),
-            bf16_wmma: info.is_rdna() || info.is_cdna(),
+            native_fp64_ratio: info.estimated_fp64_to_fp32_ratio(),
+            fp16_wmma: info.supports_wmma_f16() || info.is_cdna(),
+            bf16_wmma: info.supports_wmma_f16() || info.is_cdna(),
             wave_size: info.wavefront_size,
             lds_bytes_per_group: info.shared_mem_per_block,
             vram_bytes: info.total_global_mem,
@@ -201,6 +204,231 @@ impl ComputeDevice for HipContext {
             gpu_end_s: 0.0,
             wall_elapsed_us,
         })
+    }
+}
+
+/// Directed peer-to-peer memory access link between two live HIP device ordinals, probed via
+/// `hipDeviceCanAccessPeer`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct HipPeerLink {
+    /// Source HIP device ordinal.
+    pub src_device_id: i32,
+    /// Destination HIP device ordinal.
+    pub dst_device_id: i32,
+    /// Whether `hipDeviceCanAccessPeer(src, dst)` reported direct peer-to-peer DMA support.
+    pub can_access_peer: bool,
+}
+
+/// Estimate a positive relative compute throughput weight (`>= 0.01`) for a [`HipDeviceInfo`]
+/// from its multiprocessor count, peak shader clock, architecture family, and discrete vs.
+/// integrated status.
+#[inline]
+pub fn estimate_hip_throughput_weight(info: &HipDeviceInfo) -> f64 {
+    let mps = f64::from(info.multi_processor_count.max(1));
+    let clock_ghz = if info.clock_rate_khz > 0 {
+        f64::from(info.clock_rate_khz) / 1_000_000.0
+    } else {
+        1.0
+    };
+    let arch_factor = match info.arch_family() {
+        HipArchFamily::Cdna => 1.5,
+        HipArchFamily::Rdna => 1.0,
+        HipArchFamily::Other => 0.5,
+    };
+    let discrete_factor = if info.integrated { 0.25 } else { 1.0 };
+    (mps * clock_ghz * arch_factor * discrete_factor).max(0.01)
+}
+
+/// Live AMD HIP multi-GPU load balancer binding [`MultiGpuBalancer`] directly to
+/// [`HipContext::all_devices`], live `hipMemGetInfo` free-VRAM telemetry, and
+/// `hipDeviceCanAccessPeer` peer-to-peer topology discovery.
+///
+/// On non-HIP hosts (macOS, Miri) or when `CAULDRUN_DISABLE_HIP=1` is set, [`Self::discover`]
+/// cleanly returns an empty balancer without erroring.
+pub struct HipMultiGpuBalancer {
+    contexts: Vec<HipContext>,
+    balancer: MultiGpuBalancer,
+    peer_links: Vec<HipPeerLink>,
+}
+
+impl HipMultiGpuBalancer {
+    /// Discover every available AMD HIP GPU via [`HipContext::all_devices`], probe live free VRAM
+    /// via `hipMemGetInfo`, and probe directed peer-to-peer DMA access via `hipDeviceCanAccessPeer`.
+    pub fn discover() -> Self {
+        Self::from_contexts(HipContext::all_devices())
+    }
+
+    /// Construct a [`HipMultiGpuBalancer`] from an explicit list of live [`HipContext`] handles,
+    /// seeding each [`GpuDeviceSlot`] with live `hipMemGetInfo` headroom and probing pairwise
+    /// `hipDeviceCanAccessPeer` links.
+    pub fn from_contexts(contexts: Vec<HipContext>) -> Self {
+        let mut slots = Vec::with_capacity(contexts.len());
+        for ctx in &contexts {
+            let mut slot = GpuDeviceSlot::new(
+                ctx.device_id().max(0) as usize,
+                ctx.device_info(),
+                estimate_hip_throughput_weight(ctx.info()),
+            );
+            match ctx.mem_info() {
+                Ok((free, _total)) => {
+                    slot.free_vram_bytes = free;
+                    slot.healthy = true;
+                }
+                Err(HipError::Unavailable) => {
+                    // Runtime does not export `hipMemGetInfo`; retain static `total_global_mem`.
+                }
+                Err(_) => {
+                    slot.healthy = false;
+                }
+            }
+            slots.push(slot);
+        }
+
+        let mut peer_links = Vec::new();
+        for src in &contexts {
+            let src_id = src.device_id();
+            for dst in &contexts {
+                let dst_id = dst.device_id();
+                if src_id == dst_id {
+                    continue;
+                }
+                let can_access_peer = src.can_access_peer(dst_id).unwrap_or(false);
+                peer_links.push(HipPeerLink {
+                    src_device_id: src_id,
+                    dst_device_id: dst_id,
+                    can_access_peer,
+                });
+            }
+        }
+
+        Self {
+            contexts,
+            balancer: MultiGpuBalancer::new(slots),
+            peer_links,
+        }
+    }
+
+    /// Number of managed live HIP GPUs (`0` when HIP is disabled or unavailable).
+    #[inline]
+    pub fn len(&self) -> usize {
+        self.contexts.len()
+    }
+
+    /// Return `true` when no live HIP GPUs were discovered.
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.contexts.is_empty()
+    }
+
+    /// Borrow all managed live [`HipContext`] handles.
+    #[inline]
+    pub fn contexts(&self) -> &[HipContext] {
+        &self.contexts
+    }
+
+    /// Look up the live [`HipContext`] matching `device_id`.
+    #[inline]
+    pub fn context_for(&self, device_id: usize) -> Option<&HipContext> {
+        let ord = i32::try_from(device_id).ok()?;
+        self.contexts.iter().find(|c| c.device_id() == ord)
+    }
+
+    /// Borrow the underlying backend-neutral [`MultiGpuBalancer`].
+    #[inline]
+    pub fn balancer(&self) -> &MultiGpuBalancer {
+        &self.balancer
+    }
+
+    /// Mutably borrow the underlying backend-neutral [`MultiGpuBalancer`].
+    #[inline]
+    pub fn balancer_mut(&mut self) -> &mut MultiGpuBalancer {
+        &mut self.balancer
+    }
+
+    /// Consume this wrapper and return the populated [`MultiGpuBalancer`].
+    #[inline]
+    pub fn into_balancer(self) -> MultiGpuBalancer {
+        self.balancer
+    }
+
+    /// Borrow all probed directed `hipDeviceCanAccessPeer` links between distinct managed GPUs.
+    #[inline]
+    pub fn peer_links(&self) -> &[HipPeerLink] {
+        &self.peer_links
+    }
+
+    /// Return `true` if `src_device_id` can directly access `dst_device_id` via peer-to-peer DMA.
+    #[inline]
+    pub fn can_access_peer(&self, src_device_id: usize, dst_device_id: usize) -> bool {
+        let (Ok(src), Ok(dst)) = (i32::try_from(src_device_id), i32::try_from(dst_device_id))
+        else {
+            return false;
+        };
+        self.peer_links
+            .iter()
+            .find(|l| l.src_device_id == src && l.dst_device_id == dst)
+            .is_some_and(|l| l.can_access_peer)
+    }
+
+    /// Re-query live `hipMemGetInfo` on every managed GPU and refresh its tracked free VRAM and
+    /// health status inside [`MultiGpuBalancer`].
+    pub fn refresh_vram(&mut self) {
+        for ctx in &self.contexts {
+            let id = ctx.device_id().max(0) as usize;
+            match ctx.mem_info() {
+                Ok((free, _total)) => {
+                    self.balancer.update_free_vram(id, free);
+                    self.balancer.set_device_healthy(id, true);
+                }
+                Err(HipError::Unavailable) => {}
+                Err(_) => {
+                    self.balancer.set_device_healthy(id, false);
+                }
+            }
+        }
+    }
+
+    /// Select the highest-scoring eligible HIP `device_id` for `req` without modifying counters.
+    #[inline]
+    pub fn select_best_device(&self, req: &GpuDispatchRequest) -> Option<usize> {
+        self.balancer.select_best_device(req)
+    }
+
+    /// Acquire the best eligible HIP GPU for `req`, incrementing `in_flight_jobs` and deducting
+    /// `reserve_vram_bytes` from tracked free VRAM.
+    #[inline]
+    pub fn acquire_device(
+        &mut self,
+        req: &GpuDispatchRequest,
+        reserve_vram_bytes: u64,
+    ) -> Option<usize> {
+        self.balancer.acquire_device(req, reserve_vram_bytes)
+    }
+
+    /// Release one completed job on `device_id`, restoring `released_vram_bytes`.
+    #[inline]
+    pub fn release_device(&mut self, device_id: usize, released_vram_bytes: u64) {
+        self.balancer.release_device(device_id, released_vram_bytes);
+    }
+
+    /// Partition `total_units` proportionally across all eligible live HIP GPUs.
+    #[inline]
+    pub fn partition_work_units(
+        &self,
+        total_units: usize,
+        req: &GpuDispatchRequest,
+    ) -> Vec<(usize, usize)> {
+        self.balancer.partition_work_units(total_units, req)
+    }
+}
+
+impl std::fmt::Debug for HipMultiGpuBalancer {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("HipMultiGpuBalancer")
+            .field("device_count", &self.contexts.len())
+            .field("balancer", &self.balancer)
+            .field("peer_links", &self.peer_links)
+            .finish()
     }
 }
 
