@@ -66,7 +66,19 @@ impl ClusterCancelToken {
             .is_some_and(|s| s.cancelled.load(Ordering::Acquire))
     }
 
-    fn wait_cancelled_or_stop(&self, stop: &AtomicBool) {
+    #[inline]
+    pub(crate) fn is_cancellable(&self) -> bool {
+        self.inner.is_some()
+    }
+
+    pub(crate) fn wake_watchers(&self) {
+        if let Some(ref state) = self.inner {
+            let _g = state.lock.lock().unwrap_or_else(|e| e.into_inner());
+            state.cv.notify_all();
+        }
+    }
+
+    pub(crate) fn wait_cancelled_or_stop(&self, stop: &AtomicBool) {
         let Some(ref state) = self.inner else {
             return;
         };

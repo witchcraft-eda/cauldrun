@@ -1,23 +1,41 @@
-//! Domain-neutral, `#![forbid(unsafe_code)]` distributed task-offload transport,
-//! SHA-256 content-addressed artifact cache, out-of-band remote cancellation (`< 50 ms`),
-//! and fault-tolerant deterministic replay for `cauldrun`.
+//! Domain-neutral, `#![forbid(unsafe_code)]` local-first & distributed `SHA-256` CAS with
+//! client-side envelope encryption, pull-based peer worker pool for owned hardware, mDNS /
+//! 6-digit PIN pairing, fine-grained attested Trust-Zone policies, `< 50 ms` remote cancellation,
+//! and clean extension trait seams for commercial autoscalers (`Kubernetes`, `Slurm`, `LSF`).
 #![forbid(unsafe_code)]
 #![deny(missing_docs)]
 
 mod blob;
+mod cas;
 mod client;
+mod crypto;
+mod pairing;
+mod policy;
 mod protocol;
+mod pull;
 mod worker;
 
 pub use blob::{BlobDigest, BlobStore, BlobStoreStats};
+pub use cas::{BlobStoreBackend, LocalCas, TargetArtifactKey, host_target_triple};
 pub use client::{ClusterCancelToken, ClusterClient, ClusterJob, ClusterJobReport};
+pub use crypto::{
+    EncryptedEnvelope, EnvelopeKey, WrappedZoneKey, constant_time_eq, hkdf_sha256_expand,
+    hkdf_sha256_extract, hmac_sha256,
+};
+pub use pairing::{MDNS_SERVICE_TYPE, MdnsAnnouncement, PairingSession, validate_six_digit_pin};
+pub use policy::{
+    ArtifactPolicy, AttestedClaims, AttestedIdentity, DefaultPolicyEngine, LabelSelector,
+    NodeProvisioner, PolicyEngine, ProvisionRequest, ProvisionedNode, RetentionPolicy,
+    StaticPeerProvisioner, TrustRoot,
+};
 pub use protocol::{
     ChunkProgress, ChunkResult, ChunkSpec, JobLimits, MAX_FRAME_BYTES, WorkerCapabilities,
     deterministic_chunk_seed,
 };
+pub use pull::{PoliteWorkstationConfig, PullCoordinator, PullWorker};
 pub use worker::{ClusterWorker, RemoteChunkContext};
 
-/// Errors returned by the distributed cluster transport and content-addressed blob cache.
+/// Errors returned by the distributed cluster transport, CAS, pairing, and trust-zone policy engine.
 #[non_exhaustive]
 #[derive(Debug, thiserror::Error)]
 pub enum ClusterError {
@@ -39,6 +57,45 @@ pub enum ClusterError {
         expected: BlobDigest,
         /// Actual SHA-256 digest computed over received bytes.
         actual: BlobDigest,
+    },
+
+    /// Client-side envelope encryption MAC, key-wrap, or plaintext digest verification failed.
+    #[error("encrypted envelope authentication failed")]
+    EnvelopeAuthFailed,
+
+    /// Requested trust zone is not authorized to unwrap an encrypted blob's DEK.
+    #[error("trust zone `{zone}` is not authorized to unwrap encrypted envelope")]
+    UnauthorizedTrustZone {
+        /// Rejected trust-zone name.
+        zone: String,
+    },
+
+    /// Input artifact policies have an empty or contradictory intersection.
+    #[error("artifact trust-zone policy conflict: {message}")]
+    PolicyConflict {
+        /// Explanation of the conflicting constraints.
+        message: String,
+    },
+
+    /// No live attested worker satisfies the intersected trust-zone policy.
+    #[error("no eligible attested workers match job policy: {message}")]
+    NoEligibleWorkers {
+        /// Summary of unsatisfied policy requirements.
+        message: String,
+    },
+
+    /// 6-digit pairing PIN handshake failed (invalid PIN, expired, or replayed).
+    #[error("cluster pairing failed: {message}")]
+    PairingFailed {
+        /// Explanation of the pairing rejection.
+        message: String,
+    },
+
+    /// Peer's cryptographic [`AttestedIdentity`] signature failed verification or expired.
+    #[error("invalid peer attestation: {message}")]
+    InvalidAttestation {
+        /// Explanation of the attestation failure.
+        message: String,
     },
 
     /// No live worker nodes remain available to execute pending chunks.

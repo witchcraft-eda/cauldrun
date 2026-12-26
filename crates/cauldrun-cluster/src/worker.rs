@@ -28,6 +28,33 @@ pub struct RemoteChunkContext<'a> {
 }
 
 impl<'a> RemoteChunkContext<'a> {
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) const fn new(
+        job_id: u64,
+        generation: u64,
+        priority: JobPriority,
+        chunk_id: u64,
+        seed: u64,
+        max_memory_bytes: u64,
+        timeout: Duration,
+        blob_digests: &'a [BlobDigest],
+        blobs: &'a BlobStore,
+        cancel_flag: &'a AtomicBool,
+    ) -> Self {
+        Self {
+            job_id,
+            generation,
+            priority,
+            chunk_id,
+            seed,
+            max_memory_bytes,
+            timeout,
+            blob_digests,
+            blobs,
+            cancel_flag,
+        }
+    }
+
     /// Coordinator-assigned job identifier.
     #[inline]
     pub const fn job_id(&self) -> u64 {

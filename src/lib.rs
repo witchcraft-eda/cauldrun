@@ -189,9 +189,15 @@ pub use cauldrun_hip::{checked_f64_to_ds, ds_to_f64, f64_to_ds};
 
 #[cfg(feature = "cluster")]
 pub use cauldrun_cluster::{
-    BlobDigest, BlobStore, BlobStoreStats, ChunkProgress, ChunkResult, ChunkSpec,
-    ClusterCancelToken, ClusterClient, ClusterError, ClusterJob, ClusterJobReport, ClusterWorker,
-    JobLimits, MAX_FRAME_BYTES, RemoteChunkContext, WorkerCapabilities, deterministic_chunk_seed,
+    ArtifactPolicy, AttestedClaims, AttestedIdentity, BlobDigest, BlobStore, BlobStoreBackend,
+    BlobStoreStats, ChunkProgress, ChunkResult, ChunkSpec, ClusterCancelToken, ClusterClient,
+    ClusterError, ClusterJob, ClusterJobReport, ClusterWorker, DefaultPolicyEngine,
+    EncryptedEnvelope, EnvelopeKey, JobLimits, LabelSelector, LocalCas, MAX_FRAME_BYTES,
+    MDNS_SERVICE_TYPE, MdnsAnnouncement, NodeProvisioner, PairingSession, PolicyEngine,
+    PoliteWorkstationConfig, ProvisionRequest, ProvisionedNode, PullCoordinator, PullWorker,
+    RemoteChunkContext, RetentionPolicy, StaticPeerProvisioner, TargetArtifactKey, TrustRoot,
+    WorkerCapabilities, WrappedZoneKey, deterministic_chunk_seed, host_target_triple,
+    validate_six_digit_pin,
 };
 
 #[cfg(test)]

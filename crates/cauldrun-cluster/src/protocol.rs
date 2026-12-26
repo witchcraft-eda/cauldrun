@@ -2,23 +2,33 @@
 //! deterministic chunk seeds for [`crate::ClusterClient`] and [`crate::ClusterWorker`].
 #![forbid(unsafe_code)]
 
+use crate::policy::{AttestedClaims, AttestedIdentity};
 use crate::{BlobDigest, ClusterError};
 use cauldrun_core::JobPriority;
+use std::collections::BTreeMap;
 use std::io::{Read, Write};
 use std::time::Duration;
 
 /// Maximum wire frame payload size (`128 MiB`) accepted to prevent memory-exhaustion attacks.
 pub const MAX_FRAME_BYTES: usize = 128 * 1024 * 1024;
 
-/// Static hardware capabilities advertised by a remote [`crate::ClusterWorker`] during handshake.
+/// Static hardware capabilities advertised by a remote worker during handshake.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct WorkerCapabilities {
     /// Human-readable identifier for this worker node.
     pub hostname: String,
+    /// Target OS identifier (`"macos"`, `"linux"`, `"windows"`).
+    pub os: String,
+    /// Target CPU architecture (`"aarch64"`, `"x86_64"`).
+    pub arch: String,
     /// Available logical/physical CPU cores on this worker.
     pub cpu_cores: u32,
     /// Total or budget-allocated RAM on this worker in bytes.
     pub ram_bytes: u64,
+    /// Primary compute GPU VRAM / working-set bytes (`0` if CPU-only).
+    pub vram_bytes: u64,
+    /// Relative scheduling cost tier (`0` = owned local/LAN free hardware, higher = cloud/burst).
+    pub cost_tier: u8,
     /// Whether Apple Metal compute is available on this worker.
     pub has_metal: bool,
     /// Whether AMD HIP/ROCm compute is available on this worker.
@@ -39,8 +49,12 @@ impl WorkerCapabilities {
 
         Self {
             hostname: hostname.into(),
+            os: std::env::consts::OS.to_owned(),
+            arch: std::env::consts::ARCH.to_owned(),
             cpu_cores,
             ram_bytes: 0,
+            vram_bytes: 0,
+            cost_tier: 0,
             has_metal: cfg!(target_vendor = "apple"),
             has_hip: false,
             has_sme2: false,
@@ -189,6 +203,14 @@ pub(crate) enum WireMessage {
         message: String,
     },
     Shutdown,
+    RegisterPullWorker {
+        identity: AttestedIdentity,
+        capabilities: WorkerCapabilities,
+    },
+    RegisterAck {
+        accepted: bool,
+        message: String,
+    },
 }
 
 const TAG_HELLO: u8 = 1;
@@ -202,6 +224,8 @@ const TAG_CANCEL_JOB: u8 = 8;
 const TAG_CHUNK_COMPLETED: u8 = 9;
 const TAG_CHUNK_FAILED: u8 = 10;
 const TAG_SHUTDOWN: u8 = 11;
+const TAG_REGISTER_PULL: u8 = 12;
+const TAG_REGISTER_ACK: u8 = 13;
 
 pub(crate) fn encode_message(msg: &WireMessage) -> Result<Vec<u8>, ClusterError> {
     let mut buf = Vec::with_capacity(64);
@@ -210,18 +234,7 @@ pub(crate) fn encode_message(msg: &WireMessage) -> Result<Vec<u8>, ClusterError>
         WireMessage::Hello => buf.push(TAG_HELLO),
         WireMessage::HelloAck(caps) => {
             buf.push(TAG_HELLO_ACK);
-            write_str(&mut buf, &caps.hostname)?;
-            buf.extend_from_slice(&caps.cpu_cores.to_le_bytes());
-            buf.extend_from_slice(&caps.ram_bytes.to_le_bytes());
-            let flags = u8::from(caps.has_metal)
-                | (u8::from(caps.has_hip) << 1)
-                | (u8::from(caps.has_sme2) << 2)
-                | (u8::from(caps.has_avx512) << 3);
-            buf.push(flags);
-            write_u32_len(&mut buf, caps.labels.len())?;
-            for label in &caps.labels {
-                write_str(&mut buf, label)?;
-            }
+            write_capabilities(&mut buf, caps)?;
         }
         WireMessage::CheckBlobs { digests } => {
             buf.push(TAG_CHECK_BLOBS);
@@ -293,6 +306,27 @@ pub(crate) fn encode_message(msg: &WireMessage) -> Result<Vec<u8>, ClusterError>
             write_str(&mut buf, message)?;
         }
         WireMessage::Shutdown => buf.push(TAG_SHUTDOWN),
+        WireMessage::RegisterPullWorker {
+            identity,
+            capabilities,
+        } => {
+            buf.push(TAG_REGISTER_PULL);
+            write_str(&mut buf, &identity.claims.node_id)?;
+            buf.extend_from_slice(&identity.claims.issued_at_s.to_le_bytes());
+            buf.extend_from_slice(&identity.claims.expires_at_s.to_le_bytes());
+            write_u32_len(&mut buf, identity.claims.labels.len())?;
+            for (k, v) in &identity.claims.labels {
+                write_str(&mut buf, k)?;
+                write_str(&mut buf, v)?;
+            }
+            buf.extend_from_slice(&identity.signature);
+            write_capabilities(&mut buf, capabilities)?;
+        }
+        WireMessage::RegisterAck { accepted, message } => {
+            buf.push(TAG_REGISTER_ACK);
+            buf.push(u8::from(*accepted));
+            write_str(&mut buf, message)?;
+        }
     }
 
     if buf.len() > MAX_FRAME_BYTES {
@@ -310,27 +344,7 @@ pub(crate) fn decode_message(bytes: &[u8]) -> Result<WireMessage, ClusterError> 
 
     let msg = match tag {
         TAG_HELLO => WireMessage::Hello,
-        TAG_HELLO_ACK => {
-            let hostname = cur.read_string()?;
-            let cpu_cores = cur.read_u32()?;
-            let ram_bytes = cur.read_u64()?;
-            let flags = cur.read_u8()?;
-            let label_count = cur.read_u32()? as usize;
-            let mut labels = Vec::with_capacity(label_count.min(1024));
-            for _ in 0..label_count {
-                labels.push(cur.read_string()?);
-            }
-            WireMessage::HelloAck(WorkerCapabilities {
-                hostname,
-                cpu_cores,
-                ram_bytes,
-                has_metal: (flags & 1) != 0,
-                has_hip: (flags & 2) != 0,
-                has_sme2: (flags & 4) != 0,
-                has_avx512: (flags & 8) != 0,
-                labels,
-            })
-        }
+        TAG_HELLO_ACK => WireMessage::HelloAck(read_capabilities(&mut cur)?),
         TAG_CHECK_BLOBS => WireMessage::CheckBlobs {
             digests: cur.read_digests()?,
         },
@@ -392,6 +406,38 @@ pub(crate) fn decode_message(bytes: &[u8]) -> Result<WireMessage, ClusterError> 
             message: cur.read_string()?,
         },
         TAG_SHUTDOWN => WireMessage::Shutdown,
+        TAG_REGISTER_PULL => {
+            let node_id = cur.read_string()?;
+            let issued_at_s = cur.read_u64()?;
+            let expires_at_s = cur.read_u64()?;
+            let label_count = cur.read_u32()? as usize;
+            let mut labels = BTreeMap::new();
+            for _ in 0..label_count.min(1024) {
+                let k = cur.read_string()?;
+                let v = cur.read_string()?;
+                labels.insert(k, v);
+            }
+            let sig_slice = cur.take(32)?;
+            let mut signature = [0u8; 32];
+            signature.copy_from_slice(sig_slice);
+            let capabilities = read_capabilities(&mut cur)?;
+            WireMessage::RegisterPullWorker {
+                identity: AttestedIdentity {
+                    claims: AttestedClaims {
+                        node_id,
+                        labels,
+                        issued_at_s,
+                        expires_at_s,
+                    },
+                    signature,
+                },
+                capabilities,
+            }
+        }
+        TAG_REGISTER_ACK => WireMessage::RegisterAck {
+            accepted: cur.read_u8()? != 0,
+            message: cur.read_string()?,
+        },
         other => {
             return Err(ClusterError::Protocol {
                 message: format!("unknown wire frame tag {other}"),
@@ -460,6 +506,57 @@ fn write_digests(buf: &mut Vec<u8>, digests: &[BlobDigest]) -> Result<(), Cluste
         buf.extend_from_slice(digest.as_bytes());
     }
     Ok(())
+}
+
+fn write_capabilities(buf: &mut Vec<u8>, caps: &WorkerCapabilities) -> Result<(), ClusterError> {
+    write_str(buf, &caps.hostname)?;
+    write_str(buf, &caps.os)?;
+    write_str(buf, &caps.arch)?;
+    buf.extend_from_slice(&caps.cpu_cores.to_le_bytes());
+    buf.extend_from_slice(&caps.ram_bytes.to_le_bytes());
+    buf.extend_from_slice(&caps.vram_bytes.to_le_bytes());
+    buf.push(caps.cost_tier);
+    let flags = u8::from(caps.has_metal)
+        | (u8::from(caps.has_hip) << 1)
+        | (u8::from(caps.has_sme2) << 2)
+        | (u8::from(caps.has_avx512) << 3);
+    buf.push(flags);
+    write_u32_len(buf, caps.labels.len())?;
+    for label in &caps.labels {
+        write_str(buf, label)?;
+    }
+    Ok(())
+}
+
+fn read_capabilities(cur: &mut Cursor<'_>) -> Result<WorkerCapabilities, ClusterError> {
+    let hostname = cur.read_string()?;
+    let os = cur.read_string()?;
+    let arch = cur.read_string()?;
+    let cpu_cores = cur.read_u32()?;
+    let ram_bytes = cur.read_u64()?;
+    let vram_bytes = cur.read_u64()?;
+    let cost_tier = cur.read_u8()?;
+    let flags = cur.read_u8()?;
+    let label_count = cur.read_u32()? as usize;
+    let mut labels = Vec::with_capacity(label_count.min(1024));
+    for _ in 0..label_count {
+        labels.push(cur.read_string()?);
+    }
+
+    Ok(WorkerCapabilities {
+        hostname,
+        os,
+        arch,
+        cpu_cores,
+        ram_bytes,
+        vram_bytes,
+        cost_tier,
+        has_metal: (flags & 1) != 0,
+        has_hip: (flags & 2) != 0,
+        has_sme2: (flags & 4) != 0,
+        has_avx512: (flags & 8) != 0,
+        labels,
+    })
 }
 
 struct Cursor<'a> {

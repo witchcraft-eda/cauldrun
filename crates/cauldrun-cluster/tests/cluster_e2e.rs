@@ -252,14 +252,21 @@ fn worker_drop_retries_cleanly_and_produces_bit_identical_deterministic_reductio
                 let mut tmp = vec![0u8; len];
                 let _ = stream.read_exact(&mut tmp);
 
-                // Minimal HelloAck frame for "flaky-dropper":
-                // tag=2, hostname="flaky", cpu_cores=2, ram=0, flags=0, labels=0.
+                // Minimal HelloAck frame for "flaky":
+                // tag=2, hostname="flaky", os="linux", arch="x86_64", cpu_cores=2,
+                // ram=0, vram=0, cost_tier=0, flags=0, labels=0.
                 let mut body = Vec::new();
                 body.push(2u8);
                 body.extend_from_slice(&5u32.to_le_bytes());
                 body.extend_from_slice(b"flaky");
+                body.extend_from_slice(&5u32.to_le_bytes());
+                body.extend_from_slice(b"linux");
+                body.extend_from_slice(&6u32.to_le_bytes());
+                body.extend_from_slice(b"x86_64");
                 body.extend_from_slice(&2u32.to_le_bytes());
                 body.extend_from_slice(&0u64.to_le_bytes());
+                body.extend_from_slice(&0u64.to_le_bytes());
+                body.push(0u8);
                 body.push(0u8);
                 body.extend_from_slice(&0u32.to_le_bytes());
                 let frame_len = (body.len() as u32).to_le_bytes();

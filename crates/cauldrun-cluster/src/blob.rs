@@ -432,6 +432,28 @@ impl BlobStore {
         Some(Arc::clone(entry))
     }
 
+    /// Remove `digest` from in-memory and optional on-disk cache, returning `true` if removed.
+    pub fn remove(&self, digest: &BlobDigest) -> bool {
+        let mem_removed = {
+            let mut guard = self.entries.write().unwrap_or_else(|e| e.into_inner());
+            guard.remove(digest).is_some()
+        };
+
+        let disk_removed = if let Some(ref dir) = self.disk_dir {
+            fs::remove_file(blob_file_path(dir, *digest)).is_ok()
+        } else {
+            false
+        };
+
+        mem_removed || disk_removed
+    }
+
+    /// Clear all cached in-memory entries (used to wipe RAM-only ephemeral stores on job end).
+    pub fn clear(&self) {
+        let mut guard = self.entries.write().unwrap_or_else(|e| e.into_inner());
+        guard.clear();
+    }
+
     /// Snapshot current blob count, memory usage, transfer count, and deduplication hits.
     pub fn stats(&self) -> BlobStoreStats {
         let guard = self.entries.read().unwrap_or_else(|e| e.into_inner());
