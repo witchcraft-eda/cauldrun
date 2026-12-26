@@ -202,6 +202,8 @@ fn ds_float2_real_math_matches_rust_f64_within_1e13() {
             d_out1.copy_to_host(&mut h_out1).expect("read out1");
         }
 
+        let mut max_rel_op = 0.0_f64;
+        let mut max_rel_cos = 0.0_f64;
         for i in 0..n {
             let xa = ds_to_f64(h_a[i]);
             let xb = ds_to_f64(h_b[i]);
@@ -227,6 +229,7 @@ fn ds_float2_real_math_matches_rust_f64_within_1e13() {
                 want.abs().max(1e-30)
             };
             let rel = (got - want).abs() / denom;
+            max_rel_op = max_rel_op.max(rel);
             assert!(
                 rel < 1e-13,
                 "{name}[{i}] (a={xa:.15e}): got={got:.15e} want={want:.15e} err={rel:.3e}"
@@ -235,11 +238,19 @@ fn ds_float2_real_math_matches_rust_f64_within_1e13() {
                 let got_c = ds_to_f64(h_out1[i]);
                 let want_c = xa.cos();
                 let err_c = (got_c - want_c).abs();
+                max_rel_cos = max_rel_cos.max(err_c);
                 assert!(
                     err_c < 1e-13,
                     "ds_sincos.cos[{i}] (a={xa:.15e}): got={got_c:.15e} want={want_c:.15e} err={err_c:.3e}"
                 );
             }
+        }
+        if op == 11 {
+            eprintln!(
+                "[ds_real] {name:<10}: max_sin_err={max_rel_op:.3e}, max_cos_err={max_rel_cos:.3e}"
+            );
+        } else {
+            eprintln!("[ds_real] {name:<10}: max_rel_err={max_rel_op:.3e}");
         }
     }
 }
@@ -303,6 +314,7 @@ fn ds_float2_complex_math_matches_rust_f64_within_1e13() {
             .expect("dispatch ds_complex_eval_test");
         d_out.copy_to_host(&mut h_out).expect("read out");
 
+        let mut max_rel_op = 0.0_f64;
         for i in 0..n {
             let (ar, ai) = dsc_to_c64(h_a[i]);
             let (br, bi) = dsc_to_c64(h_b[i]);
@@ -332,11 +344,13 @@ fn ds_float2_complex_math_matches_rust_f64_within_1e13() {
 
             let mag = wr.hypot(wi).max(if op == 7 { 1.0 } else { 1e-30 });
             let err = (gr - wr).hypot(gi - wi) / mag;
+            max_rel_op = max_rel_op.max(err);
             assert!(
                 err < 1e-13,
                 "{name}[{i}]: got=({gr:.15e}, {gi:.15e}) want=({wr:.15e}, {wi:.15e}) rel={err:.3e}"
             );
         }
+        eprintln!("[ds_cplx] {name:<10}: max_rel_err={max_rel_op:.3e}");
     }
 }
 
