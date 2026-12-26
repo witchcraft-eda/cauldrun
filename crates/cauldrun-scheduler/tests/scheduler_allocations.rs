@@ -1,8 +1,8 @@
 //! Verify zero heap allocations inside steady-state `WorkScheduler::par_for_each_indexed`
 //! with persistent per-worker 128-byte-aligned `MemStack` arenas.
 use cauldrun_scheduler::{
-    HardwareTopology, JobPriority, LANE_ALIGN, PerfLevel, PerfTierKind, SchedulerPolicy, StackReq,
-    WorkScheduler,
+    HardwareArbiter, HardwareTopology, JobPriority, LANE_ALIGN, PerfLevel, PerfTierKind,
+    SchedulerPolicy, Sme2Governor, StackReq, WorkScheduler,
 };
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst};
@@ -69,10 +69,20 @@ fn work_scheduler_steady_state_par_for_each_is_zero_allocation() {
     let scheduler = WorkScheduler::with_policy(policy);
     scheduler.prewarm_driver_arena(StackReq::new_aligned::<f64>(64, LANE_ALIGN));
 
-    // Warm up workers once before tracking allocations.
+    // Warm up workers and global arbiter/governor singletons once before tracking allocations.
     scheduler.par_for_each_indexed(16, JobPriority::Interactive, |_, ctx| {
         let _ = ctx.stack.make_aligned_uninit::<f64>(64, LANE_ALIGN);
     });
+    let gov = Sme2Governor::with_limit(3);
+    let _warm_p = gov.try_acquire().unwrap();
+    drop(_warm_p);
+    let arb = HardwareArbiter::global();
+    let _ = arb.is_interactive_lease_active();
+    let global_gov = Sme2Governor::global();
+    let _warm_gp = global_gov
+        .try_acquire_for(JobPriority::Interactive)
+        .unwrap();
+    drop(_warm_gp);
 
     let total = AtomicUsize::new(0);
     ALLOCATIONS.store(0, SeqCst);
@@ -115,6 +125,21 @@ fn work_scheduler_steady_state_par_for_each_is_zero_allocation() {
             a + b + scratch_items.iter().sum::<usize>() + auto_items.iter().sum::<usize>(),
             SeqCst,
         );
+    }
+
+    // Verify Sme2Governor & HardwareArbiter steady-state hot paths perform zero allocations.
+    for _ in 0..64 {
+        let p = gov.try_acquire().unwrap();
+        let p_re = gov.try_acquire().unwrap();
+        drop(p_re);
+        drop(p);
+
+        let gp = global_gov.try_acquire_for(JobPriority::Batch).unwrap();
+        drop(gp);
+
+        let _ = arb.is_interactive_lease_active();
+        let _ = arb.mode();
+        let _ = arb.reserved_super_lanes();
     }
     TRACK.store(false, SeqCst);
 

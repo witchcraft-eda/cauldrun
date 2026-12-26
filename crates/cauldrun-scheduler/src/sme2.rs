@@ -267,7 +267,7 @@ impl Sme2Governor {
             });
         }
 
-        let mut cur = self.available.load(Ordering::SeqCst);
+        let mut cur = self.available.load(Ordering::Acquire);
         loop {
             if cur <= reserved {
                 return None;
@@ -276,7 +276,7 @@ impl Sme2Governor {
                 cur,
                 cur - 1,
                 Ordering::AcqRel,
-                Ordering::SeqCst,
+                Ordering::Relaxed,
             ) {
                 Ok(_) => {
                     self.sme2_acquired.fetch_add(1, Ordering::Relaxed);

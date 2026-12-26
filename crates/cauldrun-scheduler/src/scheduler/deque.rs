@@ -500,24 +500,22 @@ impl JobSlot {
         let has_private_home = lane_id < range_len && (is_driver || lane_id > 0);
         if has_private_home {
             let home = &self.lane_ranges[lane_id];
+            let mut packed = home.load(Ordering::Acquire);
             loop {
-                let packed = home.load(Ordering::Acquire);
                 let (cur, end) = unpack_range(packed);
                 if cur >= end {
                     break;
                 }
 
                 let take_end = cur.saturating_add(grain_u32).min(end);
-                if home
-                    .compare_exchange_weak(
-                        packed,
-                        pack_range(take_end, end),
-                        Ordering::AcqRel,
-                        Ordering::Acquire,
-                    )
-                    .is_ok()
-                {
-                    return Some((cur as usize, take_end as usize));
+                match home.compare_exchange_weak(
+                    packed,
+                    pack_range(take_end, end),
+                    Ordering::AcqRel,
+                    Ordering::Relaxed,
+                ) {
+                    Ok(_) => return Some((cur as usize, take_end as usize)),
+                    Err(actual) => packed = actual,
                 }
             }
         }
@@ -847,8 +845,8 @@ impl JobSlot {
         let mut total_executed = 0usize;
 
         let mut run_drain_loop = || {
-            loop {
-                let outcome = catch_unwind(AssertUnwindSafe(|| {
+            let outcome = catch_unwind(AssertUnwindSafe(|| {
+                loop {
                     let mut ctx = TaskContext {
                         stack: MemStack::new(arena),
                         lane_id: effective_lane_id,
@@ -862,50 +860,49 @@ impl JobSlot {
                     // until `in_flight == 0`.
                     unsafe { func(arg, start, end, &mut ctx) };
 
-                    chunk_t0.map_or(0, |t0| t0.elapsed().as_nanos().min(u64::MAX as u128) as u64)
-                }));
+                    total_executed += end - start;
 
-                total_executed += end - start;
-
-                match outcome {
-                    Ok(chunk_ns) => {
-                        if let Some(acc) = measure_ns.as_deref_mut() {
-                            *acc = acc.saturating_add(chunk_ns);
-                        }
+                    if let Some(t0) = chunk_t0
+                        && let Some(acc) = measure_ns.as_deref_mut()
+                    {
+                        let chunk_ns = t0.elapsed().as_nanos().min(u64::MAX as u128) as u64;
+                        *acc = acc.saturating_add(chunk_ns);
                     }
-                    Err(err) => {
-                        self.stop.store(true, Ordering::Release);
-                        let mut guard = self
-                            .panic_payload
-                            .lock()
-                            .unwrap_or_else(|poisoned| poisoned.into_inner());
-                        if guard.is_none() {
-                            *guard = Some(err);
-                            self.has_panic.store(true, Ordering::Release);
-                        }
+
+                    if single_chunk_only || self.stop.load(Ordering::Acquire) {
                         break;
                     }
-                }
 
-                if single_chunk_only || self.stop.load(Ordering::Acquire) {
-                    break;
-                }
+                    if cancel.is_cancelled() {
+                        self.was_cancelled.store(true, Ordering::Release);
+                        self.stop.store(true, Ordering::Release);
+                        break;
+                    }
 
-                if cancel.is_cancelled() {
-                    self.was_cancelled.store(true, Ordering::Release);
-                    self.stop.store(true, Ordering::Release);
-                    break;
-                }
+                    if check_interactive_preempt
+                        && core.interactive_mask.load(Ordering::Acquire) != 0
+                    {
+                        break;
+                    }
 
-                if check_interactive_preempt && core.interactive_mask.load(Ordering::Acquire) != 0 {
-                    break;
+                    let Some((next_start, next_end)) = claim_next() else {
+                        break;
+                    };
+                    start = next_start;
+                    end = next_end;
                 }
+            }));
 
-                let Some((next_start, next_end)) = claim_next() else {
-                    break;
-                };
-                start = next_start;
-                end = next_end;
+            if let Err(err) = outcome {
+                self.stop.store(true, Ordering::Release);
+                let mut guard = self
+                    .panic_payload
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                if guard.is_none() {
+                    *guard = Some(err);
+                    self.has_panic.store(true, Ordering::Release);
+                }
             }
         };
 

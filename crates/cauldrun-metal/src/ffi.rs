@@ -18,6 +18,7 @@ mod apple {
     use super::super::{MetalDispatchSpec, MetalError, MtlSize};
     use std::ffi::{CStr, CString, c_char, c_int, c_void};
     use std::path::Path;
+    use std::sync::OnceLock;
     use std::sync::atomic::{AtomicU64, Ordering};
     use std::time::Instant;
 
@@ -111,6 +112,76 @@ mod apple {
         }
     }
 
+    /// Cached Objective-C selectors for hot Metal dispatch and ICB replay paths,
+    /// avoiding repeated `sel_registerName` hash lookups on every command buffer.
+    struct HotSelectors {
+        cmd_buf_unretained: Sel,
+        cmd_buf_retained: Sel,
+        compute_encoder: Sel,
+        blit_encoder: Sel,
+        use_resources: Sel,
+        exec_icb: Sel,
+        optimize_icb: Sel,
+        end_encoding: Sel,
+        commit: Sel,
+        wait_until_completed: Sel,
+        status: Sel,
+        error: Sel,
+        retain: Sel,
+        release: Sel,
+        gpu_start_time: Sel,
+        gpu_end_time: Sel,
+        set_pso: Sel,
+        set_buf: Sel,
+        set_bytes: Sel,
+        set_tgmem: Sel,
+        barrier: Sel,
+        disp_threads: Sel,
+        disp_groups: Sel,
+    }
+
+    // SAFETY: Objective-C `SEL` pointers are immutable process-wide interned pointers.
+    unsafe impl Send for HotSelectors {}
+    unsafe impl Sync for HotSelectors {}
+
+    static HOT_SEL: OnceLock<HotSelectors> = OnceLock::new();
+
+    #[inline]
+    fn hot_sel() -> &'static HotSelectors {
+        HOT_SEL.get_or_init(|| {
+            // SAFETY: Every literal is a static NUL-terminated ASCII selector name.
+            unsafe {
+                HotSelectors {
+                    cmd_buf_unretained: sel(b"commandBufferWithUnretainedReferences\0"),
+                    cmd_buf_retained: sel(b"commandBuffer\0"),
+                    compute_encoder: sel(b"computeCommandEncoder\0"),
+                    blit_encoder: sel(b"blitCommandEncoder\0"),
+                    use_resources: sel(b"useResources:count:usage:\0"),
+                    exec_icb: sel(b"executeCommandsInBuffer:withRange:\0"),
+                    optimize_icb: sel(b"optimizeIndirectCommandBuffer:withRange:\0"),
+                    end_encoding: sel(b"endEncoding\0"),
+                    commit: sel(b"commit\0"),
+                    wait_until_completed: sel(b"waitUntilCompleted\0"),
+                    status: sel(b"status\0"),
+                    error: sel(b"error\0"),
+                    retain: sel(b"retain\0"),
+                    release: sel(b"release\0"),
+                    gpu_start_time: sel(b"GPUStartTime\0"),
+                    gpu_end_time: sel(b"GPUEndTime\0"),
+                    set_pso: sel(b"setComputePipelineState:\0"),
+                    set_buf: sel(b"setBuffer:offset:atIndex:\0"),
+                    set_bytes: sel(b"setBytes:length:atIndex:\0"),
+                    set_tgmem: sel(b"setThreadgroupMemoryLength:atIndex:\0"),
+                    barrier: sel(b"memoryBarrierWithScope:\0"),
+                    disp_threads: sel(b"dispatchThreads:threadsPerThreadgroup:\0"),
+                    disp_groups: sel(b"dispatchThreadgroups:threadsPerThreadgroup:\0"),
+                }
+            }
+        })
+    }
+
+    static SUPPORTS_GPU_TIMESTAMPS: OnceLock<bool> = OnceLock::new();
+
     #[inline]
     unsafe fn sel(name: &[u8]) -> Sel {
         debug_assert!(name.last() == Some(&0));
@@ -187,7 +258,7 @@ mod apple {
     unsafe fn objc_release(obj: Id) {
         if !obj.is_null() {
             // SAFETY: Releases one retained Objective-C reference on a non-null object.
-            unsafe { msg_void(obj, sel(b"release\0")) };
+            unsafe { msg_void(obj, hot_sel().release) };
         }
     }
 
@@ -323,15 +394,20 @@ mod apple {
     /// `MTLCommandBuffer`, falling back to `(0.0, 0.0)` if unavailable.
     #[inline]
     unsafe fn query_gpu_timestamps(cmd: Id) -> (f64, f64) {
-        // SAFETY: Checks optional selectors before calling `GPUStartTime` / `GPUEndTime`.
-        unsafe {
-            let sel_start = sel(b"GPUStartTime\0");
-            let sel_end = sel(b"GPUEndTime\0");
-            if responds_to_selector(cmd, sel_start) && responds_to_selector(cmd, sel_end) {
-                (msg_f64(cmd, sel_start), msg_f64(cmd, sel_end))
-            } else {
-                (0.0, 0.0)
+        let s = hot_sel();
+        let supported = *SUPPORTS_GPU_TIMESTAMPS.get_or_init(|| {
+            // SAFETY: Probes optional timestamp selectors once per process.
+            unsafe {
+                responds_to_selector(cmd, s.gpu_start_time)
+                    && responds_to_selector(cmd, s.gpu_end_time)
             }
+        });
+
+        if supported {
+            // SAFETY: Verified `GPUStartTime` and `GPUEndTime` selectors above.
+            unsafe { (msg_f64(cmd, s.gpu_start_time), msg_f64(cmd, s.gpu_end_time)) }
+        } else {
+            (0.0, 0.0)
         }
     }
 
@@ -344,14 +420,13 @@ mod apple {
             fn drop(&mut self) {
                 // SAFETY: `self.0` was committed; waiting even on unwind keeps borrowed buffers
                 // valid until GPU completion.
-                unsafe { msg_void(self.0, sel(b"waitUntilCompleted\0")) };
+                unsafe { msg_void(self.0, hot_sel().wait_until_completed) };
             }
         }
 
         let _wait = WaitOnDrop(cmd);
         if cauldrun_core::accelerator::device_scheduler().in_parallel_scope() {
-            // SAFETY: Queries `-[MTLCommandBuffer status]` (`NSUInteger`).
-            let sel_status = unsafe { sel(b"status\0") };
+            let sel_status = hot_sel().status;
             while unsafe { msg_usize(cmd, sel_status) } < MTL_COMMAND_BUFFER_STATUS_COMPLETED {
                 if !cauldrun_core::accelerator::device_scheduler().try_yield() {
                     break;
@@ -371,6 +446,7 @@ mod apple {
     ) -> Result<(), MetalError> {
         // SAFETY: Look up `MTLComputeCommandEncoder` selectors and transmute `objc_msgSend`
         // to each exact non-variadic Objective-C method signature.
+        let s = hot_sel();
         let (
             sel_enc,
             sel_set_pso,
@@ -402,15 +478,15 @@ mod apple {
                 std::mem::transmute(objc_msgSend as *const ());
 
             (
-                sel(b"computeCommandEncoder\0"),
-                sel(b"setComputePipelineState:\0"),
-                sel(b"setBuffer:offset:atIndex:\0"),
-                sel(b"setBytes:length:atIndex:\0"),
-                sel(b"setThreadgroupMemoryLength:atIndex:\0"),
-                sel(b"memoryBarrierWithScope:\0"),
-                sel(b"dispatchThreads:threadsPerThreadgroup:\0"),
-                sel(b"dispatchThreadgroups:threadsPerThreadgroup:\0"),
-                sel(b"endEncoding\0"),
+                s.compute_encoder,
+                s.set_pso,
+                s.set_buf,
+                s.set_bytes,
+                s.set_tgmem,
+                s.barrier,
+                s.disp_threads,
+                s.disp_groups,
+                s.end_encoding,
                 fn_set_pso,
                 fn_set_buf,
                 fn_set_bytes,
@@ -1610,11 +1686,85 @@ mod apple {
                 }
             }
 
+            // One-time GPU-side optimization of the pre-encoded ICB so subsequent replays
+            // avoid per-commit driver translation stalls on Apple GPUs.
+            unsafe {
+                let s = hot_sel();
+                let opt_cmd = msg_id(self.queue, s.cmd_buf_unretained);
+                if !opt_cmd.is_null() {
+                    let blit = msg_id(opt_cmd, s.blit_encoder);
+                    if !blit.is_null() && responds_to_selector(blit, s.optimize_icb) {
+                        let fn_opt: unsafe extern "C" fn(Id, Sel, Id, NsRange) =
+                            std::mem::transmute(objc_msgSend as *const ());
+                        fn_opt(
+                            blit,
+                            s.optimize_icb,
+                            icb.as_raw(),
+                            NsRange {
+                                location: 0,
+                                length: passes.len(),
+                            },
+                        );
+                        msg_void(blit, s.end_encoding);
+                        msg_void(opt_cmd, s.commit);
+                        msg_void(opt_cmd, s.wait_until_completed);
+                    } else if !blit.is_null() {
+                        msg_void(blit, s.end_encoding);
+                    }
+                }
+            }
+
             Some(RawIndirectGraph {
                 icb: icb.into_raw(),
                 command_count: passes.len(),
                 used_buffers,
             })
+        }
+
+        #[inline]
+        unsafe fn encode_indirect_graph_into_cmd(
+            cmd: Id,
+            graph: &RawIndirectGraph,
+        ) -> Result<(), MetalError> {
+            let s = hot_sel();
+            // SAFETY: Allocates compute encoder within caller's autorelease pool.
+            let enc = unsafe { msg_id(cmd, s.compute_encoder) };
+            if enc.is_null() {
+                return Err(MetalError::ExecutionFailed {
+                    message: "failed to create MTLComputeCommandEncoder for indirect graph".into(),
+                });
+            }
+
+            // SAFETY: Declares residency/hazard usage for all referenced buffers in a single
+            // batched `useResources:count:usage:` call, then replays the entire pre-encoded ICB.
+            unsafe {
+                if !graph.used_buffers.is_empty() {
+                    let fn_use_res_batch: unsafe extern "C" fn(Id, Sel, *const Id, usize, usize) =
+                        std::mem::transmute(objc_msgSend as *const ());
+                    fn_use_res_batch(
+                        enc,
+                        s.use_resources,
+                        graph.used_buffers.as_ptr(),
+                        graph.used_buffers.len(),
+                        MTL_RESOURCE_USAGE_READ_WRITE,
+                    );
+                }
+
+                let fn_exec_icb: unsafe extern "C" fn(Id, Sel, Id, NsRange) =
+                    std::mem::transmute(objc_msgSend as *const ());
+                fn_exec_icb(
+                    enc,
+                    s.exec_icb,
+                    graph.icb,
+                    NsRange {
+                        location: 0,
+                        length: graph.command_count,
+                    },
+                );
+                msg_void(enc, s.end_encoding);
+            }
+
+            Ok(())
         }
 
         /// Replay a pre-encoded [`RawIndirectGraph`] in one `executeCommandsInBuffer:withRange:`
@@ -1628,55 +1778,30 @@ mod apple {
             graph: &RawIndirectGraph,
         ) -> Result<RawTiming, MetalError> {
             let _pool = AutoreleasePool::push();
+            let s = hot_sel();
             let t0 = Instant::now();
 
-            // SAFETY: Allocates an autoreleased command buffer and compute encoder within `_pool`.
-            let cmd =
-                unsafe { msg_id(self.queue, sel(b"commandBufferWithUnretainedReferences\0")) };
+            // SAFETY: Allocates an autoreleased command buffer within `_pool`.
+            let cmd = unsafe { msg_id(self.queue, s.cmd_buf_unretained) };
             if cmd.is_null() {
                 return Err(MetalError::ExecutionFailed {
                     message: "failed to allocate MTLCommandBuffer for indirect graph".into(),
                 });
             }
 
-            let enc = unsafe { msg_id(cmd, sel(b"computeCommandEncoder\0")) };
-            if enc.is_null() {
-                return Err(MetalError::ExecutionFailed {
-                    message: "failed to create MTLComputeCommandEncoder for indirect graph".into(),
-                });
-            }
+            // SAFETY: Caller guarantees resource lifetimes for the duration of execution.
+            unsafe { Self::encode_indirect_graph_into_cmd(cmd, graph)? };
 
-            // SAFETY: Declares residency/hazard usage for every referenced buffer, then replays
-            // the entire pre-encoded ICB range in one command.
-            unsafe {
-                let fn_use_res: unsafe extern "C" fn(Id, Sel, Id, usize) =
-                    std::mem::transmute(objc_msgSend as *const ());
-                let fn_exec_icb: unsafe extern "C" fn(Id, Sel, Id, NsRange) =
-                    std::mem::transmute(objc_msgSend as *const ());
-
-                let sel_use_res = sel(b"useResource:usage:\0");
-                for &buf_id in &graph.used_buffers {
-                    fn_use_res(enc, sel_use_res, buf_id, MTL_RESOURCE_USAGE_READ_WRITE);
-                }
-
-                fn_exec_icb(
-                    enc,
-                    sel(b"executeCommandsInBuffer:withRange:\0"),
-                    graph.icb,
-                    NsRange {
-                        location: 0,
-                        length: graph.command_count,
-                    },
-                );
-                msg_void(enc, sel(b"endEncoding\0"));
-                msg_void(cmd, sel(b"commit\0"));
+            // SAFETY: Commits command buffer and waits cooperatively for completion.
+            let status = unsafe {
+                msg_void(cmd, s.commit);
                 wait_command_buffer_cooperative(cmd);
-            }
+                msg_usize(cmd, s.status)
+            };
 
             let wall_elapsed_us = t0.elapsed().as_micros().min(u64::MAX as u128) as u64;
-            let status = unsafe { msg_usize(cmd, sel(b"status\0")) };
             if status == MTL_COMMAND_BUFFER_STATUS_ERROR {
-                let message = unsafe { nserror_description(msg_id(cmd, sel(b"error\0"))) };
+                let message = unsafe { nserror_description(msg_id(cmd, s.error)) };
                 return Err(MetalError::ExecutionFailed { message });
             }
 
@@ -1685,6 +1810,41 @@ mod apple {
                 gpu_start_s,
                 gpu_end_s,
                 wall_elapsed_us,
+            })
+        }
+
+        /// Replay a pre-encoded [`RawIndirectGraph`] asynchronously, returning a [`RawFlight`].
+        ///
+        /// # Safety
+        /// Caller guarantees every resource referenced inside `graph` remains alive and unaliased
+        /// on the CPU until the returned [`RawFlight`] completes.
+        pub(crate) unsafe fn execute_indirect_graph_async(
+            &self,
+            graph: &RawIndirectGraph,
+        ) -> Result<RawFlight, MetalError> {
+            let _pool = AutoreleasePool::push();
+            let s = hot_sel();
+            let submitted_at = Instant::now();
+
+            // SAFETY: Retained command buffer guarantees safety even if caller forgets `RawFlight`.
+            let cmd = unsafe { msg_id(self.queue, s.cmd_buf_retained) };
+            if cmd.is_null() {
+                return Err(MetalError::ExecutionFailed {
+                    message: "failed to allocate MTLCommandBuffer for async indirect graph".into(),
+                });
+            }
+
+            // SAFETY: Caller guarantees resource lifetimes until flight completion.
+            unsafe { Self::encode_indirect_graph_into_cmd(cmd, graph)? };
+
+            // SAFETY: Retain `+1` before committing so `cmd` outlives `_pool`.
+            let retained = unsafe { msg_id(cmd, s.retain) };
+            unsafe { msg_void(retained, s.commit) };
+
+            Ok(RawFlight {
+                cmd: retained,
+                submitted_at,
+                waited: false,
             })
         }
 

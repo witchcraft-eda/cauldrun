@@ -354,6 +354,47 @@ impl<'a> MetalComputeGraph<'a> {
         // shader ABI / exclusive-access invariant for the lifetime `'a` of this graph.
         unsafe { self.ctx.execute_batch_timed(&self.passes) }
     }
+
+    /// Replay the recorded compute graph asynchronously, returning a [`MetalFlight`] handle
+    /// that keeps this graph (and its borrowed buffers/pipelines) alive until completion.
+    ///
+    /// Uses the pre-encoded `MTLIndirectCommandBuffer` when available, otherwise falls back
+    /// to direct serial encoding into a single retained command buffer.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MetalError::Unavailable`] on non-Apple targets or [`MetalError::ExecutionFailed`]
+    /// if GPU submission fails.
+    pub fn launch_async(&self) -> Result<MetalFlight<'_>, MetalError> {
+        #[cfg(all(target_vendor = "apple", not(miri)))]
+        {
+            if let Some(ref icb) = self.indirect {
+                // SAFETY: `MetalComputeGraph::new` validated every pass and `&self` borrows `'a`
+                // for the duration of the returned `MetalFlight<'_>`.
+                let inner = unsafe { self.ctx.raw_device().execute_indirect_graph_async(icb)? };
+                return Ok(MetalFlight {
+                    inner,
+                    _borrow: PhantomData,
+                });
+            }
+
+            // SAFETY: Same validated passes borrowed by `&self`.
+            let inner = unsafe {
+                self.ctx
+                    .raw_device()
+                    .encode_and_commit_async(&self.passes)?
+            };
+            Ok(MetalFlight {
+                inner,
+                _borrow: PhantomData,
+            })
+        }
+
+        #[cfg(not(all(target_vendor = "apple", not(miri))))]
+        {
+            Err(MetalError::Unavailable)
+        }
+    }
 }
 
 /// RAII handle to an asynchronously committed Metal command buffer.
