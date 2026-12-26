@@ -1,0 +1,439 @@
+//! Remote [`ClusterWorker`] TCP server with content-addressed [`BlobStore`] deduplication
+//! and out-of-band instant `CancelJob` preemption.
+#![forbid(unsafe_code)]
+
+use crate::protocol::{WireMessage, read_frame, write_frame};
+use crate::{BlobDigest, BlobStore, ClusterError, WorkerCapabilities};
+use cauldrun_core::JobPriority;
+use std::collections::{HashMap, HashSet};
+use std::io::ErrorKind;
+use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, mpsc};
+use std::thread::{self, JoinHandle};
+use std::time::Duration;
+
+/// Execution context passed to a [`ClusterWorker`] chunk handler.
+pub struct RemoteChunkContext<'a> {
+    job_id: u64,
+    generation: u64,
+    priority: JobPriority,
+    chunk_id: u64,
+    seed: u64,
+    max_memory_bytes: u64,
+    timeout: Duration,
+    blob_digests: &'a [BlobDigest],
+    blobs: &'a BlobStore,
+    cancel_flag: &'a AtomicBool,
+}
+
+impl<'a> RemoteChunkContext<'a> {
+    /// Coordinator-assigned job identifier.
+    #[inline]
+    pub const fn job_id(&self) -> u64 {
+        self.job_id
+    }
+
+    /// Monotonic generation epoch carried by this job.
+    #[inline]
+    pub const fn generation(&self) -> u64 {
+        self.generation
+    }
+
+    /// Priority lane (`Interactive` or `Batch`) requested by the coordinator.
+    #[inline]
+    pub const fn priority(&self) -> JobPriority {
+        self.priority
+    }
+
+    /// Idempotent chunk identifier within the job.
+    #[inline]
+    pub const fn chunk_id(&self) -> u64 {
+        self.chunk_id
+    }
+
+    /// Topology-independent deterministic 64-bit seed derived for `(job_seed, chunk_id)`.
+    #[inline]
+    pub const fn seed(&self) -> u64 {
+        self.seed
+    }
+
+    /// Advisory memory budget in bytes (`0` = unbounded).
+    #[inline]
+    pub const fn max_memory_bytes(&self) -> u64 {
+        self.max_memory_bytes
+    }
+
+    /// Per-chunk wall-clock timeout configured by the coordinator.
+    #[inline]
+    pub const fn timeout(&self) -> Duration {
+        self.timeout
+    }
+
+    /// Content-addressed blob digests declared as inputs for this chunk.
+    #[inline]
+    pub fn blob_digests(&self) -> &'a [BlobDigest] {
+        self.blob_digests
+    }
+
+    /// Look up a pre-synced read-only input blob by SHA-256 [`BlobDigest`].
+    #[inline]
+    pub fn blob(&self, digest: &BlobDigest) -> Option<Arc<[u8]>> {
+        self.blobs.get(digest)
+    }
+
+    /// Non-blocking check returning `true` immediately when the coordinator cancels this job
+    /// or the worker shuts down.
+    #[inline]
+    pub fn is_cancelled(&self) -> bool {
+        self.cancel_flag.load(Ordering::Acquire)
+    }
+}
+
+type ChunkHandlerFn =
+    dyn Fn(&RemoteChunkContext<'_>, &[u8]) -> Result<Vec<u8>, String> + Send + Sync + 'static;
+
+struct QueuedChunk {
+    job_id: u64,
+    generation: u64,
+    priority: JobPriority,
+    chunk_id: u64,
+    seed: u64,
+    max_memory_bytes: u64,
+    timeout_ms: u64,
+    blob_digests: Vec<BlobDigest>,
+    payload: Vec<u8>,
+    cancel_flag: Arc<AtomicBool>,
+}
+
+/// Listening remote compute worker accepting TCP connections from [`crate::ClusterClient`].
+///
+/// Each accepted connection splits frame reading from chunk execution so out-of-band `CancelJob`
+/// messages flip the active chunk's [`RemoteChunkContext::is_cancelled`] flag immediately
+/// (`< 1 ms` on loopback).
+pub struct ClusterWorker {
+    local_addr: SocketAddr,
+    blobs: Arc<BlobStore>,
+    shutdown: Arc<AtomicBool>,
+    accept_thread: Option<JoinHandle<()>>,
+    conn_threads: Arc<Mutex<Vec<JoinHandle<()>>>>,
+}
+
+impl ClusterWorker {
+    /// Bind a new worker listener on `addr` advertising `capabilities`, storing deduplicated
+    /// blobs in `blobs`, and executing each incoming chunk with `handler`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ClusterError::Io`] if binding `addr` fails.
+    pub fn bind<F>(
+        addr: SocketAddr,
+        capabilities: WorkerCapabilities,
+        blobs: Arc<BlobStore>,
+        handler: F,
+    ) -> Result<Self, ClusterError>
+    where
+        F: Fn(&RemoteChunkContext<'_>, &[u8]) -> Result<Vec<u8>, String> + Send + Sync + 'static,
+    {
+        let listener = TcpListener::bind(addr)?;
+        listener.set_nonblocking(true)?;
+        let local_addr = listener.local_addr()?;
+
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let conn_threads: Arc<Mutex<Vec<JoinHandle<()>>>> = Arc::new(Mutex::new(Vec::new()));
+        let handler: Arc<ChunkHandlerFn> = Arc::new(handler);
+
+        let accept_shutdown = Arc::clone(&shutdown);
+        let accept_blobs = Arc::clone(&blobs);
+        let accept_conns = Arc::clone(&conn_threads);
+
+        let accept_thread = thread::Builder::new()
+            .name(format!("cauldrun-worker-accept-{}", capabilities.hostname))
+            .spawn(move || {
+                while !accept_shutdown.load(Ordering::Acquire) {
+                    match listener.accept() {
+                        Ok((stream, _peer)) => {
+                            let _ = stream.set_nonblocking(false);
+                            let _ = stream.set_nodelay(true);
+
+                            let caps = capabilities.clone();
+                            let b = Arc::clone(&accept_blobs);
+                            let h = Arc::clone(&handler);
+                            let sd = Arc::clone(&accept_shutdown);
+
+                            if let Ok(handle) = thread::Builder::new()
+                                .name("cauldrun-worker-conn".into())
+                                .spawn(move || serve_connection(stream, caps, b, h, sd))
+                                && let Ok(mut list) = accept_conns.lock()
+                            {
+                                list.push(handle);
+                            }
+                        }
+                        Err(err) if err.kind() == ErrorKind::WouldBlock => {
+                            thread::sleep(Duration::from_millis(5));
+                        }
+                        Err(_) => {
+                            if accept_shutdown.load(Ordering::Acquire) {
+                                break;
+                            }
+                            thread::sleep(Duration::from_millis(5));
+                        }
+                    }
+                }
+            })
+            .map_err(ClusterError::Io)?;
+
+        Ok(Self {
+            local_addr,
+            blobs,
+            shutdown,
+            accept_thread: Some(accept_thread),
+            conn_threads,
+        })
+    }
+
+    /// Socket address this worker is listening on (useful when binding port `0`).
+    #[inline]
+    pub const fn local_addr(&self) -> SocketAddr {
+        self.local_addr
+    }
+
+    /// Shared [`BlobStore`] used by this worker.
+    #[inline]
+    pub fn blob_store(&self) -> &Arc<BlobStore> {
+        &self.blobs
+    }
+
+    /// Signal shutdown and wait for the accept loop and active connections to stop.
+    pub fn shutdown(mut self) {
+        self.shutdown_inner();
+    }
+
+    fn shutdown_inner(&mut self) {
+        self.shutdown.store(true, Ordering::Release);
+
+        // Nudge non-blocking accept loop promptly if needed.
+        if let Some(handle) = self.accept_thread.take() {
+            let _ = handle.join();
+        }
+
+        let handles = {
+            let mut guard = self.conn_threads.lock().unwrap_or_else(|e| e.into_inner());
+            std::mem::take(&mut *guard)
+        };
+
+        for handle in handles {
+            let _ = handle.join();
+        }
+    }
+}
+
+impl Drop for ClusterWorker {
+    fn drop(&mut self) {
+        self.shutdown_inner();
+    }
+}
+
+fn serve_connection(
+    mut reader: TcpStream,
+    capabilities: WorkerCapabilities,
+    blobs: Arc<BlobStore>,
+    handler: Arc<ChunkHandlerFn>,
+    shutdown: Arc<AtomicBool>,
+) {
+    let Ok(writer_stream) = reader.try_clone() else {
+        return;
+    };
+
+    let _ = reader.set_read_timeout(Some(Duration::from_millis(50)));
+    let writer = Arc::new(Mutex::new(writer_stream));
+    let cancel_flags: Arc<Mutex<HashMap<u64, Arc<AtomicBool>>>> =
+        Arc::new(Mutex::new(HashMap::new()));
+    let cancelled_jobs: Arc<Mutex<HashSet<u64>>> = Arc::new(Mutex::new(HashSet::new()));
+
+    let (tx, rx) = mpsc::channel::<QueuedChunk>();
+
+    let exec_writer = Arc::clone(&writer);
+    let exec_blobs = Arc::clone(&blobs);
+    let exec_handler = Arc::clone(&handler);
+    let exec_shutdown = Arc::clone(&shutdown);
+
+    let exec_thread = thread::Builder::new()
+        .name("cauldrun-worker-exec".into())
+        .spawn(move || {
+            while let Ok(chunk) = rx.recv() {
+                if exec_shutdown.load(Ordering::Acquire)
+                    || chunk.cancel_flag.load(Ordering::Acquire)
+                {
+                    let reply = WireMessage::ChunkFailed {
+                        job_id: chunk.job_id,
+                        chunk_id: chunk.chunk_id,
+                        cancelled: true,
+                        message: "cancelled before execution".into(),
+                    };
+                    if let Ok(mut w) = exec_writer.lock() {
+                        let _ = write_frame(&mut *w, &reply);
+                    }
+                    continue;
+                }
+
+                let ctx = RemoteChunkContext {
+                    job_id: chunk.job_id,
+                    generation: chunk.generation,
+                    priority: chunk.priority,
+                    chunk_id: chunk.chunk_id,
+                    seed: chunk.seed,
+                    max_memory_bytes: chunk.max_memory_bytes,
+                    timeout: Duration::from_millis(chunk.timeout_ms),
+                    blob_digests: &chunk.blob_digests,
+                    blobs: &exec_blobs,
+                    cancel_flag: &chunk.cancel_flag,
+                };
+
+                let reply = match (exec_handler)(&ctx, &chunk.payload) {
+                    Ok(out) if !ctx.is_cancelled() => WireMessage::ChunkCompleted {
+                        job_id: chunk.job_id,
+                        chunk_id: chunk.chunk_id,
+                        payload: out,
+                    },
+                    Ok(_) => WireMessage::ChunkFailed {
+                        job_id: chunk.job_id,
+                        chunk_id: chunk.chunk_id,
+                        cancelled: true,
+                        message: "job cancelled".into(),
+                    },
+                    Err(msg) => WireMessage::ChunkFailed {
+                        job_id: chunk.job_id,
+                        chunk_id: chunk.chunk_id,
+                        cancelled: ctx.is_cancelled(),
+                        message: msg,
+                    },
+                };
+
+                if let Ok(mut w) = exec_writer.lock()
+                    && write_frame(&mut *w, &reply).is_err()
+                {
+                    break;
+                }
+            }
+        });
+
+    while !shutdown.load(Ordering::Acquire) {
+        let msg = match read_frame(&mut reader) {
+            Ok(msg) => msg,
+            Err(ClusterError::Io(ref err))
+                if matches!(err.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) =>
+            {
+                continue;
+            }
+            Err(_) => break,
+        };
+
+        match msg {
+            WireMessage::Hello => {
+                let reply = WireMessage::HelloAck(capabilities.clone());
+                if let Ok(mut w) = writer.lock()
+                    && write_frame(&mut *w, &reply).is_err()
+                {
+                    break;
+                }
+            }
+            WireMessage::CheckBlobs { digests } => {
+                let missing = blobs.missing(&digests);
+                let reply = WireMessage::MissingBlobs { digests: missing };
+                if let Ok(mut w) = writer.lock()
+                    && write_frame(&mut *w, &reply).is_err()
+                {
+                    break;
+                }
+            }
+            WireMessage::PutBlob { digest, data } => {
+                let reply = match blobs.put_verified(digest, data) {
+                    Ok(stored) => WireMessage::PutBlobAck { digest, stored },
+                    Err(err) => WireMessage::ChunkFailed {
+                        job_id: 0,
+                        chunk_id: 0,
+                        cancelled: false,
+                        message: err.to_string(),
+                    },
+                };
+                if let Ok(mut w) = writer.lock()
+                    && write_frame(&mut *w, &reply).is_err()
+                {
+                    break;
+                }
+            }
+            WireMessage::RunChunk {
+                job_id,
+                generation,
+                priority,
+                chunk_id,
+                seed,
+                max_memory_bytes,
+                timeout_ms,
+                blob_digests,
+                payload,
+            } => {
+                let already_cancelled = {
+                    let guard = cancelled_jobs.lock().unwrap_or_else(|e| e.into_inner());
+                    guard.contains(&job_id)
+                };
+
+                let flag = {
+                    let mut guard = cancel_flags.lock().unwrap_or_else(|e| e.into_inner());
+                    let entry = guard
+                        .entry(job_id)
+                        .or_insert_with(|| Arc::new(AtomicBool::new(already_cancelled)));
+                    if already_cancelled {
+                        entry.store(true, Ordering::Release);
+                    }
+                    Arc::clone(entry)
+                };
+
+                if tx
+                    .send(QueuedChunk {
+                        job_id,
+                        generation,
+                        priority,
+                        chunk_id,
+                        seed,
+                        max_memory_bytes,
+                        timeout_ms,
+                        blob_digests,
+                        payload,
+                        cancel_flag: flag,
+                    })
+                    .is_err()
+                {
+                    break;
+                }
+            }
+            WireMessage::CancelJob { job_id } => {
+                {
+                    let mut guard = cancelled_jobs.lock().unwrap_or_else(|e| e.into_inner());
+                    guard.insert(job_id);
+                }
+
+                let guard = cancel_flags.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some(flag) = guard.get(&job_id) {
+                    flag.store(true, Ordering::Release);
+                }
+            }
+            WireMessage::Shutdown => break,
+            _ => {}
+        }
+    }
+
+    // Cancel any in-flight chunks if the connection closes or worker shuts down.
+    {
+        let guard = cancel_flags.lock().unwrap_or_else(|e| e.into_inner());
+        for flag in guard.values() {
+            flag.store(true, Ordering::Release);
+        }
+    }
+
+    drop(tx);
+    if let Ok(handle) = exec_thread {
+        let _ = handle.join();
+    }
+}

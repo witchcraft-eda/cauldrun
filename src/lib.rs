@@ -16,6 +16,9 @@ pub use cauldrun_metal as metal;
 #[cfg(feature = "hip")]
 pub use cauldrun_hip as hip;
 
+#[cfg(feature = "cluster")]
+pub use cauldrun_cluster as cluster;
+
 pub use cauldrun_core::{
     Cancelled, ComputeArena, ComputeBackendKind, ComputeBuffer, ComputeDevice, ComputeDeviceInfo,
     ComputeDispatchReceipt, ComputeError, ComputeFlight, ComputeGrid, ComputePipeline,
@@ -66,6 +69,13 @@ pub use cauldrun_hip::{
 
 #[cfg(all(feature = "hip", not(feature = "metal")))]
 pub use cauldrun_hip::{checked_f64_to_ds, ds_to_f64, f64_to_ds};
+
+#[cfg(feature = "cluster")]
+pub use cauldrun_cluster::{
+    BlobDigest, BlobStore, BlobStoreStats, ChunkProgress, ChunkResult, ChunkSpec,
+    ClusterCancelToken, ClusterClient, ClusterError, ClusterJob, ClusterJobReport, ClusterWorker,
+    JobLimits, MAX_FRAME_BYTES, RemoteChunkContext, WorkerCapabilities, deterministic_chunk_seed,
+};
 
 #[cfg(test)]
 mod tests {

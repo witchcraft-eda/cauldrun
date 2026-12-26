@@ -1,0 +1,21 @@
+[package]
+name = "cauldrun-cluster"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+categories.workspace = true
+readme = "README.md"
+keywords = ["cluster", "distributed", "sha256", "offload", "concurrency"]
+description = "Safe distributed task offload, SHA-256 content-addressed blob cache, and remote cancellation for Cauldrun"
+
+[lints]
+workspace = true
+
+[package.metadata.docs.rs]
+all-features = true
+
+[dependencies]
+cauldrun-core = { workspace = true, features = ["std"] }
+thiserror = { workspace = true, features = ["std"] }

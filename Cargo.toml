@@ -15,6 +15,7 @@ cauldrun-core = { path = "crates/cauldrun-core", version = "0.2.0", default-feat
 cauldrun-scheduler = { path = "crates/cauldrun-scheduler", version = "0.2.0" }
 cauldrun-metal = { path = "crates/cauldrun-metal", version = "0.2.0" }
 cauldrun-hip = { path = "crates/cauldrun-hip", version = "0.2.0" }
+cauldrun-cluster = { path = "crates/cauldrun-cluster", version = "0.2.0" }
 dyn-stack = { version = "0.13.2", default-features = false }
 thiserror = { version = "2", default-features = false }
 
@@ -52,7 +53,8 @@ std = ["cauldrun-core/std"]
 scheduler = ["std", "dep:cauldrun-scheduler"]
 metal = ["std", "dep:cauldrun-metal"]
 hip = ["std", "dep:cauldrun-hip"]
-full = ["scheduler", "metal", "hip"]
+cluster = ["std", "dep:cauldrun-cluster"]
+full = ["scheduler", "metal", "hip", "cluster"]
 trace = [
     "std",
     "cauldrun-core/trace",
@@ -65,6 +67,7 @@ cauldrun-core = { workspace = true, features = ["alloc"] }
 cauldrun-scheduler = { workspace = true, optional = true }
 cauldrun-metal = { workspace = true, optional = true }
 cauldrun-hip = { workspace = true, optional = true }
+cauldrun-cluster = { workspace = true, optional = true }
 
 [[example]]
 name = "work_scheduler"

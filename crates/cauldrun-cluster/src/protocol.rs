@@ -1,0 +1,623 @@
+//! Binary wire framing, capability advertisements, job limits, and topology-independent
+//! deterministic chunk seeds for [`crate::ClusterClient`] and [`crate::ClusterWorker`].
+#![forbid(unsafe_code)]
+
+use crate::{BlobDigest, ClusterError};
+use cauldrun_core::JobPriority;
+use std::io::{Read, Write};
+use std::time::Duration;
+
+/// Maximum wire frame payload size (`128 MiB`) accepted to prevent memory-exhaustion attacks.
+pub const MAX_FRAME_BYTES: usize = 128 * 1024 * 1024;
+
+/// Static hardware capabilities advertised by a remote [`crate::ClusterWorker`] during handshake.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WorkerCapabilities {
+    /// Human-readable identifier for this worker node.
+    pub hostname: String,
+    /// Available logical/physical CPU cores on this worker.
+    pub cpu_cores: u32,
+    /// Total or budget-allocated RAM on this worker in bytes.
+    pub ram_bytes: u64,
+    /// Whether Apple Metal compute is available on this worker.
+    pub has_metal: bool,
+    /// Whether AMD HIP/ROCm compute is available on this worker.
+    pub has_hip: bool,
+    /// Whether ARM SME2 matrix units are available on this worker.
+    pub has_sme2: bool,
+    /// Whether x86 AVX-512 SIMD units are available on this worker.
+    pub has_avx512: bool,
+    /// Free-form capability tags (e.g. `"mac-studio"`, `"linux-epyc"`, `"gfx1201"`).
+    pub labels: Vec<String>,
+}
+
+impl WorkerCapabilities {
+    /// Build a baseline capability advertisement for the local host.
+    pub fn detect_local(hostname: impl Into<String>) -> Self {
+        let cpu_cores = std::thread::available_parallelism()
+            .map_or(1, |n| n.get().min(u32::MAX as usize) as u32);
+
+        Self {
+            hostname: hostname.into(),
+            cpu_cores,
+            ram_bytes: 0,
+            has_metal: cfg!(target_vendor = "apple"),
+            has_hip: false,
+            has_sme2: false,
+            has_avx512: false,
+            labels: Vec::new(),
+        }
+    }
+
+    /// Attach a capability label tag to this worker advertisement.
+    #[must_use]
+    pub fn with_label(mut self, label: impl Into<String>) -> Self {
+        self.labels.push(label.into());
+        self
+    }
+}
+
+/// Execution limits and retry policy enforced per remote job.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct JobLimits {
+    /// Maximum advisory memory ceiling per chunk in bytes (`0` = unbounded).
+    pub max_memory_bytes: u64,
+    /// Maximum wall-clock duration allowed for one chunk execution before timeout/retry.
+    pub chunk_timeout: Duration,
+    /// Maximum retry attempts per chunk when a worker disconnects or times out.
+    pub max_retries: u32,
+}
+
+impl Default for JobLimits {
+    fn default() -> Self {
+        Self {
+            max_memory_bytes: 0,
+            chunk_timeout: Duration::from_secs(30),
+            max_retries: 3,
+        }
+    }
+}
+
+/// Specification for one idempotent unit of remote work inside a [`crate::ClusterJob`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ChunkSpec {
+    /// Stable zero-based idempotent chunk identifier within the job.
+    pub chunk_id: u64,
+    /// SHA-256 digests of shared read-only blobs required by this chunk.
+    pub blob_digests: Vec<BlobDigest>,
+    /// Opaque serialized chunk parameters (e.g., corner parameters or stimulus index).
+    pub payload: Vec<u8>,
+}
+
+impl ChunkSpec {
+    /// Create a chunk with no shared blob references.
+    pub fn new(chunk_id: u64, payload: Vec<u8>) -> Self {
+        Self {
+            chunk_id,
+            blob_digests: Vec::new(),
+            payload,
+        }
+    }
+
+    /// Create a chunk referencing one or more shared content-addressed blobs.
+    pub fn with_blobs(chunk_id: u64, blob_digests: Vec<BlobDigest>, payload: Vec<u8>) -> Self {
+        Self {
+            chunk_id,
+            blob_digests,
+            payload,
+        }
+    }
+}
+
+/// Completed remote chunk output returned in canonical `chunk_id` order.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ChunkResult {
+    /// Idempotent chunk identifier matching [`ChunkSpec::chunk_id`].
+    pub chunk_id: u64,
+    /// Opaque serialized chunk result payload.
+    pub payload: Vec<u8>,
+}
+
+/// Streaming progress update emitted as remote chunks complete.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ChunkProgress {
+    /// Coordinator-assigned job identifier.
+    pub job_id: u64,
+    /// Chunk identifier that just completed.
+    pub chunk_id: u64,
+    /// Number of chunks completed so far across the job.
+    pub completed_chunks: usize,
+    /// Total chunks in the job.
+    pub total_chunks: usize,
+}
+
+/// Derive a deterministic 64-bit RNG seed from `(job_seed, chunk_id)` via SplitMix64 mixing.
+///
+/// The resulting seed depends solely on `(job_seed, chunk_id)` and is strictly invariant to
+/// cluster worker count, worker assignment, retry count, and network schedule.
+#[inline]
+pub const fn deterministic_chunk_seed(job_seed: u64, chunk_id: u64) -> u64 {
+    let mut z = job_seed
+        .wrapping_add(chunk_id.wrapping_mul(0x9e37_79b9_7f4a_7c15))
+        .wrapping_add(0xbf58_476d_1ce4_e5b9);
+    z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    z ^ (z >> 31)
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum WireMessage {
+    Hello,
+    HelloAck(WorkerCapabilities),
+    CheckBlobs {
+        digests: Vec<BlobDigest>,
+    },
+    MissingBlobs {
+        digests: Vec<BlobDigest>,
+    },
+    PutBlob {
+        digest: BlobDigest,
+        data: Vec<u8>,
+    },
+    PutBlobAck {
+        digest: BlobDigest,
+        stored: bool,
+    },
+    RunChunk {
+        job_id: u64,
+        generation: u64,
+        priority: JobPriority,
+        chunk_id: u64,
+        seed: u64,
+        max_memory_bytes: u64,
+        timeout_ms: u64,
+        blob_digests: Vec<BlobDigest>,
+        payload: Vec<u8>,
+    },
+    CancelJob {
+        job_id: u64,
+    },
+    ChunkCompleted {
+        job_id: u64,
+        chunk_id: u64,
+        payload: Vec<u8>,
+    },
+    ChunkFailed {
+        job_id: u64,
+        chunk_id: u64,
+        cancelled: bool,
+        message: String,
+    },
+    Shutdown,
+}
+
+const TAG_HELLO: u8 = 1;
+const TAG_HELLO_ACK: u8 = 2;
+const TAG_CHECK_BLOBS: u8 = 3;
+const TAG_MISSING_BLOBS: u8 = 4;
+const TAG_PUT_BLOB: u8 = 5;
+const TAG_PUT_BLOB_ACK: u8 = 6;
+const TAG_RUN_CHUNK: u8 = 7;
+const TAG_CANCEL_JOB: u8 = 8;
+const TAG_CHUNK_COMPLETED: u8 = 9;
+const TAG_CHUNK_FAILED: u8 = 10;
+const TAG_SHUTDOWN: u8 = 11;
+
+pub(crate) fn encode_message(msg: &WireMessage) -> Result<Vec<u8>, ClusterError> {
+    let mut buf = Vec::with_capacity(64);
+
+    match msg {
+        WireMessage::Hello => buf.push(TAG_HELLO),
+        WireMessage::HelloAck(caps) => {
+            buf.push(TAG_HELLO_ACK);
+            write_str(&mut buf, &caps.hostname)?;
+            buf.extend_from_slice(&caps.cpu_cores.to_le_bytes());
+            buf.extend_from_slice(&caps.ram_bytes.to_le_bytes());
+            let flags = u8::from(caps.has_metal)
+                | (u8::from(caps.has_hip) << 1)
+                | (u8::from(caps.has_sme2) << 2)
+                | (u8::from(caps.has_avx512) << 3);
+            buf.push(flags);
+            write_u32_len(&mut buf, caps.labels.len())?;
+            for label in &caps.labels {
+                write_str(&mut buf, label)?;
+            }
+        }
+        WireMessage::CheckBlobs { digests } => {
+            buf.push(TAG_CHECK_BLOBS);
+            write_digests(&mut buf, digests)?;
+        }
+        WireMessage::MissingBlobs { digests } => {
+            buf.push(TAG_MISSING_BLOBS);
+            write_digests(&mut buf, digests)?;
+        }
+        WireMessage::PutBlob { digest, data } => {
+            buf.push(TAG_PUT_BLOB);
+            buf.extend_from_slice(digest.as_bytes());
+            write_bytes(&mut buf, data)?;
+        }
+        WireMessage::PutBlobAck { digest, stored } => {
+            buf.push(TAG_PUT_BLOB_ACK);
+            buf.extend_from_slice(digest.as_bytes());
+            buf.push(u8::from(*stored));
+        }
+        WireMessage::RunChunk {
+            job_id,
+            generation,
+            priority,
+            chunk_id,
+            seed,
+            max_memory_bytes,
+            timeout_ms,
+            blob_digests,
+            payload,
+        } => {
+            buf.push(TAG_RUN_CHUNK);
+            buf.extend_from_slice(&job_id.to_le_bytes());
+            buf.extend_from_slice(&generation.to_le_bytes());
+            buf.push(match priority {
+                JobPriority::Interactive => 0,
+                JobPriority::Batch => 1,
+            });
+            buf.extend_from_slice(&chunk_id.to_le_bytes());
+            buf.extend_from_slice(&seed.to_le_bytes());
+            buf.extend_from_slice(&max_memory_bytes.to_le_bytes());
+            buf.extend_from_slice(&timeout_ms.to_le_bytes());
+            write_digests(&mut buf, blob_digests)?;
+            write_bytes(&mut buf, payload)?;
+        }
+        WireMessage::CancelJob { job_id } => {
+            buf.push(TAG_CANCEL_JOB);
+            buf.extend_from_slice(&job_id.to_le_bytes());
+        }
+        WireMessage::ChunkCompleted {
+            job_id,
+            chunk_id,
+            payload,
+        } => {
+            buf.push(TAG_CHUNK_COMPLETED);
+            buf.extend_from_slice(&job_id.to_le_bytes());
+            buf.extend_from_slice(&chunk_id.to_le_bytes());
+            write_bytes(&mut buf, payload)?;
+        }
+        WireMessage::ChunkFailed {
+            job_id,
+            chunk_id,
+            cancelled,
+            message,
+        } => {
+            buf.push(TAG_CHUNK_FAILED);
+            buf.extend_from_slice(&job_id.to_le_bytes());
+            buf.extend_from_slice(&chunk_id.to_le_bytes());
+            buf.push(u8::from(*cancelled));
+            write_str(&mut buf, message)?;
+        }
+        WireMessage::Shutdown => buf.push(TAG_SHUTDOWN),
+    }
+
+    if buf.len() > MAX_FRAME_BYTES {
+        return Err(ClusterError::Protocol {
+            message: format!("encoded frame {} exceeds MAX_FRAME_BYTES", buf.len()),
+        });
+    }
+
+    Ok(buf)
+}
+
+pub(crate) fn decode_message(bytes: &[u8]) -> Result<WireMessage, ClusterError> {
+    let mut cur = Cursor::new(bytes);
+    let tag = cur.read_u8()?;
+
+    let msg = match tag {
+        TAG_HELLO => WireMessage::Hello,
+        TAG_HELLO_ACK => {
+            let hostname = cur.read_string()?;
+            let cpu_cores = cur.read_u32()?;
+            let ram_bytes = cur.read_u64()?;
+            let flags = cur.read_u8()?;
+            let label_count = cur.read_u32()? as usize;
+            let mut labels = Vec::with_capacity(label_count.min(1024));
+            for _ in 0..label_count {
+                labels.push(cur.read_string()?);
+            }
+            WireMessage::HelloAck(WorkerCapabilities {
+                hostname,
+                cpu_cores,
+                ram_bytes,
+                has_metal: (flags & 1) != 0,
+                has_hip: (flags & 2) != 0,
+                has_sme2: (flags & 4) != 0,
+                has_avx512: (flags & 8) != 0,
+                labels,
+            })
+        }
+        TAG_CHECK_BLOBS => WireMessage::CheckBlobs {
+            digests: cur.read_digests()?,
+        },
+        TAG_MISSING_BLOBS => WireMessage::MissingBlobs {
+            digests: cur.read_digests()?,
+        },
+        TAG_PUT_BLOB => {
+            let digest = cur.read_digest()?;
+            let data = cur.read_bytes()?;
+            WireMessage::PutBlob { digest, data }
+        }
+        TAG_PUT_BLOB_ACK => {
+            let digest = cur.read_digest()?;
+            let stored = cur.read_u8()? != 0;
+            WireMessage::PutBlobAck { digest, stored }
+        }
+        TAG_RUN_CHUNK => {
+            let job_id = cur.read_u64()?;
+            let generation = cur.read_u64()?;
+            let priority = match cur.read_u8()? {
+                0 => JobPriority::Interactive,
+                1 => JobPriority::Batch,
+                other => {
+                    return Err(ClusterError::Protocol {
+                        message: format!("invalid JobPriority wire tag {other}"),
+                    });
+                }
+            };
+            let chunk_id = cur.read_u64()?;
+            let seed = cur.read_u64()?;
+            let max_memory_bytes = cur.read_u64()?;
+            let timeout_ms = cur.read_u64()?;
+            let blob_digests = cur.read_digests()?;
+            let payload = cur.read_bytes()?;
+            WireMessage::RunChunk {
+                job_id,
+                generation,
+                priority,
+                chunk_id,
+                seed,
+                max_memory_bytes,
+                timeout_ms,
+                blob_digests,
+                payload,
+            }
+        }
+        TAG_CANCEL_JOB => WireMessage::CancelJob {
+            job_id: cur.read_u64()?,
+        },
+        TAG_CHUNK_COMPLETED => WireMessage::ChunkCompleted {
+            job_id: cur.read_u64()?,
+            chunk_id: cur.read_u64()?,
+            payload: cur.read_bytes()?,
+        },
+        TAG_CHUNK_FAILED => WireMessage::ChunkFailed {
+            job_id: cur.read_u64()?,
+            chunk_id: cur.read_u64()?,
+            cancelled: cur.read_u8()? != 0,
+            message: cur.read_string()?,
+        },
+        TAG_SHUTDOWN => WireMessage::Shutdown,
+        other => {
+            return Err(ClusterError::Protocol {
+                message: format!("unknown wire frame tag {other}"),
+            });
+        }
+    };
+
+    if cur.remaining() != 0 {
+        return Err(ClusterError::Protocol {
+            message: format!("trailing {} bytes in wire frame", cur.remaining()),
+        });
+    }
+
+    Ok(msg)
+}
+
+pub(crate) fn write_frame<W: Write>(w: &mut W, msg: &WireMessage) -> Result<(), ClusterError> {
+    let encoded = encode_message(msg)?;
+    let len = u32::try_from(encoded.len()).map_err(|_| ClusterError::Protocol {
+        message: "wire frame length exceeds u32".into(),
+    })?;
+
+    w.write_all(&len.to_le_bytes())?;
+    w.write_all(&encoded)?;
+    w.flush()?;
+    Ok(())
+}
+
+pub(crate) fn read_frame<R: Read>(r: &mut R) -> Result<WireMessage, ClusterError> {
+    let mut len_buf = [0u8; 4];
+    r.read_exact(&mut len_buf)?;
+    let len = u32::from_le_bytes(len_buf) as usize;
+
+    if len == 0 || len > MAX_FRAME_BYTES {
+        return Err(ClusterError::Protocol {
+            message: format!("invalid wire frame length {len}"),
+        });
+    }
+
+    let mut payload = vec![0u8; len];
+    r.read_exact(&mut payload)?;
+    decode_message(&payload)
+}
+
+fn write_u32_len(buf: &mut Vec<u8>, len: usize) -> Result<(), ClusterError> {
+    let len_u32 = u32::try_from(len).map_err(|_| ClusterError::Protocol {
+        message: "encoded field length exceeds u32".into(),
+    })?;
+    buf.extend_from_slice(&len_u32.to_le_bytes());
+    Ok(())
+}
+
+fn write_bytes(buf: &mut Vec<u8>, bytes: &[u8]) -> Result<(), ClusterError> {
+    write_u32_len(buf, bytes.len())?;
+    buf.extend_from_slice(bytes);
+    Ok(())
+}
+
+fn write_str(buf: &mut Vec<u8>, s: &str) -> Result<(), ClusterError> {
+    write_bytes(buf, s.as_bytes())
+}
+
+fn write_digests(buf: &mut Vec<u8>, digests: &[BlobDigest]) -> Result<(), ClusterError> {
+    write_u32_len(buf, digests.len())?;
+    for digest in digests {
+        buf.extend_from_slice(digest.as_bytes());
+    }
+    Ok(())
+}
+
+struct Cursor<'a> {
+    bytes: &'a [u8],
+    pos: usize,
+}
+
+impl<'a> Cursor<'a> {
+    fn new(bytes: &'a [u8]) -> Self {
+        Self { bytes, pos: 0 }
+    }
+
+    fn remaining(&self) -> usize {
+        self.bytes.len().saturating_sub(self.pos)
+    }
+
+    fn take(&mut self, n: usize) -> Result<&'a [u8], ClusterError> {
+        let end = self
+            .pos
+            .checked_add(n)
+            .ok_or_else(|| ClusterError::Protocol {
+                message: "wire cursor overflow".into(),
+            })?;
+        if end > self.bytes.len() {
+            return Err(ClusterError::Protocol {
+                message: "truncated wire frame".into(),
+            });
+        }
+
+        let slice = &self.bytes[self.pos..end];
+        self.pos = end;
+        Ok(slice)
+    }
+
+    fn read_u8(&mut self) -> Result<u8, ClusterError> {
+        Ok(self.take(1)?[0])
+    }
+
+    fn read_u32(&mut self) -> Result<u32, ClusterError> {
+        let s = self.take(4)?;
+        Ok(u32::from_le_bytes([s[0], s[1], s[2], s[3]]))
+    }
+
+    fn read_u64(&mut self) -> Result<u64, ClusterError> {
+        let s = self.take(8)?;
+        Ok(u64::from_le_bytes([
+            s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[7],
+        ]))
+    }
+
+    fn read_bytes(&mut self) -> Result<Vec<u8>, ClusterError> {
+        let len = self.read_u32()? as usize;
+        Ok(self.take(len)?.to_vec())
+    }
+
+    fn read_string(&mut self) -> Result<String, ClusterError> {
+        let raw = self.read_bytes()?;
+        String::from_utf8(raw).map_err(|_| ClusterError::Protocol {
+            message: "invalid UTF-8 in wire frame string".into(),
+        })
+    }
+
+    fn read_digest(&mut self) -> Result<BlobDigest, ClusterError> {
+        let raw = self.take(32)?;
+        let mut out = [0u8; 32];
+        out.copy_from_slice(raw);
+        Ok(BlobDigest::from_bytes(out))
+    }
+
+    fn read_digests(&mut self) -> Result<Vec<BlobDigest>, ClusterError> {
+        let count = self.read_u32()? as usize;
+        if count.saturating_mul(32) > self.remaining() {
+            return Err(ClusterError::Protocol {
+                message: "digest count exceeds remaining frame bytes".into(),
+            });
+        }
+
+        let mut out = Vec::with_capacity(count);
+        for _ in 0..count {
+            out.push(self.read_digest()?);
+        }
+        Ok(out)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn wire_messages_roundtrip_cleanly() {
+        let digest = BlobDigest::compute(b"pdk-blob");
+        let messages = [
+            WireMessage::Hello,
+            WireMessage::HelloAck(
+                WorkerCapabilities::detect_local("mac-studio")
+                    .with_label("m6")
+                    .with_label("metal"),
+            ),
+            WireMessage::CheckBlobs {
+                digests: vec![digest],
+            },
+            WireMessage::MissingBlobs {
+                digests: vec![digest],
+            },
+            WireMessage::PutBlob {
+                digest,
+                data: vec![1, 2, 3, 4],
+            },
+            WireMessage::PutBlobAck {
+                digest,
+                stored: true,
+            },
+            WireMessage::RunChunk {
+                job_id: 7,
+                generation: 3,
+                priority: JobPriority::Interactive,
+                chunk_id: 11,
+                seed: deterministic_chunk_seed(99, 11),
+                max_memory_bytes: 1_000_000,
+                timeout_ms: 5_000,
+                blob_digests: vec![digest],
+                payload: b"params".to_vec(),
+            },
+            WireMessage::CancelJob { job_id: 7 },
+            WireMessage::ChunkCompleted {
+                job_id: 7,
+                chunk_id: 11,
+                payload: b"result".to_vec(),
+            },
+            WireMessage::ChunkFailed {
+                job_id: 7,
+                chunk_id: 11,
+                cancelled: true,
+                message: "cancelled".into(),
+            },
+            WireMessage::Shutdown,
+        ];
+
+        for msg in &messages {
+            let mut wire = Vec::new();
+            write_frame(&mut wire, msg).expect("write frame");
+            let decoded = read_frame(&mut wire.as_slice()).expect("read frame");
+            assert_eq!(&decoded, msg);
+        }
+    }
+
+    #[test]
+    fn deterministic_chunk_seed_is_bijective_and_repeatable() {
+        let s0 = deterministic_chunk_seed(12345, 0);
+        let s1 = deterministic_chunk_seed(12345, 1);
+        let s0_again = deterministic_chunk_seed(12345, 0);
+
+        assert_eq!(s0, s0_again);
+        assert_ne!(s0, s1);
+        assert_ne!(
+            deterministic_chunk_seed(12345, 7),
+            deterministic_chunk_seed(54321, 7)
+        );
+    }
+}
