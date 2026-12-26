@@ -7,6 +7,7 @@ license.workspace = true
 repository.workspace = true
 categories.workspace = true
 readme = "README.md"
+exclude = ["fuzz/"]
 keywords = ["cluster", "distributed", "sha256", "offload", "concurrency"]
 description = "Safe distributed task offload, SHA-256 content-addressed blob cache, and remote cancellation for Cauldrun"
 

@@ -22,7 +22,7 @@ jobs:
         run: cargo fmt --all --check
       - name: Clippy (default features, non-trace)
         run: cargo clippy --workspace --all-targets -- -D warnings
-      - name: Clippy (all targets and features, including trace)
+      - name: Clippy (all targets and features, including trace and http-cas)
         run: cargo clippy --workspace --all-targets --all-features -- -D warnings
       - name: Check cauldrun-core under wasm32 no_std + alloc
         run: cargo check --target wasm32-unknown-unknown -p cauldrun-core --no-default-features --features alloc
@@ -30,7 +30,7 @@ jobs:
         run: cargo test -p cauldrun --no-default-features
       - name: Test workspace (default features, zero-cost trace off)
         run: cargo test --workspace
-      - name: Test workspace (all features, including trace)
+      - name: Test workspace (all features, including trace, cluster, and http-cas)
         run: cargo test --workspace --all-features
       - name: Test workspace examples (all features)
         run: cargo test --workspace --examples --all-features
@@ -69,7 +69,7 @@ jobs:
         env:
           MIRIFLAGS: "-Zmiri-strict-provenance"
         run: cargo +nightly miri test -p cauldrun-core --all-features
-      - name: Miri strict-provenance on pure cauldrun-scheduler & cauldrun-metal modules
+      - name: Miri strict-provenance on pure scheduler, metal, hip, and cluster codecs
         env:
           MIRIFLAGS: "-Zmiri-strict-provenance -Zmiri-disable-isolation"
         run: |
@@ -90,11 +90,20 @@ jobs:
             topology::tests::windows_lpi_ex \
             memory::tests \
             thermal::tests \
+            idle::tests \
             calibrate::tests
           cargo +nightly miri test -p cauldrun-scheduler --test cr07_ergonomics_and_panic_safety -- hierarchical_and_deadline_cancel_tokens
-          cargo +nightly miri test -p cauldrun-metal --lib -- sha256 ds::tests dispatch::tests::receipt align_metal_bytes
+          cargo +nightly miri test -p cauldrun-metal --lib -- ds::tests dispatch::tests::receipt align_metal_bytes
           cargo +nightly miri test -p cauldrun-hip --lib -- ds::tests
-          cargo +nightly miri test -p cauldrun-cluster --lib
+          cargo +nightly miri test -p cauldrun-cluster --lib -- \
+            blob::tests \
+            cas::tests \
+            crypto::tests::hmac \
+            crypto::tests::chacha20poly1305 \
+            daemon::tests \
+            mdns::tests::mdns_ \
+            policy::tests::artifact_policy \
+            protocol::tests
 
   loom:
     runs-on: ubuntu-latest

@@ -1,6 +1,6 @@
 # Cauldrun Formal Proofs, Mechanized Specifications & Verification Guide
 
-This directory collects Cauldrun's written soundness/error-bound proofs, mechanized `TLA+` concurrency models, and reproducible verification commands.
+This directory collects Cauldrun's written soundness/error-bound proofs, mechanized `TLA+` concurrency models, `Kani` bounded model-checking harnesses, and fuzzing targets.
 
 ## Written Soundness & Mathematical Proofs
 
@@ -11,6 +11,18 @@ This directory collects Cauldrun's written soundness/error-bound proofs, mechani
 - [`metal_ffi_safety.md`](metal_ffi_safety.md) — Objective-C ownership, `@autoreleasepool` lifetimes, pre-`objc_msgSend` validation, and `MetalFlight` borrow soundness
 - [`hip_ffi_and_ds_float2.md`](hip_ffi_and_ds_float2.md) — dynamic `amdhip64` / `hiprtc` FFI safety, `gfx1201` `ds_float2` accuracy, and 100,000-dispatch soak certification
 
+## Automated Formal & Fuzzing Runner (`scripts/verify_formal.sh`)
+
+Run all available formal verification and fuzzing gates (especially on Linux / WSL2 hosts):
+
+```bash
+scripts/verify_formal.sh --check-tools
+scripts/verify_formal.sh --all
+# Or run individual stages:
+scripts/verify_formal.sh --kani --tlc
+scripts/verify_formal.sh --miri --loom --fuzz
+```
+
 ## Mechanized Formal Specifications (`TLA+` & `Kani`)
 
 ### TLA+ Specifications (`tla/`)
@@ -18,29 +30,28 @@ This directory collects Cauldrun's written soundness/error-bound proofs, mechani
 - [`tla/HardwareArbiter.tla`](tla/HardwareArbiter.tla) ([`.cfg`](tla/HardwareArbiter.cfg)) — proves `ExpiryCasNeverClobbersRenewal`, `InteractiveNeverThrottled`, and `FullThroughputWhenIdleAndCool`
 - [`tla/WorkStealingDeque.tla`](tla/WorkStealingDeque.tla) ([`.cfg`](tla/WorkStealingDeque.cfg)) — proves `AtMostOnceExecution`, `ExhaustionImpliesExactCompletion`, `NoLostDriverWakeup`, and `NoUseAfterFree`
 
-Run with TLC (TLA+ toolbox / `tla2tools.jar`):
-```bash
-java -XX:+UseParallelGC -cp tla2tools.jar tlc2.TLC -config docs/proofs/tla/Sme2Governor.cfg docs/proofs/tla/Sme2Governor.tla
-java -XX:+UseParallelGC -cp tla2tools.jar tlc2.TLC -config docs/proofs/tla/HardwareArbiter.cfg docs/proofs/tla/HardwareArbiter.tla
-java -XX:+UseParallelGC -cp tla2tools.jar tlc2.TLC -config docs/proofs/tla/WorkStealingDeque.cfg docs/proofs/tla/WorkStealingDeque.tla
-```
-
 ### Bounded Model-Checking Harnesses (`#[cfg(kani)]`)
 - `crates/cauldrun-core/src/scratch.rs` (`verify_fission_alignment_and_disjointness`, `verify_fission_overflow_never_wraps_silently`)
 - `crates/cauldrun-core/src/memory.rs` (`verify_memory_budget_conservation_and_no_underflow`, `verify_memory_budget_try_reserve_lanes_bounds`)
 
-Run with Kani:
+### Fuzzing Targets (`crates/cauldrun-cluster/fuzz/`)
+- `fuzz_wire_frame` — binary wire framing & partial-read `FrameReader`
+- `fuzz_mdns_packet` — RFC 6762 / RFC 6763 DNS-SD response decoder, pointer-loop guard, and TXT parser
+- `fuzz_pairing_uri` — `cauldrun://pair?...` URI and 6-digit PIN parser
+- `fuzz_encrypted_envelope` — `ChaCha20-Poly1305` `EncryptedEnvelope`, `AttestedClaims`, and `NodeTlsIdentity` binary decoders
+
+Deterministic 20,000-invocation adversarial corpus smoke test:
 ```bash
-cargo kani -p cauldrun-core
+cargo test -p cauldrun-cluster --test cr19_fuzz_and_routing --release
 ```
 
 ## Runtime Verification Gates (CI & Local)
 
 ```bash
-# Miri strict-provenance (no_std+alloc core, scheduler, metal, hip, cluster)
+# Miri strict-provenance (no_std+alloc core and pure cluster codecs)
 MIRIFLAGS="-Zmiri-strict-provenance" cargo +nightly miri test -p cauldrun-core --no-default-features --features alloc
 MIRIFLAGS="-Zmiri-strict-provenance" cargo +nightly miri test -p cauldrun-core --all-features
-MIRIFLAGS="-Zmiri-strict-provenance" cargo +nightly miri test -p cauldrun-cluster --lib
+MIRIFLAGS="-Zmiri-strict-provenance" cargo +nightly miri test -p cauldrun-cluster --lib -- blob::tests cas::tests crypto::tests::chacha20poly1305 mdns::tests::mdns_ protocol::tests
 
 # Exhaustive loom concurrency models
 RUSTFLAGS="--cfg loom" cargo test -p cauldrun-scheduler --test loom_concurrency --release

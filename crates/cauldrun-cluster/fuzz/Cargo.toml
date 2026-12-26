@@ -1,0 +1,35 @@
+[package]
+name = "cauldrun-cluster-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2024"
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+cauldrun-cluster = { path = ".." }
+
+[workspace]
+members = ["."]
+
+[[bin]]
+name = "fuzz_wire_frame"
+path = "fuzz_targets/fuzz_wire_frame.rs"
+doc = false
+
+[[bin]]
+name = "fuzz_mdns_packet"
+path = "fuzz_targets/fuzz_mdns_packet.rs"
+doc = false
+
+[[bin]]
+name = "fuzz_pairing_uri"
+path = "fuzz_targets/fuzz_pairing_uri.rs"
+doc = false
+
+[[bin]]
+name = "fuzz_encrypted_envelope"
+path = "fuzz_targets/fuzz_encrypted_envelope.rs"
+doc = false

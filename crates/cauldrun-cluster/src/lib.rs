@@ -13,6 +13,7 @@ mod cas;
 mod client;
 mod crypto;
 mod daemon;
+mod fuzz_hooks;
 #[cfg(feature = "http-cas")]
 mod http_cas;
 mod mdns;
@@ -37,6 +38,10 @@ pub use daemon::{
     ServiceTemplateKind, WorkerCliAction, WorkerDaemonConfig, parse_worker_cli_args,
     render_service_template, worker_cli_help,
 };
+pub use fuzz_hooks::{
+    fuzz_decode_encrypted_envelope, fuzz_decode_mdns_packet, fuzz_decode_wire_frame,
+    fuzz_parse_pairing_uri,
+};
 #[cfg(feature = "http-cas")]
 pub use http_cas::{HttpPresignedCas, PresignedUrlProvider, StaticPrefixUrlProvider};
 pub use mdns::{
@@ -56,7 +61,9 @@ pub use protocol::{
     ChunkProgress, ChunkResult, ChunkSpec, JobLimits, MAX_FRAME_BYTES, WorkerCapabilities,
     deterministic_chunk_seed,
 };
-pub use pull::{PoliteWorkstationConfig, PullCoordinator, PullWorker};
+pub use pull::{
+    ClusterRoutingOptions, CostTierPolicy, PoliteWorkstationConfig, PullCoordinator, PullWorker,
+};
 pub use tls::{
     ATTESTED_CLAIMS_OID, CertRevocationList, NodeTlsIdentity, build_coordinator_server_config,
     build_worker_client_config, extract_claims_from_cert_der, tls_crypto_provider,

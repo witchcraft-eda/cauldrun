@@ -31,6 +31,36 @@ static NEXT_PULL_JOB_ID: AtomicU64 = AtomicU64::new(10_000);
 const DEFAULT_COORD_CERT_TTL: Duration = Duration::from_secs(30 * 24 * 3600);
 const TLS_POLL_TIMEOUT: Duration = Duration::from_millis(5);
 
+/// Cost-tier routing strategy controlling how [`PullCoordinator`] chooses between free owned
+/// LAN hardware (`cost_tier = 0`) and paid burst/cloud workers (`cost_tier > 0`).
+#[non_exhaustive]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum CostTierPolicy {
+    /// Route to all policy-authorized workers, ordering lowest `cost_tier` (and highest VRAM /
+    /// core count) first so owned hardware claims chunks first.
+    #[default]
+    PreferLowestCost,
+    /// Strictly pin execution to live workers in the lowest currently available `cost_tier`
+    /// (e.g., `100%` on free owned LAN machines when alive, spilling to higher tiers only if all
+    /// cheaper workers are unavailable).
+    LowestCostOnly,
+}
+
+/// Heterogeneous hardware & cost-tier routing preferences passed to
+/// [`PullCoordinator::submit_job_with_routing`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ClusterRoutingOptions {
+    /// Cost-tier prioritization policy (`PreferLowestCost` vs. `LowestCostOnly`).
+    pub cost_tier_policy: CostTierPolicy,
+    /// Optional hard ceiling on worker [`WorkerCapabilities::cost_tier`] (`Some(0)` strictly
+    /// forbids burst/cloud spend).
+    pub max_cost_tier: Option<u8>,
+    /// Require workers advertising Metal or HIP GPU acceleration (`has_metal || has_hip`).
+    pub require_gpu: bool,
+    /// Minimum advertised GPU VRAM working-set bytes (`0` = unconstrained).
+    pub min_vram_bytes: u64,
+}
+
 /// Polite workstation resource-governance configuration for a [`PullWorker`].
 ///
 /// Wires directly into [`MemoryBudget`], OS desktop GPU-yield probes (`HardwareArbiter`),
@@ -493,6 +523,33 @@ impl PullCoordinator {
     where
         P: Fn(ChunkProgress) + Sync,
     {
+        self.submit_job_with_routing(
+            job,
+            input_policies,
+            &ClusterRoutingOptions::default(),
+            cancel,
+            on_progress,
+        )
+    }
+
+    /// Submit `job` with strict trust-zone policy enforcement, heterogeneous cost-tier & GPU
+    /// capability routing ([`ClusterRoutingOptions`]), and streaming chunk progress.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ClusterError::PolicyConflict`], [`ClusterError::NoEligibleWorkers`],
+    /// [`ClusterError::Cancelled`], or [`ClusterError::RetriesExhausted`].
+    pub fn submit_job_with_routing<P>(
+        &self,
+        job: &ClusterJob,
+        input_policies: &[ArtifactPolicy],
+        routing: &ClusterRoutingOptions,
+        cancel: &ClusterCancelToken,
+        on_progress: P,
+    ) -> Result<ClusterJobReport, ClusterError>
+    where
+        P: Fn(ChunkProgress) + Sync,
+    {
         let job_id = NEXT_PULL_JOB_ID.fetch_add(1, Ordering::Relaxed);
         let effective = self.policy_engine.effective_policy(input_policies)?;
 
@@ -509,13 +566,30 @@ impl PullCoordinator {
             });
         }
 
-        let eligible: Vec<Arc<RegisteredPullPeer>> = {
+        let mut eligible: Vec<Arc<RegisteredPullPeer>> = {
             let guard = self.peers.lock().unwrap_or_else(|e| e.into_inner());
             guard
                 .iter()
                 .filter(|p| {
-                    p.alive.load(Ordering::Acquire)
-                        && self.policy_engine.authorize_worker(&effective, &p.claims)
+                    if !p.alive.load(Ordering::Acquire) {
+                        return false;
+                    }
+                    if !self.policy_engine.authorize_worker(&effective, &p.claims) {
+                        return false;
+                    }
+                    if let Some(max_tier) = routing.max_cost_tier
+                        && p.capabilities.cost_tier > max_tier
+                    {
+                        return false;
+                    }
+                    if routing.require_gpu && !(p.capabilities.has_metal || p.capabilities.has_hip)
+                    {
+                        return false;
+                    }
+                    if p.capabilities.vram_bytes < routing.min_vram_bytes {
+                        return false;
+                    }
+                    true
                 })
                 .cloned()
                 .collect()
@@ -524,10 +598,24 @@ impl PullCoordinator {
         if eligible.is_empty() {
             return Err(ClusterError::NoEligibleWorkers {
                 message: format!(
-                    "no connected attested worker matches intersected compute selector {:?}",
-                    effective.compute_selector.required
+                    "no connected attested worker matches policy {:?} and routing {:?}",
+                    effective.compute_selector.required, routing
                 ),
             });
+        }
+
+        // Order lowest cost_tier first, then highest GPU VRAM and CPU core capacity.
+        eligible.sort_by(|a, b| {
+            a.capabilities
+                .cost_tier
+                .cmp(&b.capabilities.cost_tier)
+                .then_with(|| b.capabilities.vram_bytes.cmp(&a.capabilities.vram_bytes))
+                .then_with(|| b.capabilities.cpu_cores.cmp(&a.capabilities.cpu_cores))
+        });
+
+        if routing.cost_tier_policy == CostTierPolicy::LowestCostOnly {
+            let min_tier = eligible[0].capabilities.cost_tier;
+            eligible.retain(|p| p.capabilities.cost_tier == min_tier);
         }
 
         struct PendingItem {

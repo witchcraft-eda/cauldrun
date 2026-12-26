@@ -8,6 +8,7 @@
 #![forbid(unsafe_code)]
 
 use alloc::string::String;
+use alloc::vec::Vec;
 use core::ops::{Deref, DerefMut};
 
 /// Physical host↔device memory architecture reported by [`ComputeDeviceInfo`].
@@ -420,6 +421,264 @@ pub trait ComputeDevice {
     /// Returns [`ComputeError::Unavailable`] on stub targets or [`ComputeError::ExecutionFailed`]
     /// if submission or synchronization fails.
     fn sync_noop(&self) -> Result<ComputeDispatchReceipt, ComputeError>;
+}
+
+/// Live scheduling telemetry for one compute GPU managed by [`MultiGpuBalancer`].
+#[derive(Clone, Debug, PartialEq)]
+pub struct GpuDeviceSlot {
+    /// Stable logical device index (`0`, `1`, ...).
+    pub device_id: usize,
+    /// Static hardware capabilities and memory architecture of this GPU.
+    pub info: ComputeDeviceInfo,
+    /// Empirical relative throughput weight (e.g. calibrated from `HostProfile`; clamped `>= 0.01`).
+    pub throughput_weight: f64,
+    /// Estimated free VRAM / working-set headroom in bytes.
+    pub free_vram_bytes: u64,
+    /// Number of active jobs currently scheduled on this GPU.
+    pub in_flight_jobs: u32,
+    /// Whether this device is currently healthy and eligible for dispatch.
+    pub healthy: bool,
+}
+
+impl GpuDeviceSlot {
+    /// Construct a healthy [`GpuDeviceSlot`] initialized with `throughput_weight` and full
+    /// reported VRAM / working-set headroom.
+    pub fn new(device_id: usize, info: ComputeDeviceInfo, throughput_weight: f64) -> Self {
+        let free_vram_bytes = if info.vram_bytes > 0 {
+            info.vram_bytes
+        } else {
+            info.max_working_set_bytes
+        };
+
+        Self {
+            device_id,
+            info,
+            throughput_weight: if throughput_weight.is_finite() && throughput_weight > 0.01 {
+                throughput_weight
+            } else {
+                0.01
+            },
+            free_vram_bytes,
+            in_flight_jobs: 0,
+            healthy: true,
+        }
+    }
+
+    #[inline]
+    fn capacity_vram_bytes(&self) -> u64 {
+        self.info.vram_bytes.max(self.info.max_working_set_bytes)
+    }
+}
+
+/// Hardware constraints and affinity hints for selecting a GPU via [`MultiGpuBalancer`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct GpuDispatchRequest {
+    /// Minimum free VRAM / working-set bytes required for the job (`0` = unconstrained).
+    pub min_vram_bytes: u64,
+    /// Require hardware native `FP64` (e.g. datacenter CDNA) rather than `ds_float2`.
+    pub require_native_fp64: bool,
+    /// Prefer zero-copy Unified Memory (`MemoryArchitecture::Unified`) when throughput is close.
+    pub prefer_unified_memory: bool,
+    /// Optional explicit backend restriction (`Metal`, `Hip`, etc.).
+    pub required_backend: Option<ComputeBackendKind>,
+}
+
+/// Backend-neutral, `no_std + alloc` multi-GPU device load balancer distributing jobs across
+/// homogeneous or heterogeneous GPU workstations (e.g. `2×` AMD GPUs or hybrid Apple Metal +
+/// discrete HIP peers) using empirical throughput weights, VRAM headroom, and live queue depth.
+#[derive(Clone, Debug, Default)]
+pub struct MultiGpuBalancer {
+    devices: Vec<GpuDeviceSlot>,
+}
+
+impl MultiGpuBalancer {
+    /// Create a [`MultiGpuBalancer`] managing `devices`.
+    pub fn new(devices: Vec<GpuDeviceSlot>) -> Self {
+        Self { devices }
+    }
+
+    /// Register an additional GPU slot.
+    pub fn push_device(&mut self, slot: GpuDeviceSlot) {
+        self.devices.push(slot);
+    }
+
+    /// Borrow all registered GPU slots.
+    #[inline]
+    pub fn devices(&self) -> &[GpuDeviceSlot] {
+        &self.devices
+    }
+
+    /// Update live free VRAM telemetry for `device_id`.
+    pub fn update_free_vram(&mut self, device_id: usize, free_vram_bytes: u64) -> bool {
+        let Some(slot) = self.devices.iter_mut().find(|d| d.device_id == device_id) else {
+            return false;
+        };
+        slot.free_vram_bytes = free_vram_bytes;
+        true
+    }
+
+    /// Mark `device_id` healthy or offline (e.g. after thermal throttling or device reset).
+    pub fn set_device_healthy(&mut self, device_id: usize, healthy: bool) -> bool {
+        let Some(slot) = self.devices.iter_mut().find(|d| d.device_id == device_id) else {
+            return false;
+        };
+        slot.healthy = healthy;
+        true
+    }
+
+    /// Select the highest-scoring eligible `device_id` satisfying `req` without modifying load
+    /// counters.
+    pub fn select_best_device(&self, req: &GpuDispatchRequest) -> Option<usize> {
+        let mut best: Option<(usize, f64, u64)> = None;
+
+        for slot in &self.devices {
+            if !slot_satisfies(slot, req) {
+                continue;
+            }
+
+            let load_denom = 1.0 + f64::from(slot.in_flight_jobs);
+            let uma_bonus = if req.prefer_unified_memory && slot.info.unified_memory {
+                1.15
+            } else {
+                1.0
+            };
+            let score = (slot.throughput_weight / load_denom) * uma_bonus;
+
+            let replace = match best {
+                None => true,
+                Some((best_id, best_score, best_vram)) => {
+                    score > best_score + 1e-12
+                        || ((score - best_score).abs() <= 1e-12
+                            && (slot.free_vram_bytes > best_vram
+                                || (slot.free_vram_bytes == best_vram && slot.device_id < best_id)))
+                }
+            };
+
+            if replace {
+                best = Some((slot.device_id, score, slot.free_vram_bytes));
+            }
+        }
+
+        best.map(|(id, _, _)| id)
+    }
+
+    /// Select the best eligible GPU for `req`, increment its `in_flight_jobs`, and deduct
+    /// `reserve_vram_bytes` from its tracked `free_vram_bytes`.
+    pub fn acquire_device(
+        &mut self,
+        req: &GpuDispatchRequest,
+        reserve_vram_bytes: u64,
+    ) -> Option<usize> {
+        let chosen_id = self.select_best_device(req)?;
+        let slot = self.devices.iter_mut().find(|d| d.device_id == chosen_id)?;
+
+        slot.in_flight_jobs = slot.in_flight_jobs.saturating_add(1);
+        slot.free_vram_bytes = slot.free_vram_bytes.saturating_sub(reserve_vram_bytes);
+        Some(chosen_id)
+    }
+
+    /// Release one completed job from `device_id`, restoring `released_vram_bytes` up to the
+    /// device's reported capacity.
+    pub fn release_device(&mut self, device_id: usize, released_vram_bytes: u64) {
+        if let Some(slot) = self.devices.iter_mut().find(|d| d.device_id == device_id) {
+            slot.in_flight_jobs = slot.in_flight_jobs.saturating_sub(1);
+            let cap = slot.capacity_vram_bytes();
+            let restored = slot.free_vram_bytes.saturating_add(released_vram_bytes);
+            slot.free_vram_bytes = if cap > 0 { restored.min(cap) } else { restored };
+        }
+    }
+
+    /// Partition `total_units` of homogeneous work proportionally across all eligible GPUs
+    /// according to their effective throughput weight (`throughput_weight / (1 + in_flight)`),
+    /// returning `(device_id, assigned_units)` pairs whose assigned counts sum strictly to
+    /// `total_units` (empty if no eligible device exists or `total_units == 0`).
+    pub fn partition_work_units(
+        &self,
+        total_units: usize,
+        req: &GpuDispatchRequest,
+    ) -> Vec<(usize, usize)> {
+        if total_units == 0 {
+            return Vec::new();
+        }
+
+        let eligible: Vec<(usize, f64)> = self
+            .devices
+            .iter()
+            .filter(|slot| slot_satisfies(slot, req))
+            .map(|slot| {
+                let effective = slot.throughput_weight / (1.0 + f64::from(slot.in_flight_jobs));
+                (slot.device_id, effective)
+            })
+            .collect();
+
+        if eligible.is_empty() {
+            return Vec::new();
+        }
+
+        let weight_sum: f64 = eligible.iter().map(|&(_, w)| w).sum();
+        if weight_sum <= 0.0 || !weight_sum.is_finite() {
+            return Vec::new();
+        }
+
+        let mut assigned: Vec<(usize, usize, f64)> = Vec::with_capacity(eligible.len());
+        let mut allocated = 0usize;
+
+        for (device_id, weight) in eligible {
+            let exact = (total_units as f64) * (weight / weight_sum);
+            let floor_units = (exact as usize).min(total_units.saturating_sub(allocated));
+            let frac = exact - (floor_units as f64);
+            allocated += floor_units;
+            assigned.push((device_id, floor_units, frac));
+        }
+
+        let mut remainder = total_units.saturating_sub(allocated);
+        if remainder > 0 {
+            // Largest-remainder apportionment preserves exact sum == total_units.
+            let mut order: Vec<usize> = (0..assigned.len()).collect();
+            order.sort_by(|&a, &b| {
+                assigned[b]
+                    .2
+                    .total_cmp(&assigned[a].2)
+                    .then_with(|| assigned[a].0.cmp(&assigned[b].0))
+            });
+
+            for idx in order {
+                if remainder == 0 {
+                    break;
+                }
+                assigned[idx].1 += 1;
+                remainder -= 1;
+            }
+        }
+
+        assigned
+            .into_iter()
+            .filter(|&(_, units, _)| units > 0)
+            .map(|(id, units, _)| (id, units))
+            .collect()
+    }
+}
+
+fn slot_satisfies(slot: &GpuDeviceSlot, req: &GpuDispatchRequest) -> bool {
+    if !slot.healthy {
+        return false;
+    }
+
+    if slot.free_vram_bytes < req.min_vram_bytes {
+        return false;
+    }
+
+    if req.require_native_fp64 && !slot.info.native_fp64 {
+        return false;
+    }
+
+    if let Some(backend) = req.required_backend
+        && slot.info.backend != backend
+    {
+        return false;
+    }
+
+    true
 }
 
 #[cfg(test)]
