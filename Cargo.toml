@@ -3,7 +3,7 @@ members = [".", "crates/*"]
 resolver = "3"
 
 [workspace.package]
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 rust-version = "1.100.1"
 license = "AGPL-3.0-or-later"
@@ -11,10 +11,10 @@ repository = "https://github.com/witchcraft-eda/cauldrun"
 categories = ["concurrency", "hardware-support", "science"]
 
 [workspace.dependencies]
-cauldrun-core = { path = "crates/cauldrun-core", version = "0.1.0", default-features = false }
-cauldrun-scheduler = { path = "crates/cauldrun-scheduler", version = "0.1.0" }
-cauldrun-metal = { path = "crates/cauldrun-metal", version = "0.1.0" }
-cauldrun-hip = { path = "crates/cauldrun-hip", version = "0.1.0" }
+cauldrun-core = { path = "crates/cauldrun-core", version = "0.2.0", default-features = false }
+cauldrun-scheduler = { path = "crates/cauldrun-scheduler", version = "0.2.0" }
+cauldrun-metal = { path = "crates/cauldrun-metal", version = "0.2.0" }
+cauldrun-hip = { path = "crates/cauldrun-hip", version = "0.2.0" }
 dyn-stack = { version = "0.13.2", default-features = false }
 thiserror = { version = "2", default-features = false }
 
@@ -35,7 +35,7 @@ license.workspace = true
 repository.workspace = true
 categories.workspace = true
 readme = "README.md"
-exclude = [".github/"]
+exclude = [".github/", "scripts/"]
 keywords = ["scheduler", "work-stealing", "metal", "hip", "concurrency"]
 description = "Zero-allocation parallel execution, topology-aware work-stealing scheduler, and Metal/HIP compute runtimes"
 

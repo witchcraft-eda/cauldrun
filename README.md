@@ -6,7 +6,7 @@ This is a preview and mostly vibe-coded, so don't expect every concurrency edge 
 
 ```toml
 [dependencies]
-cauldrun = "0.1"
+cauldrun = "0.2"
 ```
 
 Default features enable `scheduler` (`core` + `std`). Disable default features for `#![no_std]` + `alloc`, or enable `features = ["full"]` for both `scheduler` and `metal`.
@@ -18,6 +18,7 @@ Default features enable `scheduler` (`core` + `std`). Disable default features f
 | `scheduler` | `WorkScheduler`, `ThreadPool`, topology/NUMA detection, `CancelToken`, `Sme2Governor`, and `HardwareArbiter` |
 | `metal`     | Zero-copy Apple Metal compute runtime and ~48-bit double-single (`float2`) MSL helpers                       |
 | `full`      | Both `scheduler` and `metal`                                                                                 |
+| `trace`     | Zero-cost optional Chrome Trace (`chrome://tracing`) span instrumentation                                    |
 
 Runtime overrides: `CAULDRUN_DISABLE_METAL`, `CAULDRUN_FAST_LANES`, `CAULDRUN_ECORE_BATCH`, `CAULDRUN_SME2_UNITS`, `CAULDRUN_PIN_DOMAINS`.
 
