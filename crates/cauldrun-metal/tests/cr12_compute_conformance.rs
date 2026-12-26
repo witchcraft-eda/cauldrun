@@ -195,11 +195,42 @@ kernel void cr12_graph_mul2(device uint* buf [[buffer(0)]], uint gid [[thread_po
     // SAFETY: `gbuf` is exclusively owned and remains borrowed for the lifetime of `graph`.
     let graph = unsafe { MetalComputeGraph::new(ctx, &passes) }.expect("build MetalComputeGraph");
     assert_eq!(graph.pass_count(), 2);
+    assert!(
+        graph.uses_indirect_command_buffer(),
+        "Apple Silicon MetalComputeGraph should back eligible buffer-only passes with an MTLIndirectCommandBuffer"
+    );
     replay_generic_graph(&graph, 3);
     drop(graph);
 
     // 1 -> (1+1)*2=4 -> (4+1)*2=10 -> (10+1)*2=22.
     assert!(gbuf.as_slice::<u32>(n).iter().all(|&v| v == 22));
+
+    // Also verify a 20-pass alternating ICB chain under MTL_DEBUG_LAYER=1.
+    let mut chain_buf = ctx.alloc_shared::<u32>(n).expect("alloc chain buf");
+    chain_buf.as_mut_slice::<u32>(n).fill(0);
+    let chain_bindings = [MetalBufferBinding::new(0, &chain_buf)];
+    let mut chain_passes = Vec::with_capacity(20);
+    for i in 0..20usize {
+        chain_passes.push(MetalDispatchSpec {
+            pipeline: &pipes[0],
+            buffers: &chain_bindings,
+            bytes: &[],
+            threadgroup_mem: &[],
+            dispatch_by_threadgroups: false,
+            grid: MtlSize::new_1d(n),
+            threadgroup: MtlSize::new_1d(64),
+            memory_barrier: i > 0,
+        });
+    }
+
+    // SAFETY: `chain_buf` is exclusively owned and remains borrowed while `chain_graph` lives.
+    let chain_graph =
+        unsafe { MetalComputeGraph::new(ctx, &chain_passes) }.expect("build 20-pass ICB graph");
+    assert!(chain_graph.uses_indirect_command_buffer());
+    replay_generic_graph(&chain_graph, 5);
+    drop(chain_graph);
+
+    assert!(chain_buf.as_slice::<u32>(n).iter().all(|&v| v == 100));
 }
 
 #[test]

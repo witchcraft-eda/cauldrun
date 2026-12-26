@@ -4,7 +4,7 @@ Zero-allocation parallel execution, topology-aware work-stealing, and pure-Rust 
 
 ```toml
 [dependencies]
-cauldrun = "0.2"
+cauldrun = "0.3"
 ```
 
 Default features enable `scheduler` (`core` + `std`). Disable default features for `#![no_std]` + `alloc`, or enable `features = ["full"]` for `scheduler`, `metal`, `hip`, and `cluster`.

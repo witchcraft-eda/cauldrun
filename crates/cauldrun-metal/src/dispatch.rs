@@ -244,11 +244,16 @@ impl<'a> MetalDispatchSpec<'a> {
 /// and buffers for `'a`.
 ///
 /// Validates every pass's geometry, bindings, inline byte lengths, and threadgroup memory limits
-/// once at construction, then replays all passes in a single serial `MTLComputeCommandEncoder`
-/// + `MTLCommandBuffer` on each [`Self::launch_timed`] call.
+/// once at construction. When the Apple GPU and passes support Metal compute Indirect Command
+/// Buffers (`MTLIndirectCommandBuffer`), all passes are pre-encoded once into a GPU-resident
+/// ICB and replayed in a single `executeCommandsInBuffer:withRange:` call on every
+/// [`Self::launch_timed`] invocation; passes using inline `setBytes` seamlessly fall back to
+/// single-encoder serial dispatch.
 pub struct MetalComputeGraph<'a> {
     ctx: &'a MetalContext,
     passes: Vec<MetalDispatchSpec<'a>>,
+    #[cfg(all(target_vendor = "apple", not(miri)))]
+    indirect: Option<crate::ffi::RawIndirectGraph>,
 }
 
 impl<'a> MetalComputeGraph<'a> {
@@ -280,9 +285,13 @@ impl<'a> MetalComputeGraph<'a> {
                 validate_dispatch_pass(pass, max_tg_mem)?;
             }
 
+            // SAFETY: Caller guarantees buffer/pipeline lifetimes for `'a` and valid shader ABI.
+            let indirect = unsafe { ctx.raw_device().try_build_indirect_graph(passes) };
+
             Ok(Self {
                 ctx,
                 passes: passes.to_vec(),
+                indirect,
             })
         }
     }
@@ -293,14 +302,54 @@ impl<'a> MetalComputeGraph<'a> {
         self.passes.len()
     }
 
-    /// Execute the entire recorded pass sequence in one serial Metal encoder (honoring the global
-    /// interactive arbiter) and return hardware/wall timing telemetry.
+    /// Return `true` when this graph replays through a pre-encoded `MTLIndirectCommandBuffer`.
+    #[inline]
+    pub fn uses_indirect_command_buffer(&self) -> bool {
+        #[cfg(all(target_vendor = "apple", not(miri)))]
+        {
+            self.indirect.is_some()
+        }
+
+        #[cfg(not(all(target_vendor = "apple", not(miri))))]
+        {
+            false
+        }
+    }
+
+    /// Execute the entire recorded pass sequence (via pre-encoded `MTLIndirectCommandBuffer`
+    /// replay when unleased or interactive, or time-sliced serial encoding under batch leases)
+    /// and return hardware/wall timing telemetry.
     ///
     /// # Errors
     ///
     /// Returns [`MetalError::Unavailable`] on non-Apple targets or [`MetalError::ExecutionFailed`]
     /// if GPU submission or completion fails.
     pub fn launch_timed(&self) -> Result<MetalDispatchReceipt, MetalError> {
+        #[cfg(all(target_vendor = "apple", not(miri)))]
+        {
+            let arbiter = cauldrun_core::accelerator::device_scheduler();
+            let prio = arbiter.priority();
+            if let Some(ref icb) = self.indirect
+                && arbiter.slice_budget(prio).is_none()
+            {
+                // SAFETY: `MetalComputeGraph::new` validated every pass and holds borrows for `'a`.
+                let timing = unsafe { self.ctx.raw_device().execute_indirect_graph(icb)? };
+                let receipt = MetalDispatchReceipt {
+                    gpu_start_s: timing.gpu_start_s,
+                    gpu_end_s: timing.gpu_end_s,
+                    wall_elapsed_us: timing.wall_elapsed_us,
+                };
+                cauldrun_core::trace::record_gpu_slice(
+                    receipt.gpu_start_s,
+                    receipt.gpu_end_s,
+                    receipt.effective_elapsed_us(),
+                    false,
+                );
+                arbiter.record_unchunked();
+                return Ok(receipt);
+            }
+        }
+
         // SAFETY: `MetalComputeGraph::new` validated every pass and the caller established the
         // shader ABI / exclusive-access invariant for the lifetime `'a` of this graph.
         unsafe { self.ctx.execute_batch_timed(&self.passes) }

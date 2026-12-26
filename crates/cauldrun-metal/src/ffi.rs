@@ -31,6 +31,16 @@ mod apple {
     const MTL_BARRIER_SCOPE_BUFFERS: usize = 1;
     const MTL_PIPELINE_OPTION_NONE: usize = 0;
     const MTL_PIPELINE_OPTION_FAIL_ON_BINARY_ARCHIVE_MISS: usize = 1 << 2;
+    const MTL_INDIRECT_COMMAND_TYPE_CONCURRENT_DISPATCH: usize = 1 << 5;
+    const MTL_INDIRECT_COMMAND_TYPE_CONCURRENT_DISPATCH_THREADS: usize = 1 << 6;
+    const MTL_RESOURCE_USAGE_READ_WRITE: usize = (1 << 0) | (1 << 1);
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct NsRange {
+        location: usize,
+        length: usize,
+    }
 
     static TMP_ARCHIVE_SEQ: AtomicU64 = AtomicU64::new(0);
 
@@ -575,6 +585,7 @@ mod apple {
         pub(super) raw: Id,
         pub(crate) max_threads_per_threadgroup: usize,
         pub(crate) thread_execution_width: usize,
+        pub(crate) supports_indirect_command_buffers: bool,
     }
 
     // SAFETY: `MTLComputePipelineState` is thread-safe and immutable after creation.
@@ -584,11 +595,23 @@ mod apple {
     impl RawPipeline {
         unsafe fn from_owned_pso(pso: OwnedId) -> Self {
             let raw = pso.into_raw();
-            // SAFETY: Queries read-only `NSUInteger` properties on `MTLComputePipelineState`.
-            let (max_threads_per_threadgroup, thread_execution_width) = unsafe {
+            // SAFETY: Queries read-only properties on `MTLComputePipelineState`.
+            let (
+                max_threads_per_threadgroup,
+                thread_execution_width,
+                supports_indirect_command_buffers,
+            ) = unsafe {
+                let sel_icb = sel(b"supportIndirectCommandBuffers\0");
+                let icb = if responds_to_selector(raw, sel_icb) {
+                    msg_bool(raw, sel_icb)
+                } else {
+                    false
+                };
+
                 (
                     msg_usize(raw, sel(b"maxTotalThreadsPerThreadgroup\0")),
                     msg_usize(raw, sel(b"threadExecutionWidth\0")),
+                    icb,
                 )
             };
 
@@ -596,7 +619,30 @@ mod apple {
                 raw,
                 max_threads_per_threadgroup,
                 thread_execution_width,
+                supports_indirect_command_buffers,
             }
+        }
+    }
+
+    /// Retained `MTLIndirectCommandBuffer` pre-encoded with a fixed sequence of compute passes
+    /// for minimal-host-overhead GPU graph replay (`executeCommandsInBuffer:withRange:`).
+    pub(crate) struct RawIndirectGraph {
+        icb: Id,
+        command_count: usize,
+        used_buffers: Vec<Id>,
+    }
+
+    // SAFETY: `MTLIndirectCommandBuffer` is immutable once pre-encoded and safe to replay from
+    // any thread via `MTLComputeCommandEncoder::executeCommandsInBuffer:withRange:`; `used_buffers`
+    // pointers are kept alive for the `'a` borrow lifetime of the enclosing `MetalComputeGraph<'a>`.
+    unsafe impl Send for RawIndirectGraph {}
+    unsafe impl Sync for RawIndirectGraph {}
+
+    impl Drop for RawIndirectGraph {
+        fn drop(&mut self) {
+            let _pool = AutoreleasePool::push();
+            // SAFETY: Releases the `+1` retained `MTLIndirectCommandBuffer`.
+            unsafe { objc_release(self.icb) };
         }
     }
 
@@ -895,6 +941,70 @@ mod apple {
             let _pool = AutoreleasePool::push();
             let func = self.lookup_function(lib, fn_name)?;
 
+            // Prefer `MTLComputePipelineDescriptor` with `supportIndirectCommandBuffers = YES`
+            // so compiled pipelines can participate directly in `MTLIndirectCommandBuffer` graphs.
+            let pso_desc_cls = unsafe { objc_getClass(c"MTLComputePipelineDescriptor".as_ptr()) };
+            let can_use_desc = !pso_desc_cls.is_null()
+                && unsafe {
+                    responds_to_selector(
+                        self.device,
+                        sel(b"newComputePipelineStateWithDescriptor:options:reflection:error:\0"),
+                    )
+                };
+
+            if can_use_desc {
+                let (raw, pso_err) = unsafe {
+                    let allocd = msg_id(pso_desc_cls, sel(b"alloc\0"));
+                    let desc = OwnedId(if allocd.is_null() {
+                        std::ptr::null_mut()
+                    } else {
+                        msg_id(allocd, sel(b"init\0"))
+                    });
+
+                    if desc.as_raw().is_null() {
+                        (std::ptr::null_mut(), std::ptr::null_mut())
+                    } else {
+                        let fn_set_id: unsafe extern "C" fn(Id, Sel, Id) =
+                            std::mem::transmute(objc_msgSend as *const ());
+                        let fn_set_bool: unsafe extern "C" fn(Id, Sel, i8) =
+                            std::mem::transmute(objc_msgSend as *const ());
+                        let fn_new_pso_desc: unsafe extern "C" fn(
+                            Id,
+                            Sel,
+                            Id,
+                            usize,
+                            *mut Id,
+                            *mut Id,
+                        ) -> Id = std::mem::transmute(objc_msgSend as *const ());
+
+                        fn_set_id(desc.as_raw(), sel(b"setComputeFunction:\0"), func.as_raw());
+                        let sel_icb = sel(b"setSupportIndirectCommandBuffers:\0");
+                        if responds_to_selector(desc.as_raw(), sel_icb) {
+                            fn_set_bool(desc.as_raw(), sel_icb, 1);
+                        }
+
+                        let mut err: Id = std::ptr::null_mut();
+                        let pso = fn_new_pso_desc(
+                            self.device,
+                            sel(b"newComputePipelineStateWithDescriptor:options:reflection:error:\0"),
+                            desc.as_raw(),
+                            MTL_PIPELINE_OPTION_NONE,
+                            std::ptr::null_mut(),
+                            &mut err,
+                        );
+                        (pso, err)
+                    }
+                };
+
+                if !raw.is_null() {
+                    return Ok(unsafe { RawPipeline::from_owned_pso(OwnedId(raw)) });
+                }
+
+                // If descriptor creation failed on an older GPU, fall through to basic function
+                // pipeline creation before returning an error.
+                let _ = pso_err;
+            }
+
             let mut pso_err: Id = std::ptr::null_mut();
             // SAFETY: `-[MTLDevice newComputePipelineStateWithFunction:error:]` takes `(Id, Sel, Id, *mut Id) -> Id`.
             let new_pso: unsafe extern "C" fn(Id, Sel, Id, *mut Id) -> Id =
@@ -1060,6 +1170,12 @@ mod apple {
                                         sel(b"setComputeFunction:\0"),
                                         func.as_raw(),
                                     );
+                                    let sel_icb = sel(b"setSupportIndirectCommandBuffers:\0");
+                                    if responds_to_selector(pso_desc.as_raw(), sel_icb) {
+                                        let fn_set_bool: unsafe extern "C" fn(Id, Sel, i8) =
+                                            std::mem::transmute(objc_msgSend as *const ());
+                                        fn_set_bool(pso_desc.as_raw(), sel_icb, 1);
+                                    }
                                     fn_set_id(
                                         pso_desc.as_raw(),
                                         sel(b"setBinaryArchives:\0"),
@@ -1136,6 +1252,12 @@ mod apple {
                             sel(b"setComputeFunction:\0"),
                             func.as_raw(),
                         );
+                        let sel_icb = sel(b"setSupportIndirectCommandBuffers:\0");
+                        if responds_to_selector(pso_desc.as_raw(), sel_icb) {
+                            let fn_set_bool: unsafe extern "C" fn(Id, Sel, i8) =
+                                std::mem::transmute(objc_msgSend as *const ());
+                            fn_set_bool(pso_desc.as_raw(), sel_icb, 1);
+                        }
 
                         if !fresh_arch.as_raw().is_null() {
                             let mut add_err: Id = std::ptr::null_mut();
@@ -1313,6 +1435,259 @@ mod apple {
             })
         }
 
+        /// Attempt to build a pre-encoded `MTLIndirectCommandBuffer` graph for `passes`.
+        ///
+        /// Returns `Some(RawIndirectGraph)` when the device and every pass support Metal compute
+        /// ICBs (non-empty `passes`, no inline `setBytes`, and all pipelines compiled with
+        /// `supportIndirectCommandBuffers = YES`), or `None` so callers fall back cleanly to
+        /// direct serial command encoding.
+        ///
+        /// # Safety
+        /// Every pipeline and `SharedMetalBuffer` referenced by `passes` must remain alive and
+        /// uphold race-free exclusive output access across every subsequent replay of the returned
+        /// graph.
+        pub(crate) unsafe fn try_build_indirect_graph(
+            &self,
+            passes: &[MetalDispatchSpec<'_>],
+        ) -> Option<RawIndirectGraph> {
+            if passes.is_empty() {
+                return None;
+            }
+
+            let mut cmd_types: usize = 0;
+            let mut max_buf_bind: usize = 0;
+            let mut max_tgmem_bind: usize = 0;
+            let mut used_buffers: Vec<Id> = Vec::new();
+
+            for pass in passes {
+                if !pass.bytes.is_empty()
+                    || !pass
+                        .pipeline
+                        .raw_pipeline()
+                        .supports_indirect_command_buffers
+                {
+                    return None;
+                }
+
+                cmd_types |= if pass.dispatch_by_threadgroups {
+                    MTL_INDIRECT_COMMAND_TYPE_CONCURRENT_DISPATCH
+                } else {
+                    MTL_INDIRECT_COMMAND_TYPE_CONCURRENT_DISPATCH_THREADS
+                };
+
+                for b in pass.buffers {
+                    max_buf_bind = max_buf_bind.max(b.index + 1);
+                    let raw_buf = b.buffer.raw_buffer().raw;
+                    if !used_buffers.contains(&raw_buf) {
+                        used_buffers.push(raw_buf);
+                    }
+                }
+
+                for &(idx, _) in pass.threadgroup_mem {
+                    max_tgmem_bind = max_tgmem_bind.max(idx + 1);
+                }
+            }
+
+            let _pool = AutoreleasePool::push();
+
+            // SAFETY: Probes `MTLIndirectCommandBufferDescriptor` and device ICB factory method.
+            let (desc_cls, supported) = unsafe {
+                let desc_cls = objc_getClass(c"MTLIndirectCommandBufferDescriptor".as_ptr());
+                let has_new_icb = responds_to_selector(
+                    self.device,
+                    sel(b"newIndirectCommandBufferWithDescriptor:maxCommandCount:options:\0"),
+                );
+                (desc_cls, !desc_cls.is_null() && has_new_icb)
+            };
+            if !supported {
+                return None;
+            }
+
+            // SAFETY: Allocates descriptor, creates `MTLIndirectCommandBuffer`, and pre-encodes
+            // each pass into its indexed `MTLIndirectComputeCommand`.
+            let icb = unsafe {
+                let allocd = msg_id(desc_cls, sel(b"alloc\0"));
+                let desc = OwnedId(if allocd.is_null() {
+                    std::ptr::null_mut()
+                } else {
+                    msg_id(allocd, sel(b"init\0"))
+                });
+                if desc.as_raw().is_null() {
+                    return None;
+                }
+
+                let fn_set_usize: unsafe extern "C" fn(Id, Sel, usize) =
+                    std::mem::transmute(objc_msgSend as *const ());
+                let fn_set_bool: unsafe extern "C" fn(Id, Sel, i8) =
+                    std::mem::transmute(objc_msgSend as *const ());
+                let fn_new_icb: unsafe extern "C" fn(Id, Sel, Id, usize, usize) -> Id =
+                    std::mem::transmute(objc_msgSend as *const ());
+
+                fn_set_usize(desc.as_raw(), sel(b"setCommandTypes:\0"), cmd_types);
+                fn_set_bool(desc.as_raw(), sel(b"setInheritPipelineState:\0"), 0);
+                fn_set_bool(desc.as_raw(), sel(b"setInheritBuffers:\0"), 0);
+
+                let sel_max_kbuf = sel(b"setMaxKernelBufferBindCount:\0");
+                if responds_to_selector(desc.as_raw(), sel_max_kbuf) {
+                    fn_set_usize(desc.as_raw(), sel_max_kbuf, max_buf_bind.clamp(1, 31));
+                }
+
+                let sel_max_tg = sel(b"setMaxKernelThreadgroupMemoryBindCount:\0");
+                if max_tgmem_bind > 0 && responds_to_selector(desc.as_raw(), sel_max_tg) {
+                    fn_set_usize(desc.as_raw(), sel_max_tg, max_tgmem_bind.min(31));
+                }
+
+                let raw_icb = fn_new_icb(
+                    self.device,
+                    sel(b"newIndirectCommandBufferWithDescriptor:maxCommandCount:options:\0"),
+                    desc.as_raw(),
+                    passes.len(),
+                    MTL_RESOURCE_STORAGE_MODE_SHARED,
+                );
+                if raw_icb.is_null() {
+                    return None;
+                }
+                OwnedId(raw_icb)
+            };
+
+            // Pre-encode every compute pass once into the ICB.
+            unsafe {
+                let fn_cmd_at: unsafe extern "C" fn(Id, Sel, usize) -> Id =
+                    std::mem::transmute(objc_msgSend as *const ());
+                let fn_set_pso: unsafe extern "C" fn(Id, Sel, Id) =
+                    std::mem::transmute(objc_msgSend as *const ());
+                let fn_set_kbuf: unsafe extern "C" fn(Id, Sel, Id, usize, usize) =
+                    std::mem::transmute(objc_msgSend as *const ());
+                let fn_set_tgmem: unsafe extern "C" fn(Id, Sel, usize, usize) =
+                    std::mem::transmute(objc_msgSend as *const ());
+                let fn_dispatch: unsafe extern "C" fn(Id, Sel, MtlSize, MtlSize) =
+                    std::mem::transmute(objc_msgSend as *const ());
+
+                let sel_cmd_at = sel(b"indirectComputeCommandAtIndex:\0");
+                if !responds_to_selector(icb.as_raw(), sel_cmd_at) {
+                    return None;
+                }
+                let sel_set_pso = sel(b"setComputePipelineState:\0");
+                let sel_set_kbuf = sel(b"setKernelBuffer:offset:atIndex:\0");
+                let sel_set_tgmem = sel(b"setThreadgroupMemoryLength:atIndex:\0");
+                let sel_set_barrier = sel(b"setBarrier\0");
+                let sel_disp_groups =
+                    sel(b"concurrentDispatchThreadgroups:threadsPerThreadgroup:\0");
+                let sel_disp_threads = sel(b"concurrentDispatchThreads:threadsPerThreadgroup:\0");
+
+                for (idx, pass) in passes.iter().enumerate() {
+                    let cmd = fn_cmd_at(icb.as_raw(), sel_cmd_at, idx);
+                    if cmd.is_null() {
+                        return None;
+                    }
+
+                    fn_set_pso(cmd, sel_set_pso, pass.pipeline.raw_pipeline().raw);
+
+                    for b in pass.buffers {
+                        fn_set_kbuf(
+                            cmd,
+                            sel_set_kbuf,
+                            b.buffer.raw_buffer().raw,
+                            b.offset,
+                            b.index,
+                        );
+                    }
+
+                    for &(tg_idx, tg_len) in pass.threadgroup_mem {
+                        fn_set_tgmem(cmd, sel_set_tgmem, tg_len, tg_idx);
+                    }
+
+                    if pass.memory_barrier {
+                        msg_void(cmd, sel_set_barrier);
+                    }
+
+                    let disp_sel = if pass.dispatch_by_threadgroups {
+                        sel_disp_groups
+                    } else {
+                        sel_disp_threads
+                    };
+                    fn_dispatch(cmd, disp_sel, pass.grid, pass.threadgroup);
+                }
+            }
+
+            Some(RawIndirectGraph {
+                icb: icb.into_raw(),
+                command_count: passes.len(),
+                used_buffers,
+            })
+        }
+
+        /// Replay a pre-encoded [`RawIndirectGraph`] in one `executeCommandsInBuffer:withRange:`
+        /// call and wait cooperatively for completion, returning hardware GPU & wall-clock timing.
+        ///
+        /// # Safety
+        /// Caller guarantees every resource referenced inside `graph` remains alive and unaliased
+        /// on the CPU until return.
+        pub(crate) unsafe fn execute_indirect_graph(
+            &self,
+            graph: &RawIndirectGraph,
+        ) -> Result<RawTiming, MetalError> {
+            let _pool = AutoreleasePool::push();
+            let t0 = Instant::now();
+
+            // SAFETY: Allocates an autoreleased command buffer and compute encoder within `_pool`.
+            let cmd =
+                unsafe { msg_id(self.queue, sel(b"commandBufferWithUnretainedReferences\0")) };
+            if cmd.is_null() {
+                return Err(MetalError::ExecutionFailed {
+                    message: "failed to allocate MTLCommandBuffer for indirect graph".into(),
+                });
+            }
+
+            let enc = unsafe { msg_id(cmd, sel(b"computeCommandEncoder\0")) };
+            if enc.is_null() {
+                return Err(MetalError::ExecutionFailed {
+                    message: "failed to create MTLComputeCommandEncoder for indirect graph".into(),
+                });
+            }
+
+            // SAFETY: Declares residency/hazard usage for every referenced buffer, then replays
+            // the entire pre-encoded ICB range in one command.
+            unsafe {
+                let fn_use_res: unsafe extern "C" fn(Id, Sel, Id, usize) =
+                    std::mem::transmute(objc_msgSend as *const ());
+                let fn_exec_icb: unsafe extern "C" fn(Id, Sel, Id, NsRange) =
+                    std::mem::transmute(objc_msgSend as *const ());
+
+                let sel_use_res = sel(b"useResource:usage:\0");
+                for &buf_id in &graph.used_buffers {
+                    fn_use_res(enc, sel_use_res, buf_id, MTL_RESOURCE_USAGE_READ_WRITE);
+                }
+
+                fn_exec_icb(
+                    enc,
+                    sel(b"executeCommandsInBuffer:withRange:\0"),
+                    graph.icb,
+                    NsRange {
+                        location: 0,
+                        length: graph.command_count,
+                    },
+                );
+                msg_void(enc, sel(b"endEncoding\0"));
+                msg_void(cmd, sel(b"commit\0"));
+                wait_command_buffer_cooperative(cmd);
+            }
+
+            let wall_elapsed_us = t0.elapsed().as_micros().min(u64::MAX as u128) as u64;
+            let status = unsafe { msg_usize(cmd, sel(b"status\0")) };
+            if status == MTL_COMMAND_BUFFER_STATUS_ERROR {
+                let message = unsafe { nserror_description(msg_id(cmd, sel(b"error\0"))) };
+                return Err(MetalError::ExecutionFailed { message });
+            }
+
+            let (gpu_start_s, gpu_end_s) = unsafe { query_gpu_timestamps(cmd) };
+            Ok(RawTiming {
+                gpu_start_s,
+                gpu_end_s,
+                wall_elapsed_us,
+            })
+        }
+
         /// Encode `passes` into one retained `MTLCommandBuffer`, commit immediately without
         /// blocking, and return a [`RawFlight`] completion handle.
         ///
@@ -1359,4 +1734,6 @@ mod apple {
 }
 
 #[cfg(all(target_vendor = "apple", not(miri)))]
-pub(super) use apple::{DeviceInfo, RawDevice, RawFlight, RawPipeline, RawSharedBuffer, RawTiming};
+pub(super) use apple::{
+    DeviceInfo, RawDevice, RawFlight, RawIndirectGraph, RawPipeline, RawSharedBuffer, RawTiming,
+};
