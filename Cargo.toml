@@ -14,6 +14,7 @@ categories = ["concurrency", "hardware-support", "science"]
 cauldrun-core = { path = "crates/cauldrun-core", version = "0.1.0", default-features = false }
 cauldrun-scheduler = { path = "crates/cauldrun-scheduler", version = "0.1.0" }
 cauldrun-metal = { path = "crates/cauldrun-metal", version = "0.1.0" }
+cauldrun-hip = { path = "crates/cauldrun-hip", version = "0.1.0" }
 dyn-stack = { version = "0.13.2", default-features = false }
 thiserror = { version = "2", default-features = false }
 
@@ -35,8 +36,8 @@ repository.workspace = true
 categories.workspace = true
 readme = "README.md"
 exclude = [".github/"]
-keywords = ["scheduler", "work-stealing", "metal", "concurrency", "numa"]
-description = "Zero-allocation parallel execution, topology-aware work-stealing scheduler, and Apple Metal compute runtime"
+keywords = ["scheduler", "work-stealing", "metal", "hip", "concurrency"]
+description = "Zero-allocation parallel execution, topology-aware work-stealing scheduler, and Metal/HIP compute runtimes"
 
 [lints]
 workspace = true
@@ -50,7 +51,8 @@ core = []
 std = ["cauldrun-core/std"]
 scheduler = ["std", "dep:cauldrun-scheduler"]
 metal = ["std", "dep:cauldrun-metal"]
-full = ["scheduler", "metal"]
+hip = ["std", "dep:cauldrun-hip"]
+full = ["scheduler", "metal", "hip"]
 trace = [
     "std",
     "cauldrun-core/trace",
@@ -62,6 +64,7 @@ trace = [
 cauldrun-core = { workspace = true, features = ["alloc"] }
 cauldrun-scheduler = { workspace = true, optional = true }
 cauldrun-metal = { workspace = true, optional = true }
+cauldrun-hip = { workspace = true, optional = true }
 
 [[example]]
 name = "work_scheduler"
@@ -74,6 +77,10 @@ required-features = ["scheduler"]
 [[example]]
 name = "metal_compute"
 required-features = ["metal"]
+
+[[example]]
+name = "hip_compute"
+required-features = ["hip"]
 
 [[bench]]
 name = "runtime_bench"

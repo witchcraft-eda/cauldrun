@@ -33,11 +33,18 @@ fn env_flag_truthy(key: &str) -> bool {
         .unwrap_or(false)
 }
 
-/// Returns `true` when `CAULDRUN_DISABLE_METAL` explicitly disables GPU execution.
+/// Returns `true` when `CAULDRUN_DISABLE_METAL` explicitly disables Apple Metal GPU execution.
 #[cfg(feature = "std")]
 #[inline]
 pub fn metal_disabled_by_env() -> bool {
     env_flag_truthy("CAULDRUN_DISABLE_METAL")
+}
+
+/// Returns `true` when `CAULDRUN_DISABLE_HIP` explicitly disables AMD HIP GPU execution.
+#[cfg(feature = "std")]
+#[inline]
+pub fn hip_disabled_by_env() -> bool {
+    env_flag_truthy("CAULDRUN_DISABLE_HIP")
 }
 
 #[cfg(feature = "std")]

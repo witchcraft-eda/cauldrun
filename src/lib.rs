@@ -12,6 +12,9 @@ pub use cauldrun_scheduler as scheduler;
 #[cfg(feature = "metal")]
 pub use cauldrun_metal as metal;
 
+#[cfg(feature = "hip")]
+pub use cauldrun_hip as hip;
+
 pub use cauldrun_core::{
     Cancelled, CoprocessorThresholds, DeterministicBackend, DeviceScheduler, Executor, Fission,
     JobPriority, KernelPreference, LANE_ALIGN, MatrixUnitGovernor, MatrixUnitLease, MemBuffer,
@@ -20,7 +23,7 @@ pub use cauldrun_core::{
 
 #[cfg(feature = "std")]
 pub use cauldrun_core::{
-    default_matrix_governor, device_scheduler, metal_disabled_by_env,
+    default_matrix_governor, device_scheduler, hip_disabled_by_env, metal_disabled_by_env,
     register_default_matrix_governor, register_device_scheduler, register_metal_uma_probe,
     unified_memory_available,
 };
@@ -47,6 +50,18 @@ pub use cauldrun_metal::{
     MetalPod, MtlSize, SharedBufferLease, SharedMetalArena, SharedMetalBuffer, align_metal_bytes,
     checked_align_metal_bytes, checked_f64_to_ds, ds_to_f64, f64_to_ds,
 };
+
+#[cfg(feature = "hip")]
+pub use cauldrun_hip::{
+    DS_FLOAT2_HIP_HEADER, Dim3, HIP_BUFFER_ALIGN, HipArchFamily, HipArena, HipArenaStats,
+    HipBuffer, HipBufferLease, HipCacheStats, HipCompileOptions, HipContext, HipDeviceInfo,
+    HipError, HipEvent, HipFlight, HipFp64Preference, HipKernelArgs, HipPipeline, HipPod,
+    PinnedBufferLease, PinnedHostBuffer, align_hip_bytes, c64_to_dsc, checked_align_hip_bytes,
+    dsc_to_c64,
+};
+
+#[cfg(all(feature = "hip", not(feature = "metal")))]
+pub use cauldrun_hip::{checked_f64_to_ds, ds_to_f64, f64_to_ds};
 
 #[cfg(test)]
 mod tests {

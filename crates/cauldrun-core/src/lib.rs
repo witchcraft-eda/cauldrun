@@ -26,8 +26,8 @@ pub use dyn_stack::{MemStack, StackReq};
 pub use accelerator::{DeviceScheduler, JobPriority};
 #[cfg(feature = "std")]
 pub use accelerator::{
-    device_scheduler, metal_disabled_by_env, register_device_scheduler, register_metal_uma_probe,
-    unified_memory_available,
+    device_scheduler, hip_disabled_by_env, metal_disabled_by_env, register_device_scheduler,
+    register_metal_uma_probe, unified_memory_available,
 };
 
 pub use coprocessor::{
