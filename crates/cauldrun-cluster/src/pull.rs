@@ -1,8 +1,9 @@
 //! TLS 1.3 mutual-TLS pull-based peer worker pool ([`PullCoordinator`] + [`PullWorker`]) for
 //! owned hardware (zero open worker firewall ports, zero SSH), enforcing X.509-embedded attested
 //! [`AttestedClaims`] trust-zone policies, live [`CertRevocationList`] checks, hot certificate
-//! rotation, polite workstation throttling (`MemoryBudget` + desktop GPU yield + `PauseBarrier`
-//! drain), `< 50 ms` remote cancellation, and automatic worker-drop retry.
+//! rotation, heterogeneous cost-tier routing, adaptive straggler speculation with checkpointed
+//! preemption recovery, polite workstation throttling (`MemoryBudget` + desktop GPU yield +
+//! `PauseBarrier` drain), `< 50 ms` remote cancellation, and automatic worker-drop retry.
 #![forbid(unsafe_code)]
 
 use crate::pairing::{PairingServer, PairingSession};
@@ -46,7 +47,51 @@ pub enum CostTierPolicy {
     LowestCostOnly,
 }
 
-/// Heterogeneous hardware & cost-tier routing preferences passed to
+/// Adaptive straggler speculation and checkpointed preemption recovery policy for
+/// [`PullCoordinator::submit_job_with_routing`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct StragglerPolicy {
+    /// Enable speculative backup execution on idle peers when a running chunk lags behind peers.
+    pub enabled: bool,
+    /// Straggler trigger threshold expressed as a percentage of median completed chunk latency
+    /// (e.g. `200` = `2.0×` median latency).
+    pub slowdown_factor_x100: u32,
+    /// Minimum completed chunk samples before latency-based speculation activates.
+    pub min_completed_samples: usize,
+    /// Minimum wall-clock age before a running chunk is eligible for latency-based speculation.
+    pub min_straggler_age: Duration,
+    /// Immediately migrate paused chunks (reported via `ChunkPaused` when a peer yields to
+    /// foreground desktop GPU work or `PauseBarrier`) to idle peers, passing any saved checkpoint.
+    pub speculate_on_pause: bool,
+}
+
+impl Default for StragglerPolicy {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            slowdown_factor_x100: 200,
+            min_completed_samples: 2,
+            min_straggler_age: Duration::from_millis(20),
+            speculate_on_pause: true,
+        }
+    }
+}
+
+impl StragglerPolicy {
+    /// Standard adaptive speculation preset (`2.0×` median latency threshold + immediate pause
+    /// migration with checkpoint forwarding).
+    pub const fn adaptive() -> Self {
+        Self {
+            enabled: true,
+            slowdown_factor_x100: 200,
+            min_completed_samples: 2,
+            min_straggler_age: Duration::from_millis(20),
+            speculate_on_pause: true,
+        }
+    }
+}
+
+/// Heterogeneous hardware, cost-tier, and straggler-recovery routing preferences passed to
 /// [`PullCoordinator::submit_job_with_routing`].
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct ClusterRoutingOptions {
@@ -59,6 +104,8 @@ pub struct ClusterRoutingOptions {
     pub require_gpu: bool,
     /// Minimum advertised GPU VRAM working-set bytes (`0` = unconstrained).
     pub min_vram_bytes: u64,
+    /// Adaptive straggler speculation & checkpointed preemption recovery policy.
+    pub straggler_policy: StragglerPolicy,
 }
 
 /// Polite workstation resource-governance configuration for a [`PullWorker`].
@@ -127,12 +174,17 @@ impl TlsPeerIo {
     }
 }
 
+enum PendingCancel {
+    Job(u64),
+    Chunk(u64, u64),
+}
+
 struct RegisteredPullPeer {
     cert_serial: Vec<u8>,
     claims: AttestedClaims,
     capabilities: WorkerCapabilities,
     io: Mutex<TlsPeerIo>,
-    pending_cancels: Mutex<Vec<u64>>,
+    pending_cancels: Mutex<Vec<PendingCancel>>,
     synced_blobs: Mutex<HashSet<BlobDigest>>,
     alive: AtomicBool,
 }
@@ -143,21 +195,31 @@ impl RegisteredPullPeer {
             return;
         }
 
-        if let Ok(mut pending) = self.pending_cancels.lock()
-            && !pending.contains(&job_id)
-        {
-            pending.push(job_id);
+        if let Ok(mut pending) = self.pending_cancels.lock() {
+            pending.push(PendingCancel::Job(job_id));
         }
 
-        // Fast-path immediate send if I/O is currently idle; otherwise the active chunk loop
-        // drains `pending_cancels` within <= 5 ms.
+        if let Ok(mut io) = self.io.try_lock() {
+            self.flush_pending_cancels_locked(&mut io);
+        }
+    }
+
+    fn request_cancel_chunk(&self, job_id: u64, chunk_id: u64) {
+        if !self.alive.load(Ordering::Acquire) {
+            return;
+        }
+
+        if let Ok(mut pending) = self.pending_cancels.lock() {
+            pending.push(PendingCancel::Chunk(job_id, chunk_id));
+        }
+
         if let Ok(mut io) = self.io.try_lock() {
             self.flush_pending_cancels_locked(&mut io);
         }
     }
 
     fn flush_pending_cancels_locked(&self, io: &mut TlsPeerIo) {
-        let jobs = {
+        let items = {
             let mut pending = self
                 .pending_cancels
                 .lock()
@@ -165,8 +227,14 @@ impl RegisteredPullPeer {
             std::mem::take(&mut *pending)
         };
 
-        for job_id in jobs {
-            let _ = io.write_msg(&WireMessage::CancelJob { job_id });
+        for item in items {
+            let msg = match item {
+                PendingCancel::Job(job_id) => WireMessage::CancelJob { job_id },
+                PendingCancel::Chunk(job_id, chunk_id) => {
+                    WireMessage::CancelChunk { job_id, chunk_id }
+                }
+            };
+            let _ = io.write_msg(&msg);
         }
     }
 
@@ -175,6 +243,7 @@ impl RegisteredPullPeer {
         io: &mut TlsPeerIo,
         digests: &[BlobDigest],
         blobs: &HashMap<BlobDigest, Arc<[u8]>>,
+        extra_blob: Option<(BlobDigest, &Arc<[u8]>)>,
     ) -> Result<u64, ClusterError> {
         let mut to_check = Vec::new();
         {
@@ -183,6 +252,12 @@ impl RegisteredPullPeer {
                 if !synced.contains(&d) && !to_check.contains(&d) {
                     to_check.push(d);
                 }
+            }
+            if let Some((d, _)) = extra_blob
+                && !synced.contains(&d)
+                && !to_check.contains(&d)
+            {
+                to_check.push(d);
             }
         }
 
@@ -194,43 +269,63 @@ impl RegisteredPullPeer {
             digests: to_check.clone(),
         })?;
 
-        let missing = match io.read_msg_blocking(Duration::from_secs(10))? {
-            WireMessage::MissingBlobs { digests } => digests,
-            other => {
-                return Err(ClusterError::Protocol {
-                    message: format!(
-                        "expected MissingBlobs from pull worker `{}`, got {other:?}",
-                        self.claims.node_id
-                    ),
-                });
+        let missing = loop {
+            match io.read_msg_blocking(Duration::from_secs(10))? {
+                WireMessage::MissingBlobs { digests } => break digests,
+                // Drain late messages from an earlier superseded speculative attempt.
+                WireMessage::ChunkCompleted { .. }
+                | WireMessage::ChunkFailed { .. }
+                | WireMessage::ChunkCheckpoint { .. }
+                | WireMessage::ChunkPaused { .. } => continue,
+                other => {
+                    return Err(ClusterError::Protocol {
+                        message: format!(
+                            "expected MissingBlobs from pull worker `{}`, got {other:?}",
+                            self.claims.node_id
+                        ),
+                    });
+                }
             }
         };
 
         let mut uploaded = 0u64;
 
         for digest in missing {
-            let data = blobs.get(&digest).ok_or_else(|| ClusterError::Protocol {
-                message: format!("chunk references unknown local blob {digest}"),
-            })?;
+            let data = if let Some((extra_d, extra_bytes)) = extra_blob
+                && extra_d == digest
+            {
+                extra_bytes
+            } else {
+                blobs.get(&digest).ok_or_else(|| ClusterError::Protocol {
+                    message: format!("chunk references unknown local blob {digest}"),
+                })?
+            };
 
             io.write_msg(&WireMessage::PutBlob {
                 digest,
                 data: data.to_vec(),
             })?;
 
-            match io.read_msg_blocking(Duration::from_secs(30))? {
-                WireMessage::PutBlobAck {
-                    digest: ack_digest, ..
-                } if ack_digest == digest => {
-                    uploaded += 1;
-                }
-                other => {
-                    return Err(ClusterError::Protocol {
-                        message: format!(
-                            "expected PutBlobAck from pull worker `{}`, got {other:?}",
-                            self.claims.node_id
-                        ),
-                    });
+            loop {
+                match io.read_msg_blocking(Duration::from_secs(30))? {
+                    WireMessage::PutBlobAck {
+                        digest: ack_digest, ..
+                    } if ack_digest == digest => {
+                        uploaded += 1;
+                        break;
+                    }
+                    WireMessage::ChunkCompleted { .. }
+                    | WireMessage::ChunkFailed { .. }
+                    | WireMessage::ChunkCheckpoint { .. }
+                    | WireMessage::ChunkPaused { .. } => continue,
+                    other => {
+                        return Err(ClusterError::Protocol {
+                            message: format!(
+                                "expected PutBlobAck from pull worker `{}`, got {other:?}",
+                                self.claims.node_id
+                            ),
+                        });
+                    }
                 }
             }
         }
@@ -533,7 +628,8 @@ impl PullCoordinator {
     }
 
     /// Submit `job` with strict trust-zone policy enforcement, heterogeneous cost-tier & GPU
-    /// capability routing ([`ClusterRoutingOptions`]), and streaming chunk progress.
+    /// capability routing, adaptive straggler speculation with checkpoint migration, and
+    /// streaming chunk progress.
     ///
     /// # Errors
     ///
@@ -562,6 +658,7 @@ impl PullCoordinator {
                 job_id,
                 results: Vec::new(),
                 retries: 0,
+                speculations: 0,
                 blobs_uploaded: 0,
             });
         }
@@ -621,15 +718,28 @@ impl PullCoordinator {
         struct PendingItem {
             slot_idx: usize,
             attempts: u32,
+            is_speculative: bool,
+        }
+
+        #[derive(Clone, Copy)]
+        struct InFlightAttempt {
+            peer_idx: usize,
+            started_at: Instant,
+            paused: bool,
         }
 
         struct SharedState {
             queue: VecDeque<PendingItem>,
             results: Vec<Option<ChunkResult>>,
+            checkpoints: Vec<Option<(BlobDigest, Arc<[u8]>)>>,
+            active_attempts: Vec<Vec<InFlightAttempt>>,
+            speculated_slots: Vec<bool>,
+            completed_durations_us: Vec<u64>,
             completed: usize,
             in_flight: usize,
             active_workers: usize,
             retries: u32,
+            speculations: u32,
             blobs_uploaded: u64,
             error: Option<ClusterError>,
             aborted: bool,
@@ -641,6 +751,7 @@ impl PullCoordinator {
             queue.push_back(PendingItem {
                 slot_idx,
                 attempts: 0,
+                is_speculative: false,
             });
         }
 
@@ -648,10 +759,15 @@ impl PullCoordinator {
             Mutex::new(SharedState {
                 queue,
                 results: vec![None; total_chunks],
+                checkpoints: vec![None; total_chunks],
+                active_attempts: vec![Vec::new(); total_chunks],
+                speculated_slots: vec![false; total_chunks],
+                completed_durations_us: Vec::with_capacity(total_chunks),
                 completed: 0,
                 in_flight: 0,
                 active_workers: eligible.len(),
                 retries: 0,
+                speculations: 0,
                 blobs_uploaded: 0,
                 error: None,
                 aborted: false,
@@ -689,17 +805,20 @@ impl PullCoordinator {
         });
 
         let progress_ref = &on_progress;
+        let straggler_policy = routing.straggler_policy;
+        let eligible_ref = &eligible;
 
         thread::scope(|scope| {
-            for peer in &eligible {
+            for (peer_idx, peer) in eligible.iter().enumerate() {
                 let peer = Arc::clone(peer);
                 let shared = Arc::clone(&shared);
                 let cancel = cancel.clone();
 
                 scope.spawn(move || {
                     loop {
-                        let item = {
+                        let (item, checkpoint_blob) = {
                             let mut st = shared.0.lock().unwrap_or_else(|e| e.into_inner());
+
                             loop {
                                 if st.aborted || cancel.is_cancelled() {
                                     st.active_workers = st.active_workers.saturating_sub(1);
@@ -708,8 +827,18 @@ impl PullCoordinator {
                                 }
 
                                 if let Some(next) = st.queue.pop_front() {
+                                    if st.results[next.slot_idx].is_some() {
+                                        continue;
+                                    }
+
+                                    let ckpt = st.checkpoints[next.slot_idx].clone();
                                     st.in_flight += 1;
-                                    break next;
+                                    st.active_attempts[next.slot_idx].push(InFlightAttempt {
+                                        peer_idx,
+                                        started_at: Instant::now(),
+                                        paused: false,
+                                    });
+                                    break (next, ckpt);
                                 }
 
                                 if st.completed == total_chunks || st.in_flight == 0 {
@@ -718,7 +847,89 @@ impl PullCoordinator {
                                     return;
                                 }
 
-                                st = shared.1.wait(st).unwrap_or_else(|e| e.into_inner());
+                                // Check if an incomplete in-flight chunk is paused or lagging
+                                // behind the fleet median so this idle peer can speculate.
+                                if straggler_policy.enabled || straggler_policy.speculate_on_pause {
+                                    let threshold_us = if straggler_policy.enabled
+                                        && st.completed_durations_us.len()
+                                            >= straggler_policy.min_completed_samples
+                                    {
+                                        let med = median_u64(&st.completed_durations_us);
+                                        let scaled = med.saturating_mul(u64::from(
+                                            straggler_policy.slowdown_factor_x100.max(100),
+                                        )) / 100;
+                                        let floor = straggler_policy
+                                            .min_straggler_age
+                                            .as_micros()
+                                            .min(u64::MAX as u128)
+                                            as u64;
+                                        Some(scaled.max(floor))
+                                    } else {
+                                        None
+                                    };
+
+                                    let mut candidate: Option<usize> = None;
+                                    for slot_idx in 0..total_chunks {
+                                        if st.results[slot_idx].is_some()
+                                            || st.speculated_slots[slot_idx]
+                                        {
+                                            continue;
+                                        }
+
+                                        let attempts = &st.active_attempts[slot_idx];
+                                        if attempts.is_empty()
+                                            || attempts.iter().any(|a| a.peer_idx == peer_idx)
+                                        {
+                                            continue;
+                                        }
+
+                                        let pause_trigger = straggler_policy.speculate_on_pause
+                                            && attempts.iter().any(|a| a.paused);
+                                        let latency_trigger = threshold_us.is_some_and(|thr| {
+                                            attempts.iter().any(|a| {
+                                                (a.started_at.elapsed().as_micros() as u64) >= thr
+                                            })
+                                        });
+
+                                        if pause_trigger || latency_trigger {
+                                            candidate = Some(slot_idx);
+                                            break;
+                                        }
+                                    }
+
+                                    if let Some(slot_idx) = candidate {
+                                        st.speculated_slots[slot_idx] = true;
+                                        st.speculations = st.speculations.saturating_add(1);
+                                        st.in_flight += 1;
+                                        st.active_attempts[slot_idx].push(InFlightAttempt {
+                                            peer_idx,
+                                            started_at: Instant::now(),
+                                            paused: false,
+                                        });
+                                        let ckpt = st.checkpoints[slot_idx].clone();
+                                        break (
+                                            PendingItem {
+                                                slot_idx,
+                                                attempts: 0,
+                                                is_speculative: true,
+                                            },
+                                            ckpt,
+                                        );
+                                    }
+                                }
+
+                                let wait_dur = if straggler_policy.enabled
+                                    || straggler_policy.speculate_on_pause
+                                {
+                                    Duration::from_millis(5)
+                                } else {
+                                    Duration::from_millis(50)
+                                };
+                                let (next_st, _) = shared
+                                    .1
+                                    .wait_timeout(st, wait_dur)
+                                    .unwrap_or_else(|e| e.into_inner());
+                                st = next_st;
                             }
                         };
 
@@ -726,13 +937,21 @@ impl PullCoordinator {
                         let seed = deterministic_chunk_seed(job.job_seed, spec.chunk_id);
                         let timeout_ms =
                             job.limits.chunk_timeout.as_millis().min(u64::MAX as u128) as u64;
+                        let attempt_start = Instant::now();
 
-                        let exec_res = (|| -> Result<(Vec<u8>, u64), ClusterError> {
+                        enum AttemptOutcome {
+                            Completed(Vec<u8>, u64),
+                            Superseded,
+                        }
+
+                        let exec_res = (|| -> Result<AttemptOutcome, ClusterError> {
                             let mut io = peer.io.lock().unwrap_or_else(|e| e.into_inner());
+                            let extra = checkpoint_blob.as_ref().map(|(d, b)| (*d, b));
                             let uploaded = peer.ensure_blobs_synced_locked(
                                 &mut io,
                                 &spec.blob_digests,
                                 &job.blobs,
+                                extra,
                             )?;
 
                             if cancel.is_cancelled() {
@@ -748,6 +967,7 @@ impl PullCoordinator {
                                 max_memory_bytes: job.limits.max_memory_bytes,
                                 timeout_ms,
                                 blob_digests: spec.blob_digests.clone(),
+                                checkpoint_digest: checkpoint_blob.as_ref().map(|(d, _)| *d),
                                 payload: spec.payload.clone(),
                             })?;
 
@@ -761,32 +981,86 @@ impl PullCoordinator {
                                     return Err(ClusterError::Cancelled);
                                 }
 
+                                // Fast exit if another peer already won this chunk via speculation!
+                                {
+                                    let st = shared.0.lock().unwrap_or_else(|e| e.into_inner());
+                                    if st.results[item.slot_idx].is_some() {
+                                        let _ = io.write_msg(&WireMessage::CancelChunk {
+                                            job_id,
+                                            chunk_id: spec.chunk_id,
+                                        });
+                                        return Ok(AttemptOutcome::Superseded);
+                                    }
+                                }
+
                                 if Instant::now() >= deadline {
-                                    let _ = io.write_msg(&WireMessage::CancelJob { job_id });
+                                    let _ = io.write_msg(&WireMessage::CancelChunk {
+                                        job_id,
+                                        chunk_id: spec.chunk_id,
+                                    });
                                     return Err(ClusterError::Timeout {
                                         chunk_id: spec.chunk_id,
                                     });
                                 }
 
                                 match io.poll_msg()? {
+                                    Some(WireMessage::ChunkCheckpoint {
+                                        job_id: r_job,
+                                        chunk_id: r_chunk,
+                                        checkpoint_digest,
+                                        data,
+                                    }) if r_job == job_id && r_chunk == spec.chunk_id => {
+                                        if BlobDigest::compute(&data) == checkpoint_digest {
+                                            let mut st =
+                                                shared.0.lock().unwrap_or_else(|e| e.into_inner());
+                                            st.checkpoints[item.slot_idx] =
+                                                Some((checkpoint_digest, Arc::from(data)));
+                                            shared.1.notify_all();
+                                        }
+                                    }
+                                    Some(WireMessage::ChunkPaused {
+                                        job_id: r_job,
+                                        chunk_id: r_chunk,
+                                        ..
+                                    }) if r_job == job_id && r_chunk == spec.chunk_id => {
+                                        let mut st =
+                                            shared.0.lock().unwrap_or_else(|e| e.into_inner());
+                                        for a in &mut st.active_attempts[item.slot_idx] {
+                                            if a.peer_idx == peer_idx {
+                                                a.paused = true;
+                                            }
+                                        }
+                                        shared.1.notify_all();
+                                    }
                                     Some(WireMessage::ChunkCompleted {
                                         job_id: r_job,
                                         chunk_id: r_chunk,
                                         payload,
                                     }) if r_job == job_id && r_chunk == spec.chunk_id => {
-                                        return Ok((payload, uploaded));
+                                        return Ok(AttemptOutcome::Completed(payload, uploaded));
                                     }
                                     Some(WireMessage::ChunkFailed {
+                                        job_id: r_job,
                                         cancelled,
                                         message,
-                                        chunk_id,
-                                        ..
-                                    }) => {
+                                        chunk_id: r_chunk,
+                                    }) if r_job == job_id && r_chunk == spec.chunk_id => {
+                                        // If already completed by a speculative winner, treat cancel
+                                        // as a benign superseded attempt rather than a job error!
+                                        let already_won = {
+                                            let st =
+                                                shared.0.lock().unwrap_or_else(|e| e.into_inner());
+                                            st.results[item.slot_idx].is_some()
+                                        };
+                                        if already_won {
+                                            return Ok(AttemptOutcome::Superseded);
+                                        }
+
                                         if cancelled || cancel.is_cancelled() {
                                             return Err(ClusterError::Cancelled);
                                         }
                                         return Err(ClusterError::ChunkFailed {
-                                            chunk_id,
+                                            chunk_id: r_chunk,
                                             message,
                                         });
                                     }
@@ -796,31 +1070,65 @@ impl PullCoordinator {
                         })();
 
                         match exec_res {
-                            Ok((payload, uploaded)) => {
-                                let completed_now = {
+                            Ok(AttemptOutcome::Completed(payload, uploaded)) => {
+                                let elapsed_us =
+                                    attempt_start.elapsed().as_micros().min(u64::MAX as u128)
+                                        as u64;
+
+                                let (won, completed_now, rival_peers) = {
                                     let mut st = shared.0.lock().unwrap_or_else(|e| e.into_inner());
                                     st.in_flight = st.in_flight.saturating_sub(1);
                                     st.blobs_uploaded = st.blobs_uploaded.saturating_add(uploaded);
-                                    st.results[item.slot_idx] = Some(ChunkResult {
-                                        chunk_id: spec.chunk_id,
-                                        payload,
-                                    });
-                                    st.completed += 1;
+
+                                    let rivals: Vec<usize> = st.active_attempts[item.slot_idx]
+                                        .iter()
+                                        .filter(|a| a.peer_idx != peer_idx)
+                                        .map(|a| a.peer_idx)
+                                        .collect();
+                                    st.active_attempts[item.slot_idx]
+                                        .retain(|a| a.peer_idx != peer_idx);
+
+                                    let won = st.results[item.slot_idx].is_none();
+                                    if won {
+                                        st.results[item.slot_idx] = Some(ChunkResult {
+                                            chunk_id: spec.chunk_id,
+                                            payload,
+                                        });
+                                        st.completed += 1;
+                                        st.completed_durations_us.push(elapsed_us);
+                                    }
+
                                     let c = st.completed;
                                     shared.1.notify_all();
-                                    c
+                                    (won, c, rivals)
                                 };
 
-                                progress_ref(ChunkProgress {
-                                    job_id,
-                                    chunk_id: spec.chunk_id,
-                                    completed_chunks: completed_now,
-                                    total_chunks,
-                                });
+                                if won {
+                                    for rival_idx in rival_peers {
+                                        eligible_ref[rival_idx]
+                                            .request_cancel_chunk(job_id, spec.chunk_id);
+                                    }
+
+                                    progress_ref(ChunkProgress {
+                                        job_id,
+                                        chunk_id: spec.chunk_id,
+                                        completed_chunks: completed_now,
+                                        total_chunks,
+                                    });
+                                }
+                            }
+                            Ok(AttemptOutcome::Superseded) => {
+                                let mut st = shared.0.lock().unwrap_or_else(|e| e.into_inner());
+                                st.in_flight = st.in_flight.saturating_sub(1);
+                                st.active_attempts[item.slot_idx]
+                                    .retain(|a| a.peer_idx != peer_idx);
+                                shared.1.notify_all();
                             }
                             Err(ClusterError::Cancelled) => {
                                 let mut st = shared.0.lock().unwrap_or_else(|e| e.into_inner());
                                 st.in_flight = st.in_flight.saturating_sub(1);
+                                st.active_attempts[item.slot_idx]
+                                    .retain(|a| a.peer_idx != peer_idx);
                                 st.aborted = true;
                                 if st.error.is_none() {
                                     st.error = Some(ClusterError::Cancelled);
@@ -832,6 +1140,12 @@ impl PullCoordinator {
                             Err(ClusterError::ChunkFailed { chunk_id, message }) => {
                                 let mut st = shared.0.lock().unwrap_or_else(|e| e.into_inner());
                                 st.in_flight = st.in_flight.saturating_sub(1);
+                                st.active_attempts[item.slot_idx]
+                                    .retain(|a| a.peer_idx != peer_idx);
+                                if st.results[item.slot_idx].is_some() {
+                                    shared.1.notify_all();
+                                    continue;
+                                }
                                 st.aborted = true;
                                 if st.error.is_none() {
                                     st.error =
@@ -846,9 +1160,25 @@ impl PullCoordinator {
 
                                 let mut st = shared.0.lock().unwrap_or_else(|e| e.into_inner());
                                 st.in_flight = st.in_flight.saturating_sub(1);
+                                st.active_attempts[item.slot_idx]
+                                    .retain(|a| a.peer_idx != peer_idx);
                                 st.active_workers = st.active_workers.saturating_sub(1);
 
-                                let next_attempt = item.attempts + 1;
+                                // If this was a speculative attempt or another peer is still
+                                // running / already finished the slot, don't duplicate retry.
+                                if st.results[item.slot_idx].is_some()
+                                    || !st.active_attempts[item.slot_idx].is_empty()
+                                {
+                                    shared.1.notify_all();
+                                    return;
+                                }
+
+                                let next_attempt = if item.is_speculative {
+                                    item.attempts
+                                } else {
+                                    item.attempts + 1
+                                };
+
                                 if next_attempt > job.limits.max_retries {
                                     st.aborted = true;
                                     if st.error.is_none() {
@@ -864,9 +1194,11 @@ impl PullCoordinator {
                                     }
                                 } else {
                                     st.retries += 1;
+                                    st.speculated_slots[item.slot_idx] = false;
                                     st.queue.push_front(PendingItem {
                                         slot_idx: item.slot_idx,
                                         attempts: next_attempt,
+                                        is_speculative: false,
                                     });
                                 }
 
@@ -905,6 +1237,7 @@ impl PullCoordinator {
             job_id,
             results,
             retries: st.retries,
+            speculations: st.speculations,
             blobs_uploaded: st.blobs_uploaded,
         })
     }
@@ -938,6 +1271,16 @@ impl Drop for PullCoordinator {
     fn drop(&mut self) {
         self.shutdown_inner();
     }
+}
+
+fn median_u64(samples: &[u64]) -> u64 {
+    if samples.is_empty() {
+        return 0;
+    }
+
+    let mut sorted = samples.to_vec();
+    sorted.sort_unstable();
+    sorted[sorted.len() / 2]
 }
 
 fn accept_mtls_worker(
@@ -1004,8 +1347,8 @@ type PullHandlerFn =
     dyn Fn(&RemoteChunkContext<'_>, &[u8]) -> Result<Vec<u8>, String> + Send + Sync + 'static;
 
 /// Outbound TLS 1.3 mTLS pull-based peer worker dialing a [`PullCoordinator`] (requiring zero
-/// open inbound ports on the worker machine) with X.509-attested identity and polite workstation
-/// mode.
+/// open inbound ports on the worker machine) with X.509-attested identity, polite workstation
+/// mode, and checkpointed preemption notifications.
 pub struct PullWorker {
     shutdown: Arc<AtomicBool>,
     yield_count: Arc<AtomicU64>,
@@ -1155,9 +1498,13 @@ struct PullQueuedChunk {
     max_memory_bytes: u64,
     timeout_ms: u64,
     blob_digests: Vec<BlobDigest>,
+    checkpoint_digest: Option<BlobDigest>,
     payload: Vec<u8>,
     cancel_flag: Arc<AtomicBool>,
+    chunk_cancel_flag: Arc<AtomicBool>,
 }
+
+type ChunkCancelMap = Arc<Mutex<HashMap<(u64, u64), Arc<AtomicBool>>>>;
 
 fn serve_pull_worker(
     mut tls_stream: StreamOwned<ClientConnection, TcpStream>,
@@ -1170,7 +1517,9 @@ fn serve_pull_worker(
 ) {
     let cancel_flags: Arc<Mutex<HashMap<u64, Arc<AtomicBool>>>> =
         Arc::new(Mutex::new(HashMap::new()));
+    let chunk_cancel_flags: ChunkCancelMap = Arc::new(Mutex::new(HashMap::new()));
     let cancelled_jobs: Arc<Mutex<HashSet<u64>>> = Arc::new(Mutex::new(HashSet::new()));
+    let cancelled_chunks: Arc<Mutex<HashSet<(u64, u64)>>> = Arc::new(Mutex::new(HashSet::new()));
 
     let (chunk_tx, chunk_rx) = mpsc::channel::<PullQueuedChunk>();
     let (reply_tx, reply_rx) = mpsc::channel::<WireMessage>();
@@ -1190,10 +1539,13 @@ fn serve_pull_worker(
             };
 
             while let Ok(chunk) = chunk_rx.recv() {
+                let mut sent_paused_notice = false;
+
                 // Polite workstation mode: pause background batch chunks while desktop GPU yield
-                // or PauseBarrier is active, while keeping interactive chunks immediate.
+                // or PauseBarrier is active, notifying coordinator so idle peers can speculate.
                 while !exec_shutdown.load(Ordering::Acquire)
                     && !chunk.cancel_flag.load(Ordering::Acquire)
+                    && !chunk.chunk_cancel_flag.load(Ordering::Acquire)
                 {
                     let paused = polite.pause_probe.as_ref().is_some_and(|p| p());
                     let gpu_busy = chunk.priority == JobPriority::Batch
@@ -1203,12 +1555,22 @@ fn serve_pull_worker(
                         break;
                     }
 
+                    if !sent_paused_notice {
+                        sent_paused_notice = true;
+                        let _ = reply_tx.send(WireMessage::ChunkPaused {
+                            job_id: chunk.job_id,
+                            chunk_id: chunk.chunk_id,
+                            checkpoint_digest: chunk.checkpoint_digest,
+                        });
+                    }
+
                     exec_yields.fetch_add(1, Ordering::AcqRel);
                     thread::sleep(poll_sleep);
                 }
 
                 if exec_shutdown.load(Ordering::Acquire)
                     || chunk.cancel_flag.load(Ordering::Acquire)
+                    || chunk.chunk_cancel_flag.load(Ordering::Acquire)
                 {
                     let _ = reply_tx.send(WireMessage::ChunkFailed {
                         job_id: chunk.job_id,
@@ -1243,6 +1605,25 @@ fn serve_pull_worker(
                     None
                 };
 
+                let resume_blob = chunk
+                    .checkpoint_digest
+                    .and_then(|digest| exec_blobs.get(&digest));
+
+                let job_id = chunk.job_id;
+                let chunk_id = chunk.chunk_id;
+                let ckpt_blobs = Arc::clone(&exec_blobs);
+                let ckpt_tx = reply_tx.clone();
+                let checkpoint_cb = move |data: &[u8]| -> Option<BlobDigest> {
+                    let digest = ckpt_blobs.put(data.to_vec());
+                    let _ = ckpt_tx.send(WireMessage::ChunkCheckpoint {
+                        job_id,
+                        chunk_id,
+                        checkpoint_digest: digest,
+                        data: data.to_vec(),
+                    });
+                    Some(digest)
+                };
+
                 let ctx = RemoteChunkContext::new(
                     chunk.job_id,
                     chunk.generation,
@@ -1254,6 +1635,11 @@ fn serve_pull_worker(
                     &chunk.blob_digests,
                     &exec_blobs,
                     &chunk.cancel_flag,
+                )
+                .with_recovery(
+                    Some(&chunk.chunk_cancel_flag),
+                    resume_blob.as_deref(),
+                    Some(&checkpoint_cb),
                 );
 
                 let reply = match (exec_handler)(&ctx, &chunk.payload) {
@@ -1282,8 +1668,6 @@ fn serve_pull_worker(
             }
         });
 
-    // Single-owner TLS 1.3 I/O loop: drains outbound exec replies and polls incoming frames
-    // with 5 ms timeout, ensuring zero TLS record races and < 10 ms out-of-band cancellation.
     while !shutdown.load(Ordering::Acquire) {
         let mut write_failed = false;
         while let Ok(outbound) = reply_rx.try_recv() {
@@ -1337,6 +1721,7 @@ fn serve_pull_worker(
                 max_memory_bytes,
                 timeout_ms,
                 blob_digests,
+                checkpoint_digest,
                 payload,
             } => {
                 let already_cancelled = cancelled_jobs
@@ -1354,6 +1739,21 @@ fn serve_pull_worker(
                     Arc::clone(entry)
                 };
 
+                let chunk_cancelled = cancelled_chunks
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .contains(&(job_id, chunk_id));
+                let chunk_flag = {
+                    let mut guard = chunk_cancel_flags.lock().unwrap_or_else(|e| e.into_inner());
+                    let entry = guard
+                        .entry((job_id, chunk_id))
+                        .or_insert_with(|| Arc::new(AtomicBool::new(chunk_cancelled)));
+                    if chunk_cancelled {
+                        entry.store(true, Ordering::Release);
+                    }
+                    Arc::clone(entry)
+                };
+
                 if chunk_tx
                     .send(PullQueuedChunk {
                         job_id,
@@ -1364,8 +1764,10 @@ fn serve_pull_worker(
                         max_memory_bytes,
                         timeout_ms,
                         blob_digests,
+                        checkpoint_digest,
                         payload,
                         cancel_flag: flag,
+                        chunk_cancel_flag: chunk_flag,
                     })
                     .is_err()
                 {
@@ -1381,6 +1783,19 @@ fn serve_pull_worker(
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
                     .get(&job_id)
+                {
+                    flag.store(true, Ordering::Release);
+                }
+            }
+            WireMessage::CancelChunk { job_id, chunk_id } => {
+                cancelled_chunks
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .insert((job_id, chunk_id));
+                if let Some(flag) = chunk_cancel_flags
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .get(&(job_id, chunk_id))
                 {
                     flag.store(true, Ordering::Release);
                 }

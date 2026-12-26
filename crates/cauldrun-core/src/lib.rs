@@ -22,6 +22,7 @@ pub mod exec;
 pub mod hash;
 pub mod memory;
 pub mod scratch;
+pub mod shm;
 pub mod trace;
 
 #[cfg(feature = "alloc")]
@@ -55,6 +56,13 @@ pub use exec::{Cancelled, DeterministicFold, Executor, Fission, ParallelBackend}
 pub use hash::Sha256;
 pub use memory::{MemoryBudget, MemoryBudgetExceeded, MemoryReservation};
 pub use scratch::{LANE_ALIGN, Scratch, ScratchError, fission_scratch_req_for_lanes};
+pub use shm::{
+    SHM_FRAME_HEADER_BYTES, SHM_HEADER_ALIGN, SHM_HEADER_BYTES, SHM_KIND_BULK, SHM_KIND_RING,
+    SHM_MIN_CAPACITY_BYTES, SHM_RING_MAGIC, SHM_RING_VERSION, ShmError, ShmRingHeader,
+    aligned_frame_bytes, checked_shm_bulk_total_bytes, checked_shm_ring_total_bytes,
+    decode_frame_header, encode_frame_header, ring_read_bytes, ring_wrap_segments,
+    ring_write_bytes,
+};
 
 #[cfg(all(doctest, feature = "alloc"))]
 #[doc = include_str!("../README.md")]

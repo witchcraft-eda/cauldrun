@@ -6,6 +6,7 @@
 #![forbid(unsafe_code)]
 
 use crate::crypto::EncryptedEnvelope;
+use crate::dag::DagNodeReceipt;
 use crate::mdns::{MdnsAnnouncement, decode_mdns_response, is_mdns_service_query};
 use crate::pairing::validate_six_digit_pin;
 use crate::policy::AttestedClaims;
@@ -52,4 +53,5 @@ pub fn fuzz_decode_encrypted_envelope(input: &[u8]) {
     let _ = EncryptedEnvelope::from_bytes(input);
     let _ = AttestedClaims::from_canonical_bytes(input);
     let _ = NodeTlsIdentity::from_bytes(input);
+    let _ = DagNodeReceipt::from_canonical_bytes(input);
 }

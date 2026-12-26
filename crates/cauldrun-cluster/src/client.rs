@@ -179,6 +179,8 @@ pub struct ClusterJobReport {
     pub results: Vec<ChunkResult>,
     /// Number of chunk retries triggered by worker disconnects or timeouts.
     pub retries: u32,
+    /// Number of speculative backup attempts launched for straggling or paused peers.
+    pub speculations: u32,
     /// Number of blob `PutBlob` uploads performed over the network for this job.
     pub blobs_uploaded: u64,
 }
@@ -403,6 +405,7 @@ impl ClusterClient {
                 job_id,
                 results: Vec::new(),
                 retries: 0,
+                speculations: 0,
                 blobs_uploaded: 0,
             });
         }
@@ -548,6 +551,7 @@ impl ClusterClient {
                                         max_memory_bytes: job.limits.max_memory_bytes,
                                         timeout_ms,
                                         blob_digests: spec.blob_digests.clone(),
+                                        checkpoint_digest: None,
                                         payload: spec.payload.clone(),
                                     },
                                 )?;
@@ -731,6 +735,7 @@ impl ClusterClient {
             job_id,
             results,
             retries: st.retries,
+            speculations: 0,
             blobs_uploaded: st.blobs_uploaded,
         })
     }

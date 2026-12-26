@@ -198,10 +198,26 @@ pub(crate) enum WireMessage {
         max_memory_bytes: u64,
         timeout_ms: u64,
         blob_digests: Vec<BlobDigest>,
+        checkpoint_digest: Option<BlobDigest>,
         payload: Vec<u8>,
     },
     CancelJob {
         job_id: u64,
+    },
+    CancelChunk {
+        job_id: u64,
+        chunk_id: u64,
+    },
+    ChunkCheckpoint {
+        job_id: u64,
+        chunk_id: u64,
+        checkpoint_digest: BlobDigest,
+        data: Vec<u8>,
+    },
+    ChunkPaused {
+        job_id: u64,
+        chunk_id: u64,
+        checkpoint_digest: Option<BlobDigest>,
     },
     ChunkCompleted {
         job_id: u64,
@@ -237,6 +253,9 @@ const TAG_CHUNK_FAILED: u8 = 10;
 const TAG_SHUTDOWN: u8 = 11;
 const TAG_REGISTER_PULL: u8 = 12;
 const TAG_REGISTER_ACK: u8 = 13;
+const TAG_CANCEL_CHUNK: u8 = 14;
+const TAG_CHUNK_CHECKPOINT: u8 = 15;
+const TAG_CHUNK_PAUSED: u8 = 16;
 
 /// Stateful partial-read-safe frame reader for short-timeout / non-blocking TLS 1.3 streams.
 ///
@@ -358,6 +377,7 @@ pub(crate) fn encode_message(msg: &WireMessage) -> Result<Vec<u8>, ClusterError>
             max_memory_bytes,
             timeout_ms,
             blob_digests,
+            checkpoint_digest,
             payload,
         } => {
             buf.push(TAG_RUN_CHUNK);
@@ -372,11 +392,51 @@ pub(crate) fn encode_message(msg: &WireMessage) -> Result<Vec<u8>, ClusterError>
             buf.extend_from_slice(&max_memory_bytes.to_le_bytes());
             buf.extend_from_slice(&timeout_ms.to_le_bytes());
             write_digests(&mut buf, blob_digests)?;
+            match checkpoint_digest {
+                Some(d) => {
+                    buf.push(1);
+                    buf.extend_from_slice(d.as_bytes());
+                }
+                None => buf.push(0),
+            }
             write_bytes(&mut buf, payload)?;
         }
         WireMessage::CancelJob { job_id } => {
             buf.push(TAG_CANCEL_JOB);
             buf.extend_from_slice(&job_id.to_le_bytes());
+        }
+        WireMessage::CancelChunk { job_id, chunk_id } => {
+            buf.push(TAG_CANCEL_CHUNK);
+            buf.extend_from_slice(&job_id.to_le_bytes());
+            buf.extend_from_slice(&chunk_id.to_le_bytes());
+        }
+        WireMessage::ChunkCheckpoint {
+            job_id,
+            chunk_id,
+            checkpoint_digest,
+            data,
+        } => {
+            buf.push(TAG_CHUNK_CHECKPOINT);
+            buf.extend_from_slice(&job_id.to_le_bytes());
+            buf.extend_from_slice(&chunk_id.to_le_bytes());
+            buf.extend_from_slice(checkpoint_digest.as_bytes());
+            write_bytes(&mut buf, data)?;
+        }
+        WireMessage::ChunkPaused {
+            job_id,
+            chunk_id,
+            checkpoint_digest,
+        } => {
+            buf.push(TAG_CHUNK_PAUSED);
+            buf.extend_from_slice(&job_id.to_le_bytes());
+            buf.extend_from_slice(&chunk_id.to_le_bytes());
+            match checkpoint_digest {
+                Some(d) => {
+                    buf.push(1);
+                    buf.extend_from_slice(d.as_bytes());
+                }
+                None => buf.push(0),
+            }
         }
         WireMessage::ChunkCompleted {
             job_id,
@@ -461,6 +521,15 @@ pub(crate) fn decode_message(bytes: &[u8]) -> Result<WireMessage, ClusterError> 
             let max_memory_bytes = cur.read_u64()?;
             let timeout_ms = cur.read_u64()?;
             let blob_digests = cur.read_digests()?;
+            let checkpoint_digest = match cur.read_u8()? {
+                0 => None,
+                1 => Some(cur.read_digest()?),
+                other => {
+                    return Err(ClusterError::Protocol {
+                        message: format!("invalid checkpoint option tag {other}"),
+                    });
+                }
+            };
             let payload = cur.read_bytes()?;
 
             WireMessage::RunChunk {
@@ -472,12 +541,41 @@ pub(crate) fn decode_message(bytes: &[u8]) -> Result<WireMessage, ClusterError> 
                 max_memory_bytes,
                 timeout_ms,
                 blob_digests,
+                checkpoint_digest,
                 payload,
             }
         }
         TAG_CANCEL_JOB => WireMessage::CancelJob {
             job_id: cur.read_u64()?,
         },
+        TAG_CANCEL_CHUNK => WireMessage::CancelChunk {
+            job_id: cur.read_u64()?,
+            chunk_id: cur.read_u64()?,
+        },
+        TAG_CHUNK_CHECKPOINT => WireMessage::ChunkCheckpoint {
+            job_id: cur.read_u64()?,
+            chunk_id: cur.read_u64()?,
+            checkpoint_digest: cur.read_digest()?,
+            data: cur.read_bytes()?,
+        },
+        TAG_CHUNK_PAUSED => {
+            let job_id = cur.read_u64()?;
+            let chunk_id = cur.read_u64()?;
+            let checkpoint_digest = match cur.read_u8()? {
+                0 => None,
+                1 => Some(cur.read_digest()?),
+                other => {
+                    return Err(ClusterError::Protocol {
+                        message: format!("invalid paused checkpoint option tag {other}"),
+                    });
+                }
+            };
+            WireMessage::ChunkPaused {
+                job_id,
+                chunk_id,
+                checkpoint_digest,
+            }
+        }
         TAG_CHUNK_COMPLETED => WireMessage::ChunkCompleted {
             job_id: cur.read_u64()?,
             chunk_id: cur.read_u64()?,
@@ -747,9 +845,25 @@ mod tests {
                 max_memory_bytes: 1_000_000,
                 timeout_ms: 5_000,
                 blob_digests: vec![digest],
+                checkpoint_digest: Some(digest),
                 payload: b"params".to_vec(),
             },
             WireMessage::CancelJob { job_id: 7 },
+            WireMessage::CancelChunk {
+                job_id: 7,
+                chunk_id: 11,
+            },
+            WireMessage::ChunkCheckpoint {
+                job_id: 7,
+                chunk_id: 11,
+                checkpoint_digest: digest,
+                data: b"ckpt".to_vec(),
+            },
+            WireMessage::ChunkPaused {
+                job_id: 7,
+                chunk_id: 11,
+                checkpoint_digest: Some(digest),
+            },
             WireMessage::ChunkCompleted {
                 job_id: 7,
                 chunk_id: 11,

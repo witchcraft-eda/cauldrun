@@ -111,6 +111,7 @@ if [[ "$RUN_MIRI" -eq 1 ]]; then
     echo "=== [3/5] Running Miri strict-provenance checks ==="
     MIRIFLAGS="-Zmiri-strict-provenance" cargo +nightly miri test -p cauldrun-core --no-default-features --features alloc
     MIRIFLAGS="-Zmiri-strict-provenance" cargo +nightly miri test -p cauldrun-core --all-features
+    MIRIFLAGS="-Zmiri-strict-provenance" cargo +nightly miri test -p cauldrun-scheduler --lib -- shm::tests
     MIRIFLAGS="-Zmiri-strict-provenance" cargo +nightly miri test -p cauldrun-cluster --lib -- \
         blob::tests cas::tests crypto::tests::hmac crypto::tests::chacha20poly1305 \
         daemon::tests mdns::tests::mdns_ policy::tests::artifact_policy protocol::tests

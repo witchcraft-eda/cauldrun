@@ -13,6 +13,7 @@ mod cas;
 mod client;
 mod crypto;
 mod daemon;
+mod dag;
 mod fuzz_hooks;
 #[cfg(feature = "http-cas")]
 mod http_cas;
@@ -37,6 +38,10 @@ pub use crypto::{
 pub use daemon::{
     ServiceTemplateKind, WorkerCliAction, WorkerDaemonConfig, parse_worker_cli_args,
     render_service_template, worker_cli_help,
+};
+pub use dag::{
+    DagExecutionReport, DagExecutor, DagNode, DagNodeOutput, DagNodeReceipt, DagSpec,
+    TaskReceiptCache, canonical_policy_digest, compute_dag_action_key,
 };
 pub use fuzz_hooks::{
     fuzz_decode_encrypted_envelope, fuzz_decode_mdns_packet, fuzz_decode_wire_frame,
@@ -63,6 +68,7 @@ pub use protocol::{
 };
 pub use pull::{
     ClusterRoutingOptions, CostTierPolicy, PoliteWorkstationConfig, PullCoordinator, PullWorker,
+    StragglerPolicy,
 };
 pub use tls::{
     ATTESTED_CLAIMS_OID, CertRevocationList, NodeTlsIdentity, build_coordinator_server_config,
@@ -179,6 +185,13 @@ pub enum ClusterError {
         chunk_id: u64,
         /// Total attempts performed.
         attempts: u32,
+    },
+
+    /// Submitted [`DagSpec`] contains a cyclic dependency.
+    #[error("cyclic DAG dependency: {message}")]
+    CyclicDag {
+        /// Diagnostic explaining the cycle.
+        message: String,
     },
 }
 

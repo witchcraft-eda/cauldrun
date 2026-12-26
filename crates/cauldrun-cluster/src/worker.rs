@@ -13,7 +13,9 @@ use std::sync::{Arc, Mutex, mpsc};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
-/// Execution context passed to a [`ClusterWorker`] chunk handler.
+type CheckpointSink<'a> = dyn Fn(&[u8]) -> Option<BlobDigest> + 'a;
+
+/// Execution context passed to a [`ClusterWorker`] or [`crate::PullWorker`] chunk handler.
 pub struct RemoteChunkContext<'a> {
     job_id: u64,
     generation: u64,
@@ -25,6 +27,9 @@ pub struct RemoteChunkContext<'a> {
     blob_digests: &'a [BlobDigest],
     blobs: &'a BlobStore,
     cancel_flag: &'a AtomicBool,
+    chunk_cancel_flag: Option<&'a AtomicBool>,
+    resume_checkpoint: Option<&'a [u8]>,
+    checkpoint_sink: Option<&'a CheckpointSink<'a>>,
 }
 
 impl<'a> RemoteChunkContext<'a> {
@@ -52,7 +57,22 @@ impl<'a> RemoteChunkContext<'a> {
             blob_digests,
             blobs,
             cancel_flag,
+            chunk_cancel_flag: None,
+            resume_checkpoint: None,
+            checkpoint_sink: None,
         }
+    }
+
+    pub(crate) const fn with_recovery(
+        mut self,
+        chunk_cancel_flag: Option<&'a AtomicBool>,
+        resume_checkpoint: Option<&'a [u8]>,
+        checkpoint_sink: Option<&'a CheckpointSink<'a>>,
+    ) -> Self {
+        self.chunk_cancel_flag = chunk_cancel_flag;
+        self.resume_checkpoint = resume_checkpoint;
+        self.checkpoint_sink = checkpoint_sink;
+        self
     }
 
     /// Coordinator-assigned job identifier.
@@ -109,11 +129,28 @@ impl<'a> RemoteChunkContext<'a> {
         self.blobs.get(digest)
     }
 
-    /// Non-blocking check returning `true` immediately when the coordinator cancels this job
-    /// or the worker shuts down.
+    /// Optional checkpoint payload saved by an earlier preempted or straggling attempt of this
+    /// chunk, enabling seamless continuation on a migrated worker.
+    #[inline]
+    pub fn resume_checkpoint(&self) -> Option<&'a [u8]> {
+        self.resume_checkpoint
+    }
+
+    /// Persist an intermediate checkpoint blob and stream it asynchronously to the coordinator so
+    /// a preempted or migrated peer can resume from this state without repeating prior work.
+    #[inline]
+    pub fn save_checkpoint(&self, data: &[u8]) -> Option<BlobDigest> {
+        self.checkpoint_sink.and_then(|sink| sink(data))
+    }
+
+    /// Non-blocking check returning `true` immediately when the coordinator cancels this job,
+    /// supersedes this chunk attempt via straggler speculation, or the worker shuts down.
     #[inline]
     pub fn is_cancelled(&self) -> bool {
         self.cancel_flag.load(Ordering::Acquire)
+            || self
+                .chunk_cancel_flag
+                .is_some_and(|flag| flag.load(Ordering::Acquire))
     }
 }
 
@@ -315,6 +352,9 @@ fn serve_connection(
                     blob_digests: &chunk.blob_digests,
                     blobs: &exec_blobs,
                     cancel_flag: &chunk.cancel_flag,
+                    chunk_cancel_flag: None,
+                    resume_checkpoint: None,
+                    checkpoint_sink: None,
                 };
 
                 let reply = match (exec_handler)(&ctx, &chunk.payload) {
@@ -399,6 +439,7 @@ fn serve_connection(
                 max_memory_bytes,
                 timeout_ms,
                 blob_digests,
+                checkpoint_digest: _,
                 payload,
             } => {
                 let already_cancelled = {

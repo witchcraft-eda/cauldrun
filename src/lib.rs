@@ -12,10 +12,13 @@ pub use cauldrun_core as core;
 pub use cauldrun_core::compute;
 pub use cauldrun_core::ds;
 pub use cauldrun_core::hash;
+pub use cauldrun_core::shm as shm_layout;
 pub use cauldrun_core::trace;
 
 #[cfg(feature = "scheduler")]
 pub use cauldrun_scheduler as scheduler;
+#[cfg(feature = "scheduler")]
+pub use cauldrun_scheduler::shm;
 
 #[cfg(feature = "metal")]
 pub use cauldrun_metal as metal;
@@ -33,8 +36,10 @@ pub use cauldrun_core::{
     DeviceScheduler, Executor, Fission, GpuDeviceSlot, GpuDispatchRequest, JobPriority,
     KernelPreference, LANE_ALIGN, MatrixUnitGovernor, MatrixUnitLease, MemBuffer, MemStack,
     MemoryArchitecture, MemoryBudget, MemoryBudgetExceeded, MemoryReservation, MultiGpuBalancer,
-    ParallelBackend, Scratch, ScratchError, Sha256, StackReq, c64_to_dsc, checked_c64_to_dsc,
-    checked_f64_to_ds, ds_to_f64, dsc_to_c64, f64_to_ds, fission_scratch_req_for_lanes,
+    ParallelBackend, SHM_FRAME_HEADER_BYTES, SHM_HEADER_ALIGN, SHM_HEADER_BYTES, SHM_KIND_BULK,
+    SHM_KIND_RING, SHM_MIN_CAPACITY_BYTES, SHM_RING_MAGIC, SHM_RING_VERSION, Scratch, ScratchError,
+    Sha256, ShmError, ShmRingHeader, StackReq, c64_to_dsc, checked_c64_to_dsc, checked_f64_to_ds,
+    ds_to_f64, dsc_to_c64, f64_to_ds, fission_scratch_req_for_lanes,
 };
 
 #[cfg(feature = "std")]
@@ -52,12 +57,13 @@ pub use cauldrun_scheduler::{
     DesktopGpuYieldState, Dispatch, DispatchOptions, GenerationEpoch, GpuCalibrationMetrics,
     HOST_PROFILE_SCHEMA_VERSION, HardwareArbiter, HardwareTopology, HostIdleTelemetry, HostProfile,
     InteractiveLease, InteractiveLeaseGuard, LaneDispatch, LocalityDomain, LocalityPolicy,
-    MapCancel, NoCancel, PauseBarrier, PerfLevel, PerfTierKind, SchedulerPartition,
-    SchedulerPolicy, SchedulerStatsSnapshot, Scope, Sme2Governor, Sme2Permit, Sme2StatsSnapshot,
-    TaskContext, ThermalState, ThreadPool, ThreadQos, WorkScheduler, available_system_memory_bytes,
-    calibrate_host_cpu, calibrate_host_fresh_with_gpu, calibrate_host_fresh_with_metrics,
-    calibrate_host_with_cache, calibrate_host_with_metrics_cache, classify_gpu_yield_state,
-    current_ambient_cancel, current_ambient_priority, current_lane_cap, current_nested_lane_budget,
+    MAX_SHM_NAME_LEN, MapCancel, NoCancel, PauseBarrier, PerfLevel, PerfTierKind,
+    SchedulerPartition, SchedulerPolicy, SchedulerStatsSnapshot, Scope, ShmBulkArena, ShmRegion,
+    ShmRing, Sme2Governor, Sme2Permit, Sme2StatsSnapshot, TaskContext, ThermalState, ThreadPool,
+    ThreadQos, WorkScheduler, available_system_memory_bytes, calibrate_host_cpu,
+    calibrate_host_fresh_with_gpu, calibrate_host_fresh_with_metrics, calibrate_host_with_cache,
+    calibrate_host_with_metrics_cache, classify_gpu_yield_state, current_ambient_cancel,
+    current_ambient_priority, current_lane_cap, current_nested_lane_budget,
     default_host_profile_cache_path, default_os_gpu_yield_probe, detect_gpu_busy_percent,
     detect_host_gpu_yield_state, detect_linux_rapl_power_limit_uw, detect_thermal_state,
     global_lane_cap, is_ambient_cancelled, is_in_parallel_scope, parse_linux_gpu_busy_percent,
@@ -193,16 +199,18 @@ pub use cauldrun_cluster::{
     ATTESTED_CLAIMS_OID, ArtifactPolicy, AttestedClaims, AttestedIdentity, BlobDigest, BlobStore,
     BlobStoreBackend, BlobStoreStats, CasGcReport, CertRevocationList, ChunkProgress, ChunkResult,
     ChunkSpec, ClusterCancelToken, ClusterClient, ClusterError, ClusterJob, ClusterJobReport,
-    ClusterRoutingOptions, ClusterWorker, CostTierPolicy, DefaultPolicyEngine, EncryptedEnvelope,
-    EnvelopeKey, JobLimits, LabelSelector, LocalCas, MAX_FRAME_BYTES, MDNS_MULTICAST_V4, MDNS_PORT,
+    ClusterRoutingOptions, ClusterWorker, CostTierPolicy, DagExecutionReport, DagExecutor, DagNode,
+    DagNodeOutput, DagNodeReceipt, DagSpec, DefaultPolicyEngine, EncryptedEnvelope, EnvelopeKey,
+    JobLimits, LabelSelector, LocalCas, MAX_FRAME_BYTES, MDNS_MULTICAST_V4, MDNS_PORT,
     MDNS_SERVICE_TYPE, MdnsAnnouncement, MdnsBrowser, MdnsResponder, NodeProvisioner,
     NodeTlsIdentity, PairingClient, PairingGrant, PairingServer, PairingSession, PolicyEngine,
     PoliteWorkstationConfig, ProvisionRequest, ProvisionedNode, PullCoordinator, PullWorker,
     RemoteChunkContext, ResumableUpload, RetentionPolicy, STREAM_CHUNK_BYTES, ServiceTemplateKind,
-    Spake2CoordinatorExchange, Spake2WorkerHandshake, StaticPeerProvisioner, TargetArtifactKey,
-    TrustRoot, WorkerCapabilities, WorkerCliAction, WorkerDaemonConfig, WrappedZoneKey, aead_open,
-    aead_seal, build_coordinator_server_config, build_worker_client_config, decode_mdns_response,
-    deterministic_chunk_seed, encode_mdns_query, encode_mdns_response,
+    Spake2CoordinatorExchange, Spake2WorkerHandshake, StaticPeerProvisioner, StragglerPolicy,
+    TargetArtifactKey, TaskReceiptCache, TrustRoot, WorkerCapabilities, WorkerCliAction,
+    WorkerDaemonConfig, WrappedZoneKey, aead_open, aead_seal, build_coordinator_server_config,
+    build_worker_client_config, canonical_policy_digest, compute_dag_action_key,
+    decode_mdns_response, deterministic_chunk_seed, encode_mdns_query, encode_mdns_response,
     extract_claims_from_cert_der, fill_random, fuzz_decode_encrypted_envelope,
     fuzz_decode_mdns_packet, fuzz_decode_wire_frame, fuzz_parse_pairing_uri, host_target_triple,
     is_mdns_service_query, parse_worker_cli_args, random_bytes_32, random_nonce,

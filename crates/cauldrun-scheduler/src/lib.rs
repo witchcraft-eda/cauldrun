@@ -12,6 +12,7 @@ mod partition;
 pub mod policy;
 pub mod pool;
 pub mod scheduler;
+pub mod shm;
 pub mod sme2;
 pub mod thermal;
 pub mod topology;
@@ -53,6 +54,7 @@ pub use scheduler::{
     global_lane_cap, is_ambient_cancelled, is_in_parallel_scope, set_global_lane_cap,
     try_yield_one_pending_task, with_ambient_context, with_lane_cap, with_serial_scope,
 };
+pub use shm::{MAX_SHM_NAME_LEN, ShmBulkArena, ShmRegion, ShmRing};
 pub use sme2::{Sme2Governor, Sme2Permit, Sme2StatsSnapshot};
 pub use thermal::{ThermalState, detect_thermal_state, parse_linux_thermal_millic};
 pub use topology::{

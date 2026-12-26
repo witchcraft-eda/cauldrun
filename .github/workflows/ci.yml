@@ -91,6 +91,7 @@ jobs:
             memory::tests \
             thermal::tests \
             idle::tests \
+            shm::tests \
             calibrate::tests
           cargo +nightly miri test -p cauldrun-scheduler --test cr07_ergonomics_and_panic_safety -- hierarchical_and_deadline_cancel_tokens
           cargo +nightly miri test -p cauldrun-metal --lib -- ds::tests dispatch::tests::receipt align_metal_bytes

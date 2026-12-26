@@ -12,6 +12,7 @@ import argparse
 import json
 import os
 from pathlib import Path
+import shutil
 import subprocess
 import sys
 from urllib.error import HTTPError
@@ -132,6 +133,17 @@ def release(*, publish, resume):
     print(f"{mode} on crates.io", *pending, sep="\n  ", flush=True)
     check_workspace([pkg["name"] for pkg in metadata["packages"]])
 
+    verify_target_dir = ROOT / "target" / "publish-verify"
+    shutil.rmtree(verify_target_dir, ignore_errors=True)
+
+    cargo_home = Path(os.environ.get("CARGO_HOME", Path.home() / ".cargo"))
+    registry_src = cargo_home / "registry" / "src"
+    if registry_src.is_dir():
+        for entry in registry_src.glob("-*/cauldrun-*"):
+            shutil.rmtree(entry, ignore_errors=True)
+
+    args.extend(["--target-dir", str(verify_target_dir)])
+
     try:
         cargo(*args)
     except (subprocess.CalledProcessError, KeyboardInterrupt):
@@ -142,6 +154,8 @@ def release(*, publish, resume):
                 file=sys.stderr,
             )
         raise
+    finally:
+        shutil.rmtree(verify_target_dir, ignore_errors=True)
 
 
 def main(argv=None):

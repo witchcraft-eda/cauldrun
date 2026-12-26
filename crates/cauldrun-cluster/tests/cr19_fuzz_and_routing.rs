@@ -187,6 +187,7 @@ fn pull_coordinator_cost_tier_routing_strictly_prefers_owned_lan_hardware_over_c
         max_cost_tier: None,
         require_gpu: false,
         min_vram_bytes: 0,
+        ..Default::default()
     };
     let rep = coord
         .submit_job_with_routing(
@@ -211,6 +212,7 @@ fn pull_coordinator_cost_tier_routing_strictly_prefers_owned_lan_hardware_over_c
         max_cost_tier: Some(5),
         require_gpu: false,
         min_vram_bytes: 64 << 30,
+        ..Default::default()
     };
     let rep_vram = coord
         .submit_job_with_routing(
@@ -230,6 +232,7 @@ fn pull_coordinator_cost_tier_routing_strictly_prefers_owned_lan_hardware_over_c
         max_cost_tier: Some(0),
         require_gpu: false,
         min_vram_bytes: 64 << 30,
+        ..Default::default()
     };
     assert!(
         coord
