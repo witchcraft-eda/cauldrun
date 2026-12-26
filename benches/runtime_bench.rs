@@ -760,13 +760,15 @@ extern "C" __global__ void bench_hip_stream_kernel(
         let alloc_bytes = 65_536usize; // 64 KiB
 
         // Warmup driver allocator.
-        drop(ctx.alloc_device_bytes(alloc_bytes).unwrap());
+        {
+            let warmup = ctx.alloc_device_bytes(alloc_bytes).unwrap();
+            black_box(warmup.device_addr());
+        }
 
         let t_raw = Instant::now();
         for _ in 0..RAW_ITERS {
             let buf = ctx.alloc_device_bytes(alloc_bytes).unwrap();
             black_box(buf.device_addr());
-            drop(buf);
         }
         let raw_us = t_raw.elapsed().as_secs_f64() * 1e6 / RAW_ITERS as f64;
 

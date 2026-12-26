@@ -2635,6 +2635,7 @@ mod tests {
 
         // Exercise QoS (including Windows EcoQoS) and domain affinity pinning on a worker thread
         // so the test runner thread's own priority/affinity stays unmodified.
+        #[cfg(any(target_os = "windows", target_os = "linux"))]
         let dom_cpus = topo.domains[0].os_cpu_ids.clone();
         std::thread::spawn(move || {
             for qos in [
