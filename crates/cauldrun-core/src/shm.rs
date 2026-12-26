@@ -17,6 +17,15 @@ pub const SHM_RING_MAGIC: u64 = 0x4341_554C_4452_5348;
 /// Wire layout version of [`ShmRingHeader`].
 pub const SHM_RING_VERSION: u32 = 1;
 
+/// Magic header identifying a `4 KB` per-user lock-free [`ShmArbiterPage`] (`"CAULDRAR"`).
+pub const SHM_ARBITER_MAGIC: u64 = 0x4341_554C_4452_4152;
+
+/// Wire layout version of [`ShmArbiterPage`].
+pub const SHM_ARBITER_VERSION: u32 = 1;
+
+/// Exact byte size (`4096` bytes = one `4 KB` page) of [`ShmArbiterPage`].
+pub const SHM_ARBITER_PAGE_BYTES: usize = 4096;
+
 /// Minimum ring data capacity (`4 KiB`, must be a power of two).
 pub const SHM_MIN_CAPACITY_BYTES: usize = 4096;
 
@@ -320,6 +329,262 @@ pub fn ring_read_bytes(ring: &[u8], pos: u64, dst: &mut [u8]) {
     }
 }
 
+#[repr(C, align(64))]
+struct ShmArbiterMetaLine {
+    magic: AtomicU64,
+    version: AtomicU32,
+    flags: AtomicU32,
+    _pad: [u8; 48],
+}
+
+#[repr(C, align(64))]
+struct ShmArbiterU64Line {
+    value: AtomicU64,
+    _pad: [u8; 56],
+}
+
+/// Immutable point-in-time snapshot of a [`ShmArbiterPage`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ShmArbiterSnapshot {
+    /// Host-monotonic deadline in nanoseconds until which an interactive host holds a lease
+    /// (`0` when idle).
+    pub interactive_lease_until_ns: u64,
+    /// Advisory machine-wide active SME2 permit count across cooperating processes.
+    pub active_sme2_permits: u64,
+    /// Monotonically incremented GPU yield epoch signaling foreground desktop GPU contention.
+    pub gpu_yield_epoch: u64,
+    /// Advisory machine-wide committed solver/scripting RAM bytes across cooperating processes.
+    pub committed_ram_bytes: u64,
+}
+
+/// Exact `4 KB` (`4096`-byte) cacheline-isolated per-user lock-free arbiter page enabling
+/// standalone OSS binaries to politely yield to interactive host sessions with zero daemon
+/// dependency (`~1 ns` relaxed atomic check).
+///
+/// Each hot atomic field occupies its own 64-byte cache line to eliminate false sharing across
+/// processes.
+#[repr(C, align(64))]
+pub struct ShmArbiterPage {
+    meta: ShmArbiterMetaLine,
+    interactive_lease_until_ns: ShmArbiterU64Line,
+    active_sme2_permits: ShmArbiterU64Line,
+    gpu_yield_epoch: ShmArbiterU64Line,
+    committed_ram_bytes: ShmArbiterU64Line,
+    _reserved: [u8; SHM_ARBITER_PAGE_BYTES - 5 * SHM_HEADER_ALIGN],
+}
+
+const _: () = assert!(core::mem::size_of::<ShmArbiterPage>() == SHM_ARBITER_PAGE_BYTES);
+const _: () = assert!(core::mem::align_of::<ShmArbiterPage>() == SHM_HEADER_ALIGN);
+
+impl ShmArbiterPage {
+    /// Construct a zeroed in-memory [`ShmArbiterPage`] (useful for unit tests and Miri).
+    pub const fn new_zeroed() -> Self {
+        Self {
+            meta: ShmArbiterMetaLine {
+                magic: AtomicU64::new(0),
+                version: AtomicU32::new(0),
+                flags: AtomicU32::new(0),
+                _pad: [0; 48],
+            },
+            interactive_lease_until_ns: ShmArbiterU64Line {
+                value: AtomicU64::new(0),
+                _pad: [0; 56],
+            },
+            active_sme2_permits: ShmArbiterU64Line {
+                value: AtomicU64::new(0),
+                _pad: [0; 56],
+            },
+            gpu_yield_epoch: ShmArbiterU64Line {
+                value: AtomicU64::new(0),
+                _pad: [0; 56],
+            },
+            committed_ram_bytes: ShmArbiterU64Line {
+                value: AtomicU64::new(0),
+                _pad: [0; 56],
+            },
+            _reserved: [0; SHM_ARBITER_PAGE_BYTES - 5 * SHM_HEADER_ALIGN],
+        }
+    }
+
+    /// Idempotently publish [`SHM_ARBITER_VERSION`] and [`SHM_ARBITER_MAGIC`] onto a freshly
+    /// mapped zeroed page without clobbering counters written by concurrent peers.
+    pub fn init_if_uninitialized(&self) {
+        if self.meta.magic.load(Ordering::Acquire) == SHM_ARBITER_MAGIC {
+            return;
+        }
+
+        let _ = self.meta.version.compare_exchange(
+            0,
+            SHM_ARBITER_VERSION,
+            Ordering::Relaxed,
+            Ordering::Relaxed,
+        );
+        let _ = self.meta.magic.compare_exchange(
+            0,
+            SHM_ARBITER_MAGIC,
+            Ordering::Release,
+            Ordering::Acquire,
+        );
+    }
+
+    /// Validate that this page carries [`SHM_ARBITER_MAGIC`] and [`SHM_ARBITER_VERSION`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ShmError::CorruptHeader`] if magic or version does not match.
+    pub fn validate(&self) -> Result<(), ShmError> {
+        let magic = self.meta.magic.load(Ordering::Acquire);
+        if magic != SHM_ARBITER_MAGIC {
+            return Err(corrupt_err("invalid ShmArbiterPage magic"));
+        }
+
+        let version = self.meta.version.load(Ordering::Relaxed);
+        if version != SHM_ARBITER_VERSION {
+            return Err(corrupt_err("unsupported ShmArbiterPage version"));
+        }
+
+        Ok(())
+    }
+
+    /// Relaxed load of `interactive_lease_until_ns` (`0` when no interactive host is active).
+    #[inline]
+    pub fn interactive_lease_until_ns(&self) -> u64 {
+        self.interactive_lease_until_ns
+            .value
+            .load(Ordering::Relaxed)
+    }
+
+    /// Fast relaxed check whether an interactive lease is active relative to `now_ns`.
+    #[inline]
+    pub fn is_interactive_active(&self, now_ns: u64) -> bool {
+        let until = self
+            .interactive_lease_until_ns
+            .value
+            .load(Ordering::Relaxed);
+        until != 0 && now_ns < until
+    }
+
+    /// Advance `interactive_lease_until_ns` monotonically to at least `deadline_ns`.
+    #[inline]
+    pub fn extend_interactive_lease_until(&self, deadline_ns: u64) {
+        self.interactive_lease_until_ns
+            .value
+            .fetch_max(deadline_ns, Ordering::Relaxed);
+    }
+
+    /// Clear `interactive_lease_until_ns` back to `0` when the last interactive lease releases.
+    #[inline]
+    pub fn clear_interactive_lease(&self) {
+        self.interactive_lease_until_ns
+            .value
+            .store(0, Ordering::Relaxed);
+    }
+
+    /// Relaxed load of `active_sme2_permits`.
+    #[inline]
+    pub fn active_sme2_permits(&self) -> u64 {
+        self.active_sme2_permits.value.load(Ordering::Relaxed)
+    }
+
+    /// Saturating relaxed increment of `active_sme2_permits`, returning the updated count.
+    #[inline]
+    pub fn add_sme2_permits(&self, delta: u64) -> u64 {
+        saturating_fetch_add_relaxed(&self.active_sme2_permits.value, delta)
+    }
+
+    /// Saturating relaxed decrement of `active_sme2_permits`, returning the updated count.
+    #[inline]
+    pub fn sub_sme2_permits(&self, delta: u64) -> u64 {
+        saturating_fetch_sub_relaxed(&self.active_sme2_permits.value, delta)
+    }
+
+    /// Relaxed load of `gpu_yield_epoch`.
+    #[inline]
+    pub fn gpu_yield_epoch(&self) -> u64 {
+        self.gpu_yield_epoch.value.load(Ordering::Relaxed)
+    }
+
+    /// Atomically increment `gpu_yield_epoch`, returning the new epoch value.
+    #[inline]
+    pub fn bump_gpu_yield_epoch(&self) -> u64 {
+        self.gpu_yield_epoch
+            .value
+            .fetch_add(1, Ordering::Relaxed)
+            .wrapping_add(1)
+    }
+
+    /// Relaxed load of `committed_ram_bytes`.
+    #[inline]
+    pub fn committed_ram_bytes(&self) -> u64 {
+        self.committed_ram_bytes.value.load(Ordering::Relaxed)
+    }
+
+    /// Saturating relaxed addition to `committed_ram_bytes`, returning the updated byte count.
+    #[inline]
+    pub fn add_committed_ram_bytes(&self, bytes: u64) -> u64 {
+        saturating_fetch_add_relaxed(&self.committed_ram_bytes.value, bytes)
+    }
+
+    /// Saturating relaxed subtraction from `committed_ram_bytes`, returning the updated byte count.
+    #[inline]
+    pub fn sub_committed_ram_bytes(&self, bytes: u64) -> u64 {
+        saturating_fetch_sub_relaxed(&self.committed_ram_bytes.value, bytes)
+    }
+
+    /// Capture a relaxed snapshot of all four [`ShmArbiterPage`] coordination fields.
+    #[inline]
+    pub fn snapshot(&self) -> ShmArbiterSnapshot {
+        ShmArbiterSnapshot {
+            interactive_lease_until_ns: self.interactive_lease_until_ns(),
+            active_sme2_permits: self.active_sme2_permits(),
+            gpu_yield_epoch: self.gpu_yield_epoch(),
+            committed_ram_bytes: self.committed_ram_bytes(),
+        }
+    }
+}
+
+#[inline]
+fn saturating_fetch_add_relaxed(cell: &AtomicU64, delta: u64) -> u64 {
+    if delta == 0 {
+        return cell.load(Ordering::Relaxed);
+    }
+
+    let mut cur = cell.load(Ordering::Relaxed);
+
+    loop {
+        let next = cur.saturating_add(delta);
+        if next == cur {
+            return cur;
+        }
+
+        match cell.compare_exchange_weak(cur, next, Ordering::Relaxed, Ordering::Relaxed) {
+            Ok(_) => return next,
+            Err(observed) => cur = observed,
+        }
+    }
+}
+
+#[inline]
+fn saturating_fetch_sub_relaxed(cell: &AtomicU64, delta: u64) -> u64 {
+    if delta == 0 {
+        return cell.load(Ordering::Relaxed);
+    }
+
+    let mut cur = cell.load(Ordering::Relaxed);
+
+    loop {
+        let next = cur.saturating_sub(delta);
+        if next == cur {
+            return cur;
+        }
+
+        match cell.compare_exchange_weak(cur, next, Ordering::Relaxed, Ordering::Relaxed) {
+            Ok(_) => return next,
+            Err(observed) => cur = observed,
+        }
+    }
+}
+
 fn corrupt_err(msg: &'static str) -> ShmError {
     ShmError::CorruptHeader {
         #[cfg(feature = "alloc")]
@@ -381,5 +646,47 @@ mod tests {
         assert_eq!(aligned_frame_bytes(1), Some(24));
         assert_eq!(aligned_frame_bytes(8), Some(24));
         assert_eq!(aligned_frame_bytes(usize::MAX), None);
+    }
+
+    #[test]
+    fn shm_arbiter_page_is_4kb_cacheline_isolated_and_saturates_under_miri() {
+        let page = ShmArbiterPage::new_zeroed();
+
+        assert!(page.validate().is_err());
+        page.init_if_uninitialized();
+        page.init_if_uninitialized();
+        assert!(page.validate().is_ok());
+
+        assert!(!page.is_interactive_active(1_000));
+        page.extend_interactive_lease_until(5_000);
+        page.extend_interactive_lease_until(3_000);
+        assert_eq!(page.interactive_lease_until_ns(), 5_000);
+        assert!(page.is_interactive_active(4_999));
+        assert!(!page.is_interactive_active(5_000));
+        page.clear_interactive_lease();
+        assert_eq!(page.interactive_lease_until_ns(), 0);
+
+        assert_eq!(page.add_sme2_permits(2), 2);
+        assert_eq!(page.sub_sme2_permits(1), 1);
+        assert_eq!(page.sub_sme2_permits(10), 0);
+
+        assert_eq!(page.gpu_yield_epoch(), 0);
+        assert_eq!(page.bump_gpu_yield_epoch(), 1);
+        assert_eq!(page.bump_gpu_yield_epoch(), 2);
+
+        assert_eq!(page.add_committed_ram_bytes(4096), 4096);
+        assert_eq!(page.add_committed_ram_bytes(u64::MAX), u64::MAX);
+        assert_eq!(page.sub_committed_ram_bytes(u64::MAX), 0);
+
+        let snap = page.snapshot();
+        assert_eq!(
+            snap,
+            ShmArbiterSnapshot {
+                interactive_lease_until_ns: 0,
+                active_sme2_permits: 0,
+                gpu_yield_epoch: 2,
+                committed_ram_bytes: 0,
+            }
+        );
     }
 }

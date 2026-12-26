@@ -92,18 +92,18 @@ impl MemoryBudget {
         (avail / per_lane_bytes).min(req as u64) as usize
     }
 
-    /// Atomically reserve `bytes` from this budget, returning an RAII [`MemoryReservation`] guard.
+    /// Atomically reserve `bytes` from this budget without constructing an RAII guard.
+    ///
+    /// Designed for C/embedded scripting allocators (such as `mruby`'s `mrb_allocf`) that track
+    /// allocation sizes externally and pair each successful reservation with [`Self::release_raw`].
     ///
     /// # Errors
     ///
     /// Returns [`MemoryBudgetExceeded`] if `used_bytes + bytes` would overflow `u64` or exceed
     /// [`Self::limit_bytes`].
-    pub fn try_reserve(&self, bytes: u64) -> Result<MemoryReservation<'_>, MemoryBudgetExceeded> {
+    pub fn try_reserve_raw(&self, bytes: u64) -> Result<(), MemoryBudgetExceeded> {
         if bytes == 0 {
-            return Ok(MemoryReservation {
-                budget: self,
-                bytes: 0,
-            });
+            return Ok(());
         }
 
         let limit = self.limit_bytes.load(Ordering::Acquire);
@@ -134,14 +134,54 @@ impl MemoryBudget {
             ) {
                 Ok(_) => {
                     self.peak_bytes.fetch_max(next, Ordering::Relaxed);
-                    return Ok(MemoryReservation {
-                        budget: self,
-                        bytes,
-                    });
+                    return Ok(());
                 }
                 Err(observed) => cur = observed,
             }
         }
+    }
+
+    /// Release `bytes` previously acquired via [`Self::try_reserve_raw`].
+    ///
+    /// Uses a lock-free saturating subtraction so a mismatched or double-freed byte count from
+    /// an external allocator can never underflow [`Self::used_bytes`] past zero.
+    pub fn release_raw(&self, bytes: u64) {
+        if bytes == 0 {
+            return;
+        }
+
+        let mut cur = self.used_bytes.load(Ordering::Acquire);
+
+        loop {
+            let next = cur.saturating_sub(bytes);
+            if next == cur {
+                return;
+            }
+
+            match self.used_bytes.compare_exchange_weak(
+                cur,
+                next,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => return,
+                Err(observed) => cur = observed,
+            }
+        }
+    }
+
+    /// Atomically reserve `bytes` from this budget, returning an RAII [`MemoryReservation`] guard.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MemoryBudgetExceeded`] if `used_bytes + bytes` would overflow `u64` or exceed
+    /// [`Self::limit_bytes`].
+    pub fn try_reserve(&self, bytes: u64) -> Result<MemoryReservation<'_>, MemoryBudgetExceeded> {
+        self.try_reserve_raw(bytes)?;
+        Ok(MemoryReservation {
+            budget: self,
+            bytes,
+        })
     }
 
     /// Atomically reserve the largest feasible lane count in `1..=requested_lanes` where each
@@ -325,6 +365,38 @@ mod tests {
     }
 
     #[test]
+    fn memory_budget_raw_allocator_hooks_track_peak_reject_oom_and_never_underflow() {
+        let budget = MemoryBudget::new(512);
+
+        budget.try_reserve_raw(0).expect("zero reserve succeeds");
+        budget.try_reserve_raw(200).expect("reserve 200 raw");
+        assert_eq!(budget.used_bytes(), 200);
+        assert_eq!(budget.peak_bytes(), 200);
+
+        let guard = budget.try_reserve(250).expect("interop with RAII guard");
+        assert_eq!(budget.used_bytes(), 450);
+        assert_eq!(budget.peak_bytes(), 450);
+
+        let err = budget
+            .try_reserve_raw(100)
+            .expect_err("exceeds 512-byte ceiling");
+        assert_eq!(err.requested_bytes, 100);
+        assert_eq!(err.used_bytes, 450);
+        assert_eq!(err.limit_bytes, 512);
+
+        budget.release_raw(50);
+        assert_eq!(budget.used_bytes(), 400);
+
+        drop(guard);
+        assert_eq!(budget.used_bytes(), 150);
+
+        // Over-releasing raw bytes saturates cleanly at 0 without underflow.
+        budget.release_raw(999);
+        assert_eq!(budget.used_bytes(), 0);
+        assert_eq!(budget.peak_bytes(), 450);
+    }
+
+    #[test]
     fn exhaustive_memory_budget_conservation_and_lane_throttling_properties() {
         let cases: &[(u64, u64, u64, usize)] = &[
             (0, 0, 1, 8),
@@ -440,6 +512,31 @@ mod kani_proofs {
                 assert_eq!(err.limit_bytes, limit);
                 assert_eq!(budget.used_bytes(), 0);
             }
+        }
+    }
+
+    #[kani::proof]
+    fn verify_memory_budget_raw_hooks_never_overflow_or_underflow() {
+        let limit: u64 = kani::any();
+        let a: u64 = kani::any();
+        let b: u64 = kani::any();
+        let rel: u64 = kani::any();
+
+        let budget = MemoryBudget::new(limit);
+
+        if budget.try_reserve_raw(a).is_ok() {
+            assert_eq!(budget.used_bytes(), a);
+            assert!(budget.used_bytes() <= limit);
+
+            if budget.try_reserve_raw(b).is_ok() {
+                assert_eq!(budget.used_bytes(), a + b);
+                assert!(budget.used_bytes() <= limit);
+                budget.release_raw(b);
+                assert_eq!(budget.used_bytes(), a);
+            }
+
+            budget.release_raw(rel);
+            assert_eq!(budget.used_bytes(), a.saturating_sub(rel));
         }
     }
 }

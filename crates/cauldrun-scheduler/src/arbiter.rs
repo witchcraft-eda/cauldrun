@@ -21,11 +21,12 @@
 
 use crate::policy::SchedulerPolicy;
 use crate::scheduler::{CachePadded, JobPriority};
+use crate::shm::ShmArbiter;
 use crate::sme2::Sme2Governor;
 use crate::thermal::{ThermalState, detect_thermal_state};
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Mutex, OnceLock, RwLock, Weak};
+use std::sync::{Arc, Mutex, OnceLock, RwLock, Weak};
 use std::time::{Duration, Instant};
 
 /// Desktop workstation foreground / discrete-GPU contention state reported to [`HardwareArbiter`].
@@ -213,6 +214,13 @@ enum GovernorBinding {
     Local(OnceLock<Weak<Sme2Governor>>),
 }
 
+#[derive(Debug)]
+enum ShmArbiterBinding {
+    Disabled,
+    Global,
+    Local(Arc<ShmArbiter>),
+}
+
 /// Process-wide (or test-isolated) hardware arbiter unifying CPU `Super`/`Perf`/`Eff`
 /// lane reservation, `Sme2Governor` interactive permit reservation, and `<= 2.0 ms`
 /// time-sliced `Metal` GPU compute scheduling.
@@ -220,6 +228,7 @@ enum GovernorBinding {
 pub struct HardwareArbiter {
     policy: SchedulerPolicy,
     governor: GovernorBinding,
+    shm: ShmArbiterBinding,
     metal_slice_budget_us: AtomicU64,
     metal_slice_pace_us: AtomicU64,
     /// Lock-free fast-path maximum expiry timestamp (nanoseconds since `MONO_EPOCH`).
@@ -276,6 +285,7 @@ impl HardwareArbiter {
             Self::new_inner(
                 SchedulerPolicy::default_for_host().clone(),
                 GovernorBinding::Global,
+                ShmArbiterBinding::Global,
                 true,
             )
         });
@@ -284,9 +294,38 @@ impl HardwareArbiter {
     }
 
     /// Construct an isolated [`HardwareArbiter`] for deterministic unit & stress testing
-    /// without touching any process-wide singleton.
+    /// without touching any process-wide singleton or shared-memory page.
     pub fn with_policy(policy: SchedulerPolicy) -> Self {
-        Self::new_inner(policy, GovernorBinding::Local(OnceLock::new()), false)
+        Self::new_inner(
+            policy,
+            GovernorBinding::Local(OnceLock::new()),
+            ShmArbiterBinding::Disabled,
+            false,
+        )
+    }
+
+    /// Construct an isolated [`HardwareArbiter`] bound to a specific [`ShmArbiter`] page for
+    /// cross-process polite-yielding coordination or multi-process integration tests.
+    pub fn with_policy_and_shm(policy: SchedulerPolicy, shm: Arc<ShmArbiter>) -> Self {
+        Self::new_inner(
+            policy,
+            GovernorBinding::Local(OnceLock::new()),
+            ShmArbiterBinding::Local(shm),
+            false,
+        )
+    }
+
+    /// Return the bound [`ShmArbiter`] if cross-process shared-memory coordination is enabled.
+    #[inline]
+    pub fn shm_arbiter(&self) -> Option<&ShmArbiter> {
+        match &self.shm {
+            ShmArbiterBinding::Disabled => None,
+            ShmArbiterBinding::Global => {
+                let global = ShmArbiter::global();
+                global.is_enabled().then_some(global)
+            }
+            ShmArbiterBinding::Local(shm) => shm.is_enabled().then_some(shm.as_ref()),
+        }
     }
 
     pub(crate) fn attach_governor(&self, governor: Weak<Sme2Governor>) {
@@ -298,11 +337,13 @@ impl HardwareArbiter {
     fn new_inner(
         policy: SchedulerPolicy,
         governor: GovernorBinding,
+        shm: ShmArbiterBinding,
         thermal_throttling_enabled: bool,
     ) -> Self {
         Self {
             policy,
             governor,
+            shm,
             metal_slice_budget_us: AtomicU64::new(DEFAULT_METAL_SLICE_BUDGET_US),
             metal_slice_pace_us: AtomicU64::new(DEFAULT_METAL_SLICE_PACE_US),
             max_lease_expiry_ns: CachePadded::new(AtomicU64::new(0)),
@@ -330,6 +371,12 @@ impl HardwareArbiter {
         let encoded = state.map_or(0, DesktopGpuYieldState::to_u8);
         self.desktop_gpu_yield_override
             .store(encoded, Ordering::Release);
+
+        if state.is_some_and(DesktopGpuYieldState::is_yielding)
+            && let Some(shm) = self.shm_arbiter()
+        {
+            shm.bump_gpu_yield_epoch();
+        }
     }
 
     /// Pulse a sliding-TTL desktop GPU yield window (`InteractiveForeground`) for `ttl`.
@@ -343,6 +390,10 @@ impl HardwareArbiter {
             now_monotonic_ns().saturating_add(ttl_dur.as_nanos().min(u64::MAX as u128) as u64);
         self.desktop_gpu_yield_expiry_ns
             .fetch_max(expires_ns, Ordering::AcqRel);
+
+        if let Some(shm) = self.shm_arbiter() {
+            shm.bump_gpu_yield_epoch();
+        }
     }
 
     /// Acquire an RAII [`DesktopGpuYieldGuard`] that holds `state` active until dropped.
@@ -504,6 +555,9 @@ impl HardwareArbiter {
         self.max_lease_expiry_ns.swap(max_exp, Ordering::AcqRel);
         self.active_lease_count.store(count, Ordering::Release);
         self.lease_pulses.fetch_add(1, Ordering::Relaxed);
+        if let Some(shm) = self.shm_arbiter() {
+            shm.extend_interactive_lease(ttl_dur);
+        }
         cauldrun_core::trace::record_instant(
             cauldrun_core::trace::TraceEventKind::InteractiveLeaseStart,
             count as u32,
@@ -544,6 +598,9 @@ impl HardwareArbiter {
         }
 
         if count == 0 {
+            if let Some(shm) = self.shm_arbiter() {
+                shm.clear_interactive_lease();
+            }
             self.notify_governor_waiters();
         }
         removed
@@ -581,14 +638,20 @@ impl HardwareArbiter {
     pub(crate) fn is_interactive_lease_active_no_notify(&self) -> (bool, bool) {
         let max_exp = self.max_lease_expiry_ns.load(Ordering::Acquire);
         if max_exp == 0 {
-            return (false, false);
+            let remote = self
+                .shm_arbiter()
+                .is_some_and(ShmArbiter::is_interactive_active);
+            return (remote, false);
         }
 
         if now_monotonic_ns() < max_exp {
             (true, false)
         } else {
             let cleared = self.clear_expired_fast_path(max_exp, false);
-            (false, cleared)
+            let remote = self
+                .shm_arbiter()
+                .is_some_and(ShmArbiter::is_interactive_active);
+            (remote, cleared)
         }
     }
 
@@ -613,37 +676,47 @@ impl HardwareArbiter {
         }
     }
 
-    /// Lock-free check whether any [`InteractiveLease`] is currently active.
+    /// Lock-free check whether any [`InteractiveLease`] is currently active (either locally in
+    /// this process or published by a peer host on the per-user `4 KB` [`ShmArbiter`] page).
     #[inline]
     pub fn is_interactive_lease_active(&self) -> bool {
         let max_exp = self.max_lease_expiry_ns.load(Ordering::Acquire);
         if max_exp == 0 {
-            return false;
+            return self
+                .shm_arbiter()
+                .is_some_and(ShmArbiter::is_interactive_active);
         }
 
         if now_monotonic_ns() < max_exp {
             true
         } else {
             let _ = self.clear_expired_fast_path(max_exp, true);
-            false
+            self.shm_arbiter()
+                .is_some_and(ShmArbiter::is_interactive_active)
         }
     }
 
     /// Remaining milliseconds on the longest-lived active [`InteractiveLease`] (`0` if unleased).
     #[inline]
     pub fn interactive_lease_remaining_ms(&self) -> u64 {
+        let shm_remaining = self
+            .shm_arbiter()
+            .map_or(0, ShmArbiter::interactive_lease_remaining_ms);
+
         let max_exp = self.max_lease_expiry_ns.load(Ordering::Acquire);
         if max_exp == 0 {
-            return 0;
+            return shm_remaining;
         }
 
         let now = now_monotonic_ns();
-        if now >= max_exp {
+        let local_remaining = if now >= max_exp {
             let _ = self.clear_expired_fast_path(max_exp, true);
             0
         } else {
             (max_exp - now).div_ceil(1_000_000)
-        }
+        };
+
+        local_remaining.max(shm_remaining)
     }
 
     /// Current operating mode (`InteractiveReserved` vs. `FullThroughputBatch`).

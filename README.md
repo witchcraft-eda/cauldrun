@@ -13,9 +13,9 @@ Default features enable `scheduler` (`core` + `std`). Disable default features f
 
 | Feature     | What it provides                                                                                                                                                                   |
 |:----------- |:---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `core`      | `#![forbid(unsafe_code)]` `no_std + alloc` `Executor`, `MemStack` fission, `Scratch`, `DeterministicFold`, `MemoryBudget`, `hash::Sha256`, `ds` (`f64_to_ds` / `c64_to_dsc`), `shm` layout, `compute` (`ComputeGraph`, `MemoryArchitecture`, `MultiGpuBalancer`) |
-| `std`       | `std::error::Error`, global governor/scheduler registration, and `CAULDRUN_DISABLE_{METAL,HIP}` probes                                                                             |
-| `scheduler` | `WorkScheduler`, `Scope`, `ThreadPool`, topology/NUMA/QoS, `CancelToken`, `PauseBarrier`, `ThermalState`, `DesktopGpuYieldState`, OS idle/GPU-busy probes, zero-copy local SHM IPC (`ShmRing`/`ShmBulkArena`), `Sme2Governor`, `HardwareArbiter`, `calibrate_host` |
+| `core`      | `#![forbid(unsafe_code)]` `no_std + alloc` `Executor`, `MemStack` fission, `Scratch`, `DeterministicFold`, `MemoryBudget` (incl. raw `try_reserve_raw`/`release_raw` allocator hooks), `hash::Sha256`, `ds` (`f64_to_ds` / `c64_to_dsc`), `shm` ring + `4 KB` `ShmArbiterPage` layout, `compute` (`ComputeGraph`, `MemoryArchitecture`, `MultiGpuBalancer`) |
+| `std`       | `std::error::Error`, global governor/scheduler registration, and `CAULDRUN_DISABLE_{METAL,HIP}` / `CAULDRUN_ISOLATED` probes                                                       |
+| `scheduler` | `WorkScheduler`, `Scope`, `ThreadPool`, topology/NUMA/QoS, `CancelToken`, `PauseBarrier`, `ThermalState`, `DesktopGpuYieldState`, OS idle/GPU-busy probes, zero-copy local SHM IPC (`ShmRing`/`ShmBulkArena`) + per-user lock-free `ShmArbiter`, `Sme2Governor`, `HardwareArbiter`, `calibrate_host` |
 | `metal`     | Zero-copy Unified-Memory Apple Metal runtime, `MetalFlight`, `MTLIndirectCommandBuffer`-backed `MetalComputeGraph`, `MTLBinaryArchive` cache, LRU arena, `DS_FLOAT2_MSL_HEADER`    |
 | `hip`       | Dynamic-FFI AMD HIP/ROCm runtime (zero build-time SDK), HSACO cache, `HipFlight`, `HipComputeGraph`, LRU arena, `DS_FLOAT2_HIP_HEADER`                                             |
 | `cluster`   | `#![forbid(unsafe_code)]` `LocalCas` (pin ledger, LRU mark-and-sweep GC, streaming & resumable I/O), `DagExecutor` + `TaskReceiptCache` CAS memoization, audited `ChaCha20-Poly1305` AEAD envelopes, pure-Rust `rustls` TLS 1.3 mTLS (`PullCoordinator`/`PullWorker` with Ed25519 X.509 `AttestedClaims`, CRL/rotation, cost-tier routing, and checkpointed straggler speculation), SPAKE2 6-digit PIN pairing, live UDP multicast mDNS (`224.0.0.251:5353`), `< 50 ms` cancel, and `cauldrun-worker` daemon/service templates |
@@ -25,7 +25,7 @@ Default features enable `scheduler` (`core` + `std`). Disable default features f
 
 ## Runtime Environment Overrides
 
-`CAULDRUN_FAST_LANES`, `CAULDRUN_ECORE_BATCH`, `CAULDRUN_SME2_UNITS`, `CAULDRUN_PIN_DOMAINS`, `CAULDRUN_PROFILE_CACHE`, `CAULDRUN_DISABLE_METAL`, `CAULDRUN_METAL_CACHE_DIR`, `CAULDRUN_DISABLE_HIP`, `CAULDRUN_HIP_CACHE_DIR`.
+`CAULDRUN_FAST_LANES`, `CAULDRUN_ECORE_BATCH`, `CAULDRUN_SME2_UNITS`, `CAULDRUN_PIN_DOMAINS`, `CAULDRUN_PROFILE_CACHE`, `CAULDRUN_ISOLATED`, `CAULDRUN_DISABLE_METAL`, `CAULDRUN_METAL_CACHE_DIR`, `CAULDRUN_DISABLE_HIP`, `CAULDRUN_HIP_CACHE_DIR`.
 
 ## Verification & Proof Notes
 

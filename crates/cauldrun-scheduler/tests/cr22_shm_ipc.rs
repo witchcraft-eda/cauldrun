@@ -3,8 +3,11 @@
 //!   verifying zero-copy `256 MiB` cross-process transfer in `< 10 ms` (after pages are mapped)
 //! - Exercises cross-process SPSC `ShmRing` framed message exchange across real OS processes
 
-use cauldrun_scheduler::{ShmBulkArena, ShmRing};
+use cauldrun_scheduler::{
+    ArbiterMode, HardwareArbiter, JobPriority, SchedulerPolicy, ShmArbiter, ShmBulkArena, ShmRing,
+};
 use std::process::Command;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 const BULK_BYTES: usize = 256 * 1024 * 1024;
@@ -146,4 +149,86 @@ fn cross_process_shm_bulk_256mb_transfers_zero_copy_under_10ms_and_ring_exchange
 
     let ring_status = ring_child.wait().expect("wait ring child");
     assert!(ring_status.success(), "SHM ring child process failed");
+}
+
+#[test]
+fn cross_process_shm_arbiter_politely_yields_and_honors_cauldrun_isolated_env() {
+    if let Ok(arb_name) = std::env::var("CAULDRUN_SHM_CHILD_ARBITER") {
+        let shm = Arc::new(ShmArbiter::open_existing(&arb_name).expect("child attach ShmArbiter"));
+        let mut policy = SchedulerPolicy::default_for_host().clone();
+        policy.fast_lanes = policy.fast_lanes.max(4);
+        policy.super_lanes = policy.super_lanes.max(1).min(policy.fast_lanes - 1);
+        policy.max_concurrent_sme2 = policy.max_concurrent_sme2.max(3);
+
+        let arbiter = HardwareArbiter::with_policy_and_shm(policy.clone(), Arc::clone(&shm));
+
+        // Parent pulsed an interactive lease, bumped gpu_yield_epoch, and added RAM + SME2 counts.
+        assert!(shm.is_interactive_active());
+        assert_eq!(arbiter.mode(), ArbiterMode::InteractiveReserved);
+        assert!(arbiter.batch_fast_lane_cap() < policy.fast_lanes);
+        assert!(arbiter.sme2_reserved_for_interactive() >= 1);
+        assert!(arbiter.metal_slice_budget(JobPriority::Batch).is_some());
+        assert_eq!(shm.active_sme2_permits(), 2);
+        assert_eq!(shm.gpu_yield_epoch(), 1);
+        assert_eq!(shm.committed_ram_bytes(), 128 * 1024 * 1024);
+
+        // Signal parent via committed_ram_bytes delta that child verified polite yielding.
+        shm.add_committed_ram_bytes(4096);
+        return;
+    }
+
+    if std::env::var("CAULDRUN_SHM_CHILD_ISOLATED").is_ok() {
+        assert!(cauldrun_core::isolated_by_env());
+        let shm = ShmArbiter::open_default();
+        assert!(!shm.is_enabled());
+        assert!(!shm.is_interactive_active());
+        assert_eq!(shm.gpu_yield_epoch(), 0);
+        return;
+    }
+
+    let pid = std::process::id() % 100_000;
+    let arb_name = format!("cr22_a_{pid}");
+    let exe = std::env::current_exe().expect("current test exe");
+
+    let shm = Arc::new(ShmArbiter::create_ephemeral(&arb_name).expect("create ShmArbiter"));
+    let mut policy = SchedulerPolicy::default_for_host().clone();
+    policy.fast_lanes = policy.fast_lanes.max(4);
+    policy.super_lanes = policy.super_lanes.max(1).min(policy.fast_lanes - 1);
+    policy.max_concurrent_sme2 = policy.max_concurrent_sme2.max(3);
+    let host_arbiter = HardwareArbiter::with_policy_and_shm(policy, Arc::clone(&shm));
+
+    assert_eq!(host_arbiter.mode(), ArbiterMode::FullThroughputBatch);
+
+    // Host pulses interactive lease + SME2/GPU/RAM counters.
+    let _lease = host_arbiter.acquire_interactive_lease("studio-ui", Duration::from_secs(5));
+    host_arbiter.pulse_desktop_gpu_yield(Duration::from_secs(5));
+    shm.add_sme2_permits(2);
+    shm.add_committed_ram_bytes(128 * 1024 * 1024);
+
+    let status = Command::new(&exe)
+        .env("CAULDRUN_SHM_CHILD_ARBITER", &arb_name)
+        .args([
+            "--exact",
+            "cross_process_shm_arbiter_politely_yields_and_honors_cauldrun_isolated_env",
+        ])
+        .status()
+        .expect("spawn ShmArbiter child");
+    assert!(status.success(), "ShmArbiter polite-yield child failed");
+    assert_eq!(shm.committed_ram_bytes(), 128 * 1024 * 1024 + 4096);
+
+    drop(_lease);
+    assert!(!shm.is_interactive_active());
+    assert_eq!(host_arbiter.mode(), ArbiterMode::FullThroughputBatch);
+
+    // Verify `CAULDRUN_ISOLATED=1` disables per-user `ShmArbiter::open_default()` cleanly.
+    let iso_status = Command::new(&exe)
+        .env("CAULDRUN_ISOLATED", "1")
+        .env("CAULDRUN_SHM_CHILD_ISOLATED", "1")
+        .args([
+            "--exact",
+            "cross_process_shm_arbiter_politely_yields_and_honors_cauldrun_isolated_env",
+        ])
+        .status()
+        .expect("spawn isolated ShmArbiter child");
+    assert!(iso_status.success(), "CAULDRUN_ISOLATED child failed");
 }

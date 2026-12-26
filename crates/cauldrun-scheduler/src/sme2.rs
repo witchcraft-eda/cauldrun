@@ -280,6 +280,9 @@ impl Sme2Governor {
             ) {
                 Ok(_) => {
                     self.sme2_acquired.fetch_add(1, Ordering::Relaxed);
+                    if let Some(shm) = self.bound_shm_arbiter() {
+                        shm.add_sme2_permits(1);
+                    }
                     cauldrun_core::trace::record_instant(
                         cauldrun_core::trace::TraceEventKind::Sme2Acquire,
                         (cur - 1) as u32,
@@ -473,6 +476,15 @@ pub struct Sme2Permit<'a> {
 
 impl Sme2Governor {
     #[inline]
+    fn bound_shm_arbiter(&self) -> Option<&crate::shm::ShmArbiter> {
+        match &self.arbiter {
+            ArbiterBinding::None => None,
+            ArbiterBinding::Global => HardwareArbiter::global().shm_arbiter(),
+            ArbiterBinding::Local(arb) => arb.shm_arbiter(),
+        }
+    }
+
+    #[inline]
     fn release_raw(&self, reentrant: bool) {
         let my_id = self.id();
         let (owner, depth) = REENTRANT_OWNER.with(Cell::get);
@@ -487,6 +499,9 @@ impl Sme2Governor {
             return;
         }
 
+        if let Some(shm) = self.bound_shm_arbiter() {
+            shm.sub_sme2_permits(1);
+        }
         self.available.fetch_add(1, Ordering::SeqCst);
         std::sync::atomic::fence(Ordering::SeqCst);
         let has_interactive = self.interactive_waiters.load(Ordering::SeqCst) > 0;
@@ -909,5 +924,35 @@ mod tests {
             .status()
             .expect("spawn isolation child");
         assert!(status.success(), "isolated singleton child check failed");
+    }
+
+    #[test]
+    fn sme2_governor_mirrors_active_permits_to_attached_shm_arbiter() {
+        let name = format!("cr_sme2_{}", std::process::id() % 100_000);
+        let shm = Arc::new(
+            crate::shm::ShmArbiter::create_ephemeral(&name).expect("create ephemeral ShmArbiter"),
+        );
+
+        let mut policy = SchedulerPolicy::default_for_host().clone();
+        policy.max_concurrent_sme2 = 3;
+        let arbiter = Arc::new(HardwareArbiter::with_policy_and_shm(
+            policy.clone(),
+            Arc::clone(&shm),
+        ));
+        let gov = Sme2Governor::with_policy_and_arbiter(&policy, arbiter);
+
+        assert_eq!(shm.active_sme2_permits(), 0);
+        let p1 = gov.try_acquire().expect("first permit");
+        assert_eq!(shm.active_sme2_permits(), 1);
+
+        // Nested re-entrant acquisition on the same thread must not double-count.
+        let p2 = gov.try_acquire().expect("reentrant permit");
+        assert_eq!(shm.active_sme2_permits(), 1);
+
+        drop(p2);
+        assert_eq!(shm.active_sme2_permits(), 1);
+
+        drop(p1);
+        assert_eq!(shm.active_sme2_permits(), 0);
     }
 }

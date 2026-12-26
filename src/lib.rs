@@ -36,17 +36,19 @@ pub use cauldrun_core::{
     DeviceScheduler, Executor, Fission, GpuDeviceSlot, GpuDispatchRequest, JobPriority,
     KernelPreference, LANE_ALIGN, MatrixUnitGovernor, MatrixUnitLease, MemBuffer, MemStack,
     MemoryArchitecture, MemoryBudget, MemoryBudgetExceeded, MemoryReservation, MultiGpuBalancer,
-    ParallelBackend, SHM_FRAME_HEADER_BYTES, SHM_HEADER_ALIGN, SHM_HEADER_BYTES, SHM_KIND_BULK,
-    SHM_KIND_RING, SHM_MIN_CAPACITY_BYTES, SHM_RING_MAGIC, SHM_RING_VERSION, Scratch, ScratchError,
-    Sha256, ShmError, ShmRingHeader, StackReq, c64_to_dsc, checked_c64_to_dsc, checked_f64_to_ds,
-    ds_to_f64, dsc_to_c64, f64_to_ds, fission_scratch_req_for_lanes,
+    ParallelBackend, SHM_ARBITER_MAGIC, SHM_ARBITER_PAGE_BYTES, SHM_ARBITER_VERSION,
+    SHM_FRAME_HEADER_BYTES, SHM_HEADER_ALIGN, SHM_HEADER_BYTES, SHM_KIND_BULK, SHM_KIND_RING,
+    SHM_MIN_CAPACITY_BYTES, SHM_RING_MAGIC, SHM_RING_VERSION, Scratch, ScratchError, Sha256,
+    ShmArbiterPage, ShmArbiterSnapshot, ShmError, ShmRingHeader, StackReq, c64_to_dsc,
+    checked_c64_to_dsc, checked_f64_to_ds, ds_to_f64, dsc_to_c64, f64_to_ds,
+    fission_scratch_req_for_lanes,
 };
 
 #[cfg(feature = "std")]
 pub use cauldrun_core::{
-    default_matrix_governor, device_scheduler, hip_disabled_by_env, metal_disabled_by_env,
-    register_default_matrix_governor, register_device_scheduler, register_metal_uma_probe,
-    unified_memory_available,
+    default_matrix_governor, device_scheduler, hip_disabled_by_env, isolated_by_env,
+    metal_disabled_by_env, register_default_matrix_governor, register_device_scheduler,
+    register_metal_uma_probe, unified_memory_available,
 };
 
 #[cfg(feature = "scheduler")]
@@ -58,9 +60,9 @@ pub use cauldrun_scheduler::{
     HOST_PROFILE_SCHEMA_VERSION, HardwareArbiter, HardwareTopology, HostIdleTelemetry, HostProfile,
     InteractiveLease, InteractiveLeaseGuard, LaneDispatch, LocalityDomain, LocalityPolicy,
     MAX_SHM_NAME_LEN, MapCancel, NoCancel, PauseBarrier, PerfLevel, PerfTierKind,
-    SchedulerPartition, SchedulerPolicy, SchedulerStatsSnapshot, Scope, ShmBulkArena, ShmRegion,
-    ShmRing, Sme2Governor, Sme2Permit, Sme2StatsSnapshot, TaskContext, ThermalState, ThreadPool,
-    ThreadQos, WorkScheduler, available_system_memory_bytes, calibrate_host_cpu,
+    SchedulerPartition, SchedulerPolicy, SchedulerStatsSnapshot, Scope, ShmArbiter, ShmBulkArena,
+    ShmRegion, ShmRing, Sme2Governor, Sme2Permit, Sme2StatsSnapshot, TaskContext, ThermalState,
+    ThreadPool, ThreadQos, WorkScheduler, available_system_memory_bytes, calibrate_host_cpu,
     calibrate_host_fresh_with_gpu, calibrate_host_fresh_with_metrics, calibrate_host_with_cache,
     calibrate_host_with_metrics_cache, classify_gpu_yield_state, current_ambient_cancel,
     current_ambient_priority, current_lane_cap, current_nested_lane_budget,
@@ -70,8 +72,8 @@ pub use cauldrun_scheduler::{
     parse_linux_meminfo_available_bytes, parse_linux_rapl_uw, parse_linux_thermal_millic,
     parse_windows_gpu_engine_busy_pct, pin_current_thread_to_cpus, recommended_performance_lanes,
     register_desktop_gpu_yield_probe, sample_host_idle_telemetry, set_current_thread_qos,
-    set_global_lane_cap, system_idle_duration, system_memory_budget, try_yield_one_pending_task,
-    with_ambient_context, with_lane_cap, with_serial_scope,
+    set_global_lane_cap, shared_clock_now_ns, system_idle_duration, system_memory_budget,
+    try_yield_one_pending_task, with_ambient_context, with_lane_cap, with_serial_scope,
 };
 
 /// Calibrate (or load from `~/.cache/cauldrun/host_profile.json`) the host's empirical

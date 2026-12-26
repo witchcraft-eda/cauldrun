@@ -9,11 +9,14 @@
 #![deny(unsafe_op_in_unsafe_fn)]
 
 use cauldrun_core::shm::{
-    SHM_FRAME_HEADER_BYTES, SHM_HEADER_BYTES, SHM_KIND_BULK, SHM_KIND_RING, ShmError,
-    ShmRingHeader, aligned_frame_bytes, checked_shm_bulk_total_bytes, checked_shm_ring_total_bytes,
-    decode_frame_header, encode_frame_header, ring_read_bytes, ring_write_bytes,
+    SHM_ARBITER_PAGE_BYTES, SHM_FRAME_HEADER_BYTES, SHM_HEADER_BYTES, SHM_KIND_BULK, SHM_KIND_RING,
+    ShmArbiterPage, ShmArbiterSnapshot, ShmError, ShmRingHeader, aligned_frame_bytes,
+    checked_shm_bulk_total_bytes, checked_shm_ring_total_bytes, decode_frame_header,
+    encode_frame_header, ring_read_bytes, ring_write_bytes,
 };
+use std::sync::OnceLock;
 use std::sync::atomic::Ordering;
+use std::time::Duration;
 
 /// Maximum sanitized shared-memory identifier length (`28` ASCII bytes, leaving room for a
 /// leading `/` within macOS's `PSHMNAMLEN = 31` limit).
@@ -101,6 +104,23 @@ impl ShmRegion {
         })
     }
 
+    fn open_or_create(name: &str, byte_len: usize, unlink_on_drop: bool) -> Result<Self, ShmError> {
+        let clean = validate_shm_name(name)?;
+        if byte_len == 0 {
+            return Err(ShmError::InvalidArgument {
+                message: "SHM byte_len must be > 0".into(),
+            });
+        }
+
+        let inner = PlatformShm::open_or_create(&clean, byte_len, unlink_on_drop)?;
+        Ok(Self {
+            name: clean,
+            byte_len,
+            owner: unlink_on_drop,
+            inner,
+        })
+    }
+
     /// Sanitized shared-memory identifier passed to peer processes for [`Self::open`].
     #[inline]
     pub fn name(&self) -> &str {
@@ -141,6 +161,14 @@ impl ShmRegion {
         // SAFETY: OS `mmap` / `MapViewOfFile` returns page-aligned (>= 4096 B) pointers, which
         // strictly satisfy `align_of::<ShmRingHeader>() == 64`, and `byte_len >= 192`.
         unsafe { &*self.inner.as_ptr().cast::<ShmRingHeader>() }
+    }
+
+    #[inline]
+    fn arbiter_page(&self) -> &ShmArbiterPage {
+        debug_assert!(self.byte_len >= SHM_ARBITER_PAGE_BYTES);
+        // SAFETY: OS `mmap` / `MapViewOfFile` (and Miri's 64-byte aligned backing) strictly
+        // satisfy `align_of::<ShmArbiterPage>() == 64`, and `byte_len >= 4096`.
+        unsafe { &*self.inner.as_ptr().cast::<ShmArbiterPage>() }
     }
 
     #[inline]
@@ -489,6 +517,310 @@ impl ShmBulkArena {
     }
 }
 
+/// Host-wide monotonic timestamp in nanoseconds (`>= 1`) shared across all processes on the
+/// current machine (`CLOCK_MONOTONIC` on Unix, `GetTickCount64` on Windows).
+#[inline]
+pub fn shared_clock_now_ns() -> u64 {
+    platform_monotonic_ns().max(1)
+}
+
+#[cfg(all(unix, not(miri)))]
+#[inline]
+fn platform_monotonic_ns() -> u64 {
+    use std::ffi::{c_int, c_long};
+
+    #[repr(C)]
+    struct Timespec {
+        tv_sec: i64,
+        tv_nsec: c_long,
+    }
+
+    #[cfg(target_os = "macos")]
+    const CLOCK_MONOTONIC: c_int = 6;
+    #[cfg(not(target_os = "macos"))]
+    const CLOCK_MONOTONIC: c_int = 1;
+
+    unsafe extern "C" {
+        fn clock_gettime(clk_id: c_int, tp: *mut Timespec) -> c_int;
+    }
+
+    let mut ts = Timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+
+    // SAFETY: `ts` is a valid aligned stack buffer for `clock_gettime`.
+    if unsafe { clock_gettime(CLOCK_MONOTONIC, &mut ts) } == 0 {
+        let secs = u64::try_from(ts.tv_sec).unwrap_or(0);
+        let nanos = u64::try_from(ts.tv_nsec).unwrap_or(0);
+        secs.saturating_mul(1_000_000_000).saturating_add(nanos)
+    } else {
+        1
+    }
+}
+
+#[cfg(all(target_os = "windows", not(miri)))]
+#[inline]
+fn platform_monotonic_ns() -> u64 {
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetTickCount64() -> u64;
+    }
+
+    // SAFETY: `GetTickCount64` takes no arguments and reads the host monotonic tick counter.
+    unsafe { GetTickCount64() }.saturating_mul(1_000_000)
+}
+
+#[cfg(any(miri, not(any(unix, target_os = "windows"))))]
+#[inline]
+fn platform_monotonic_ns() -> u64 {
+    static MIRI_EPOCH: OnceLock<std::time::Instant> = OnceLock::new();
+    let base = MIRI_EPOCH.get_or_init(std::time::Instant::now);
+    base.elapsed().as_nanos().min(u64::MAX as u128) as u64
+}
+
+static GLOBAL_SHM_ARBITER: OnceLock<ShmArbiter> = OnceLock::new();
+
+/// Optional `4 KB` per-user lock-free shared-memory arbiter enabling standalone processes
+/// (such as CLI solvers or test binaries) to politely yield CPU lanes, SME2 permits, and GPU
+/// slices to an active interactive workstation host with zero daemon dependency (`~1 ns` check).
+///
+/// Opt out completely via `CAULDRUN_ISOLATED=1` (or [`ShmArbiter::disabled`]) for hermetic CI,
+/// isolated benchmarks, or deterministic unit tests.
+#[derive(Debug)]
+pub struct ShmArbiter {
+    region: Option<ShmRegion>,
+}
+
+impl ShmArbiter {
+    /// Default per-user `4 KB` shared-memory segment identifier (`cauldrun_arb_<uid>` on Unix,
+    /// `cauldrun_arb` under Windows `Local\` logon namespace).
+    pub fn default_segment_name() -> String {
+        #[cfg(all(unix, not(miri)))]
+        {
+            unsafe extern "C" {
+                fn geteuid() -> u32;
+            }
+            // SAFETY: `geteuid` takes no arguments and has no failure mode.
+            let uid = unsafe { geteuid() };
+            format!("cauldrun_arb_{uid}")
+        }
+
+        #[cfg(all(target_os = "windows", not(miri)))]
+        {
+            "cauldrun_arb".to_owned()
+        }
+
+        #[cfg(any(miri, not(any(unix, target_os = "windows"))))]
+        {
+            "cauldrun_arb_miri".to_owned()
+        }
+    }
+
+    /// Process-wide singleton [`ShmArbiter`] initialized lazily from [`Self::open_default`].
+    #[inline]
+    pub fn global() -> &'static Self {
+        GLOBAL_SHM_ARBITER.get_or_init(Self::open_default)
+    }
+
+    /// Construct an explicitly disabled no-op [`ShmArbiter`] (zero shared-memory mapping).
+    #[inline]
+    pub const fn disabled() -> Self {
+        Self { region: None }
+    }
+
+    /// Open or create the per-user `4 KB` [`ShmArbiter`] page unless `CAULDRUN_ISOLATED=1` is set.
+    ///
+    /// Gracefully returns [`Self::disabled`] if the host sandbox denies shared-memory access so
+    /// standalone binaries never fail to start.
+    pub fn open_default() -> Self {
+        if cauldrun_core::isolated_by_env() {
+            return Self::disabled();
+        }
+
+        Self::open_named(&Self::default_segment_name()).unwrap_or_else(|_| Self::disabled())
+    }
+
+    /// Open or create a persistent shared `4 KB` [`ShmArbiter`] page named `name` (does not
+    /// unlink the segment on `Drop` so peer processes continue observing published state).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ShmError`] if `name` is invalid, OS mapping fails, or the header is incompatible.
+    pub fn open_named(name: &str) -> Result<Self, ShmError> {
+        let region = ShmRegion::open_or_create(name, SHM_ARBITER_PAGE_BYTES, false)?;
+        let page = region.arbiter_page();
+        page.init_if_uninitialized();
+        page.validate()?;
+
+        Ok(Self {
+            region: Some(region),
+        })
+    }
+
+    /// Create a fresh ephemeral `4 KB` [`ShmArbiter`] page named `name` that automatically unlinks
+    /// on `Drop` (ideal for isolated multi-process tests).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ShmError`] if `name` already exists or OS shared-memory creation fails.
+    pub fn create_ephemeral(name: &str) -> Result<Self, ShmError> {
+        let region = ShmRegion::create(name, SHM_ARBITER_PAGE_BYTES)?;
+        let page = region.arbiter_page();
+        page.init_if_uninitialized();
+        page.validate()?;
+
+        Ok(Self {
+            region: Some(region),
+        })
+    }
+
+    /// Attach to an existing `4 KB` [`ShmArbiter`] page named `name` without unlinking on `Drop`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ShmError`] if the segment does not exist or its header fails validation.
+    pub fn open_existing(name: &str) -> Result<Self, ShmError> {
+        let region = ShmRegion::open(name, SHM_ARBITER_PAGE_BYTES)?;
+        region.arbiter_page().validate()?;
+
+        Ok(Self {
+            region: Some(region),
+        })
+    }
+
+    /// Return `true` if backed by a live shared-memory page (false when disabled/isolated).
+    #[inline]
+    pub const fn is_enabled(&self) -> bool {
+        self.region.is_some()
+    }
+
+    /// Underlying shared-memory segment name, or `None` when disabled.
+    #[inline]
+    pub fn name(&self) -> Option<&str> {
+        self.region.as_ref().map(ShmRegion::name)
+    }
+
+    #[inline]
+    fn page(&self) -> Option<&ShmArbiterPage> {
+        self.region.as_ref().map(ShmRegion::arbiter_page)
+    }
+
+    /// Fast `~1 ns` relaxed check whether an interactive host currently holds a live lease.
+    ///
+    /// Returns `false` immediately without reading any OS clock when disabled or when
+    /// `interactive_lease_until_ns == 0`.
+    #[inline]
+    pub fn is_interactive_active(&self) -> bool {
+        let Some(page) = self.page() else {
+            return false;
+        };
+
+        let until = page.interactive_lease_until_ns();
+        until != 0 && shared_clock_now_ns() < until
+    }
+
+    /// Raw relaxed `interactive_lease_until_ns` deadline (`0` when disabled or idle).
+    #[inline]
+    pub fn interactive_lease_until_ns(&self) -> u64 {
+        self.page()
+            .map_or(0, ShmArbiterPage::interactive_lease_until_ns)
+    }
+
+    /// Remaining interactive lease duration in milliseconds, rounded up (`0` when idle/disabled).
+    #[inline]
+    pub fn interactive_lease_remaining_ms(&self) -> u64 {
+        let Some(page) = self.page() else {
+            return 0;
+        };
+
+        let until = page.interactive_lease_until_ns();
+        if until == 0 {
+            return 0;
+        }
+
+        let now = shared_clock_now_ns();
+        until.saturating_sub(now).div_ceil(1_000_000)
+    }
+
+    /// Extend the cross-process interactive lease deadline to at least `now + ttl`.
+    #[inline]
+    pub fn extend_interactive_lease(&self, ttl: Duration) {
+        let Some(page) = self.page() else {
+            return;
+        };
+
+        let ttl_ns = ttl.as_nanos().min(u64::MAX as u128) as u64;
+        let deadline = shared_clock_now_ns().saturating_add(ttl_ns);
+        page.extend_interactive_lease_until(deadline);
+    }
+
+    /// Clear `interactive_lease_until_ns` back to `0` when the interactive host becomes idle.
+    #[inline]
+    pub fn clear_interactive_lease(&self) {
+        if let Some(page) = self.page() {
+            page.clear_interactive_lease();
+        }
+    }
+
+    /// Relaxed count of currently active SME2 permits reported across cooperating processes.
+    #[inline]
+    pub fn active_sme2_permits(&self) -> u64 {
+        self.page().map_or(0, ShmArbiterPage::active_sme2_permits)
+    }
+
+    /// Increment `active_sme2_permits` by `delta`, returning the updated count.
+    #[inline]
+    pub fn add_sme2_permits(&self, delta: u64) -> u64 {
+        self.page().map_or(0, |page| page.add_sme2_permits(delta))
+    }
+
+    /// Saturating decrement of `active_sme2_permits` by `delta`, returning the updated count.
+    #[inline]
+    pub fn sub_sme2_permits(&self, delta: u64) -> u64 {
+        self.page().map_or(0, |page| page.sub_sme2_permits(delta))
+    }
+
+    /// Relaxed GPU yield epoch (`0` when disabled or never signaled).
+    #[inline]
+    pub fn gpu_yield_epoch(&self) -> u64 {
+        self.page().map_or(0, ShmArbiterPage::gpu_yield_epoch)
+    }
+
+    /// Increment `gpu_yield_epoch`, returning the new epoch value.
+    #[inline]
+    pub fn bump_gpu_yield_epoch(&self) -> u64 {
+        self.page().map_or(0, ShmArbiterPage::bump_gpu_yield_epoch)
+    }
+
+    /// Advisory committed RAM bytes reported across cooperating processes.
+    #[inline]
+    pub fn committed_ram_bytes(&self) -> u64 {
+        self.page().map_or(0, ShmArbiterPage::committed_ram_bytes)
+    }
+
+    /// Saturating add `bytes` to `committed_ram_bytes`, returning the updated total.
+    #[inline]
+    pub fn add_committed_ram_bytes(&self, bytes: u64) -> u64 {
+        self.page()
+            .map_or(0, |page| page.add_committed_ram_bytes(bytes))
+    }
+
+    /// Saturating subtract `bytes` from `committed_ram_bytes`, returning the updated total.
+    #[inline]
+    pub fn sub_committed_ram_bytes(&self, bytes: u64) -> u64 {
+        self.page()
+            .map_or(0, |page| page.sub_committed_ram_bytes(bytes))
+    }
+
+    /// Capture a relaxed [`ShmArbiterSnapshot`] of all four coordination counters.
+    #[inline]
+    pub fn snapshot(&self) -> ShmArbiterSnapshot {
+        self.page()
+            .map_or_else(ShmArbiterSnapshot::default, ShmArbiterPage::snapshot)
+    }
+}
+
 // ---- Platform Backends ----
 
 #[cfg(all(unix, not(miri)))]
@@ -502,14 +834,129 @@ struct PlatformShm {
 #[cfg(all(unix, not(miri)))]
 impl PlatformShm {
     fn create(clean_name: &str, byte_len: usize) -> Result<Self, ShmError> {
-        Self::open_inner(clean_name, byte_len, true)
+        Self::open_inner(clean_name, byte_len, true, true)
     }
 
     fn open(clean_name: &str, byte_len: usize) -> Result<Self, ShmError> {
-        Self::open_inner(clean_name, byte_len, false)
+        Self::open_inner(clean_name, byte_len, false, false)
     }
 
-    fn open_inner(clean_name: &str, byte_len: usize, create: bool) -> Result<Self, ShmError> {
+    fn open_or_create(
+        clean_name: &str,
+        byte_len: usize,
+        unlink_on_drop: bool,
+    ) -> Result<Self, ShmError> {
+        use std::ffi::{CString, c_char, c_int, c_uint, c_void};
+        use std::mem::ManuallyDrop;
+        use std::os::fd::FromRawFd;
+
+        match Self::open_inner(clean_name, byte_len, true, unlink_on_drop) {
+            Ok(created) => return Ok(created),
+            Err(_) => {
+                // Fall through to open an already-existing segment (typical path once created).
+            }
+        }
+
+        #[cfg(target_os = "macos")]
+        const O_RDWR: c_int = 0x0002;
+        #[cfg(target_os = "linux")]
+        const O_RDWR: c_int = 0o2;
+        #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+        const O_RDWR: c_int = 0x0002;
+
+        const PROT_READ: c_int = 0x1;
+        const PROT_WRITE: c_int = 0x2;
+        const MAP_SHARED: c_int = 0x1;
+
+        #[cfg_attr(target_os = "linux", link(name = "rt"))]
+        unsafe extern "C" {
+            fn shm_open(name: *const c_char, oflag: c_int, ...) -> c_int;
+            fn ftruncate(fd: c_int, length: i64) -> c_int;
+            fn mmap(
+                addr: *mut c_void,
+                len: usize,
+                prot: c_int,
+                flags: c_int,
+                fd: c_int,
+                offset: i64,
+            ) -> *mut c_void;
+            fn close(fd: c_int) -> c_int;
+        }
+
+        let posix_name =
+            CString::new(format!("/{clean_name}")).map_err(|_| ShmError::InvalidArgument {
+                message: "SHM name contains interior NUL".into(),
+            })?;
+
+        // SAFETY: `posix_name` is NUL-terminated; opening existing segment read-write.
+        let fd = unsafe { shm_open(posix_name.as_ptr(), O_RDWR, 0o600 as c_uint) };
+        if fd < 0 {
+            let err = std::io::Error::last_os_error();
+            return Err(ShmError::OsError {
+                message: format!("shm_open(`/{clean_name}`) failed: {err}"),
+            });
+        }
+
+        // Wait briefly if a concurrent creator opened with `O_CREAT | O_EXCL` and has not yet
+        // finished `ftruncate(fd, byte_len)`.
+        let mut observed_len = 0u64;
+        for _ in 0..50 {
+            // SAFETY: Borrow `fd` without taking ownership (`ManuallyDrop`) solely to query `fstat`.
+            let borrowed = ManuallyDrop::new(unsafe { std::fs::File::from_raw_fd(fd) });
+            if let Ok(meta) = borrowed.metadata() {
+                observed_len = meta.len();
+                if observed_len >= byte_len as u64 {
+                    break;
+                }
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+
+        if observed_len < byte_len as u64
+            && let Ok(len_i64) = i64::try_from(byte_len)
+        {
+            // SAFETY: Attempt recovery resize if a prior creator exited before `ftruncate`.
+            let _ = unsafe { ftruncate(fd, len_i64) };
+        }
+
+        // SAFETY: Mapping `byte_len` bytes from offset 0 of valid shared-memory `fd`.
+        let mapped = unsafe {
+            mmap(
+                std::ptr::null_mut(),
+                byte_len,
+                PROT_READ | PROT_WRITE,
+                MAP_SHARED,
+                fd,
+                0,
+            )
+        };
+
+        let map_failed = (!0usize) as *mut c_void;
+        if mapped.is_null() || mapped == map_failed {
+            let err = std::io::Error::last_os_error();
+            // SAFETY: Close `fd` on mapping error.
+            unsafe {
+                close(fd);
+            }
+            return Err(ShmError::OsError {
+                message: format!("mmap(`/{clean_name}`, {byte_len}) failed: {err}"),
+            });
+        }
+
+        Ok(Self {
+            ptr: mapped.cast::<u8>(),
+            len: byte_len,
+            fd,
+            unlink_name: unlink_on_drop.then_some(posix_name),
+        })
+    }
+
+    fn open_inner(
+        clean_name: &str,
+        byte_len: usize,
+        create: bool,
+        unlink_on_drop: bool,
+    ) -> Result<Self, ShmError> {
         use std::ffi::{CString, c_char, c_int, c_uint, c_void};
 
         #[cfg(target_os = "macos")]
@@ -633,7 +1080,7 @@ impl PlatformShm {
             ptr: mapped.cast::<u8>(),
             len: byte_len,
             fd,
-            unlink_name: create.then_some(posix_name),
+            unlink_name: (create && unlink_on_drop).then_some(posix_name),
         })
     }
 
@@ -680,6 +1127,15 @@ struct PlatformShm {
 
 #[cfg(all(target_os = "windows", not(miri)))]
 impl PlatformShm {
+    fn open_or_create(
+        clean_name: &str,
+        byte_len: usize,
+        _unlink_on_drop: bool,
+    ) -> Result<Self, ShmError> {
+        // Windows `CreateFileMappingW` atomically opens an existing mapping or creates a new one.
+        Self::create(clean_name, byte_len)
+    }
+
     fn create(clean_name: &str, byte_len: usize) -> Result<Self, ShmError> {
         use std::ffi::c_void;
 
@@ -857,6 +1313,38 @@ struct PlatformShm {
 
 #[cfg(any(miri, not(any(unix, target_os = "windows"))))]
 impl PlatformShm {
+    fn open_or_create(
+        clean_name: &str,
+        byte_len: usize,
+        unlink_on_drop: bool,
+    ) -> Result<Self, ShmError> {
+        let reg = MIRI_SHM_REGISTRY.get_or_init(|| std::sync::Mutex::new(Default::default()));
+        let mut guard = reg.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(existing) = guard.get(clean_name) {
+            if existing.byte_len < byte_len {
+                return Err(ShmError::OsError {
+                    message: "SHM segment smaller than requested size".into(),
+                });
+            }
+            return Ok(Self {
+                backing: std::sync::Arc::clone(existing),
+                unlink_name: unlink_on_drop.then(|| clean_name.to_owned()),
+            });
+        }
+
+        let words = byte_len.div_ceil(16) + 8;
+        let backing = std::sync::Arc::new(MiriBacking {
+            buf: std::cell::UnsafeCell::new(vec![0u128; words]),
+            byte_len,
+        });
+        guard.insert(clean_name.to_owned(), std::sync::Arc::clone(&backing));
+
+        Ok(Self {
+            backing,
+            unlink_name: unlink_on_drop.then(|| clean_name.to_owned()),
+        })
+    }
+
     fn create(clean_name: &str, byte_len: usize) -> Result<Self, ShmError> {
         let reg = MIRI_SHM_REGISTRY.get_or_init(|| std::sync::Mutex::new(Default::default()));
         let mut guard = reg.lock().unwrap_or_else(|e| e.into_inner());
@@ -1005,5 +1493,49 @@ mod tests {
 
         reader.acknowledge(seq);
         assert_eq!(writer.acknowledged_seq(), seq);
+    }
+
+    #[test]
+    fn shm_arbiter_shares_lease_sme2_gpu_epoch_and_ram_lock_free() {
+        let name = unique_shm_name("cr_arb");
+        let host = ShmArbiter::create_ephemeral(&name).expect("create ephemeral ShmArbiter");
+        let peer = ShmArbiter::open_existing(&name).expect("attach peer ShmArbiter");
+
+        assert!(host.is_enabled());
+        assert!(peer.is_enabled());
+        assert!(!peer.is_interactive_active());
+        assert_eq!(peer.interactive_lease_remaining_ms(), 0);
+
+        host.extend_interactive_lease(Duration::from_millis(250));
+        assert!(peer.is_interactive_active());
+        assert!(peer.interactive_lease_remaining_ms() >= 1);
+
+        assert_eq!(host.add_sme2_permits(2), 2);
+        assert_eq!(peer.active_sme2_permits(), 2);
+        assert_eq!(host.sub_sme2_permits(1), 1);
+        assert_eq!(peer.active_sme2_permits(), 1);
+
+        assert_eq!(host.bump_gpu_yield_epoch(), 1);
+        assert_eq!(peer.gpu_yield_epoch(), 1);
+
+        assert_eq!(
+            host.add_committed_ram_bytes(64 * 1024 * 1024),
+            64 * 1024 * 1024
+        );
+        assert_eq!(peer.committed_ram_bytes(), 64 * 1024 * 1024);
+        assert_eq!(
+            host.sub_committed_ram_bytes(32 * 1024 * 1024),
+            32 * 1024 * 1024
+        );
+        assert_eq!(peer.committed_ram_bytes(), 32 * 1024 * 1024);
+
+        host.clear_interactive_lease();
+        assert!(!peer.is_interactive_active());
+
+        let disabled = ShmArbiter::disabled();
+        assert!(!disabled.is_enabled());
+        disabled.extend_interactive_lease(Duration::from_secs(1));
+        assert!(!disabled.is_interactive_active());
+        assert_eq!(disabled.bump_gpu_yield_epoch(), 0);
     }
 }

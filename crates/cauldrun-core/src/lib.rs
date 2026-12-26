@@ -32,8 +32,8 @@ pub use dyn_stack::{MemStack, StackReq};
 pub use accelerator::{DeviceScheduler, JobPriority};
 #[cfg(feature = "std")]
 pub use accelerator::{
-    device_scheduler, hip_disabled_by_env, metal_disabled_by_env, register_device_scheduler,
-    register_metal_uma_probe, unified_memory_available,
+    device_scheduler, hip_disabled_by_env, isolated_by_env, metal_disabled_by_env,
+    register_device_scheduler, register_metal_uma_probe, unified_memory_available,
 };
 
 #[cfg(feature = "alloc")]
@@ -57,8 +57,9 @@ pub use hash::Sha256;
 pub use memory::{MemoryBudget, MemoryBudgetExceeded, MemoryReservation};
 pub use scratch::{LANE_ALIGN, Scratch, ScratchError, fission_scratch_req_for_lanes};
 pub use shm::{
-    SHM_FRAME_HEADER_BYTES, SHM_HEADER_ALIGN, SHM_HEADER_BYTES, SHM_KIND_BULK, SHM_KIND_RING,
-    SHM_MIN_CAPACITY_BYTES, SHM_RING_MAGIC, SHM_RING_VERSION, ShmError, ShmRingHeader,
+    SHM_ARBITER_MAGIC, SHM_ARBITER_PAGE_BYTES, SHM_ARBITER_VERSION, SHM_FRAME_HEADER_BYTES,
+    SHM_HEADER_ALIGN, SHM_HEADER_BYTES, SHM_KIND_BULK, SHM_KIND_RING, SHM_MIN_CAPACITY_BYTES,
+    SHM_RING_MAGIC, SHM_RING_VERSION, ShmArbiterPage, ShmArbiterSnapshot, ShmError, ShmRingHeader,
     aligned_frame_bytes, checked_shm_bulk_total_bytes, checked_shm_ring_total_bytes,
     decode_frame_header, encode_frame_header, ring_read_bytes, ring_wrap_segments,
     ring_write_bytes,

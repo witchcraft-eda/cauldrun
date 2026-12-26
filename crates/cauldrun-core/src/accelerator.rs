@@ -47,6 +47,14 @@ pub fn hip_disabled_by_env() -> bool {
     env_flag_truthy("CAULDRUN_DISABLE_HIP")
 }
 
+/// Returns `true` when `CAULDRUN_ISOLATED` explicitly opts out of cross-process `ShmArbiter`
+/// polite-yielding coordination (for hermetic CI, benchmarks, or isolated test runs).
+#[cfg(feature = "std")]
+#[inline]
+pub fn isolated_by_env() -> bool {
+    env_flag_truthy("CAULDRUN_ISOLATED")
+}
+
 #[cfg(feature = "std")]
 static METAL_UMA_PROBE: OnceLock<fn() -> bool> = OnceLock::new();
 
