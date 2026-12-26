@@ -194,21 +194,25 @@ pub use cauldrun_hip::{checked_f64_to_ds, ds_to_f64, f64_to_ds};
 #[cfg(feature = "cluster")]
 pub use cauldrun_cluster::{
     ATTESTED_CLAIMS_OID, ArtifactPolicy, AttestedClaims, AttestedIdentity, BlobDigest, BlobStore,
-    BlobStoreBackend, BlobStoreStats, CertRevocationList, ChunkProgress, ChunkResult, ChunkSpec,
-    ClusterCancelToken, ClusterClient, ClusterError, ClusterJob, ClusterJobReport, ClusterWorker,
-    DefaultPolicyEngine, EncryptedEnvelope, EnvelopeKey, JobLimits, LabelSelector, LocalCas,
-    MAX_FRAME_BYTES, MDNS_MULTICAST_V4, MDNS_PORT, MDNS_SERVICE_TYPE, MdnsAnnouncement,
+    BlobStoreBackend, BlobStoreStats, CasGcReport, CertRevocationList, ChunkProgress, ChunkResult,
+    ChunkSpec, ClusterCancelToken, ClusterClient, ClusterError, ClusterJob, ClusterJobReport,
+    ClusterWorker, DefaultPolicyEngine, EncryptedEnvelope, EnvelopeKey, JobLimits, LabelSelector,
+    LocalCas, MAX_FRAME_BYTES, MDNS_MULTICAST_V4, MDNS_PORT, MDNS_SERVICE_TYPE, MdnsAnnouncement,
     MdnsBrowser, MdnsResponder, NodeProvisioner, NodeTlsIdentity, PairingClient, PairingGrant,
     PairingServer, PairingSession, PolicyEngine, PoliteWorkstationConfig, ProvisionRequest,
-    ProvisionedNode, PullCoordinator, PullWorker, RemoteChunkContext, RetentionPolicy,
-    ServiceTemplateKind, Spake2CoordinatorExchange, Spake2WorkerHandshake, StaticPeerProvisioner,
-    TargetArtifactKey, TrustRoot, WorkerCapabilities, WorkerCliAction, WorkerDaemonConfig,
-    WrappedZoneKey, aead_open, aead_seal, build_coordinator_server_config,
-    build_worker_client_config, decode_mdns_response, deterministic_chunk_seed, encode_mdns_query,
-    encode_mdns_response, extract_claims_from_cert_der, fill_random, host_target_triple,
-    is_mdns_service_query, parse_worker_cli_args, random_bytes_32, random_nonce,
-    render_service_template, tls_crypto_provider, validate_six_digit_pin, worker_cli_help,
+    ProvisionedNode, PullCoordinator, PullWorker, RemoteChunkContext, ResumableUpload,
+    RetentionPolicy, STREAM_CHUNK_BYTES, ServiceTemplateKind, Spake2CoordinatorExchange,
+    Spake2WorkerHandshake, StaticPeerProvisioner, TargetArtifactKey, TrustRoot, WorkerCapabilities,
+    WorkerCliAction, WorkerDaemonConfig, WrappedZoneKey, aead_open, aead_seal,
+    build_coordinator_server_config, build_worker_client_config, decode_mdns_response,
+    deterministic_chunk_seed, encode_mdns_query, encode_mdns_response,
+    extract_claims_from_cert_der, fill_random, host_target_triple, is_mdns_service_query,
+    parse_worker_cli_args, random_bytes_32, random_nonce, render_service_template,
+    tls_crypto_provider, validate_six_digit_pin, worker_cli_help,
 };
+
+#[cfg(feature = "http-cas")]
+pub use cauldrun_cluster::{HttpPresignedCas, PresignedUrlProvider, StaticPrefixUrlProvider};
 
 /// Build a [`PoliteWorkstationConfig`] wired directly to the local host's OS memory budget,
 /// live [`HardwareArbiter`] desktop GPU-yield / thermal probes, and optional [`PauseBarrier`].

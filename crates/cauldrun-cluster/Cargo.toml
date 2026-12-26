@@ -16,6 +16,10 @@ workspace = true
 [package.metadata.docs.rs]
 all-features = true
 
+[features]
+default = []
+http-cas = []
+
 [dependencies]
 cauldrun-core = { workspace = true, features = ["std"] }
 chacha20poly1305 = { version = "0.11", features = ["zeroize"] }

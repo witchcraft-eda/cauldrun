@@ -1,19 +1,36 @@
-//! Local-first `SHA-256` Content-Addressed Storage ([`LocalCas`]), target-triple binary artifact
-//! keying ([`TargetArtifactKey`]), client-side envelope encryption integration, and the pluggable
-//! [`BlobStoreBackend`] trait seam for tiered/commercial object-store backends.
+//! Local-first `SHA-256` Content-Addressed Storage ([`LocalCas`]) with crash-safe named
+//! retention pins, bounded-disk LRU mark-and-sweep garbage collection ([`CasGcReport`]),
+//! constant-memory streaming chunked I/O (`put_reader` / `get_writer`), streaming chunked
+//! `ChaCha20-Poly1305` AEAD encryption, resumable partial uploads ([`ResumableUpload`]),
+//! target-triple binary artifact keying ([`TargetArtifactKey`]), and the pluggable
+//! [`BlobStoreBackend`] trait seam.
 #![forbid(unsafe_code)]
 
-use crate::crypto::{EncryptedEnvelope, EnvelopeKey};
+use crate::blob::STREAM_CHUNK_BYTES;
+use crate::crypto::{EncryptedEnvelope, EnvelopeKey, aead_open, aead_seal};
 use crate::policy::RetentionPolicy;
 use crate::{BlobDigest, BlobStore, BlobStoreStats, ClusterError};
-use std::collections::HashMap;
-use std::path::PathBuf;
+use cauldrun_core::hash::Sha256;
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::fs::{self, File, OpenOptions};
+use std::io::{BufReader, Read, Write};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
+use zeroize::Zeroize;
+
+const PIN_LEDGER_FILE: &str = "pins.ledger";
+const PIN_LEDGER_HEADER: &str = "CAULDRUN-PINS-V1";
+const STREAM_ENC_MAGIC: &[u8; 4] = b"CSTE";
+const STREAM_ENC_VERSION: u8 = 1;
+const AEAD_TAG_LEN: usize = 16;
+
+static PIN_TMP_NONCE: AtomicU64 = AtomicU64::new(0);
 
 /// Pluggable content-addressed storage backend trait.
 ///
-/// Implemented by local [`BlobStore`] / [`LocalCas`] and designed as the clean extension seam for
-/// future tiered/org-wide S3, GCS, or OCI object-store backends without changing worker protocols.
+/// Implemented by local [`BlobStore`], [`LocalCas`], and optional presigned HTTP/TLS object
+/// stores (`HttpPresignedCas` under `feature = "http-cas"`) without changing worker protocols.
 pub trait BlobStoreBackend: Send + Sync {
     /// Verify `BlobDigest::compute(&data) == digest` and insert the blob, returning `true` when
     /// newly inserted or `false` if already present.
@@ -115,20 +132,152 @@ pub fn host_target_triple() -> String {
     format!("{}-{}", std::env::consts::ARCH, std::env::consts::OS)
 }
 
+/// Summary report returned by [`LocalCas::gc_unreferenced`] and [`LocalCas::gc_all_unpinned`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct CasGcReport {
+    /// Number of unpinned blobs deleted during garbage collection.
+    pub blobs_reclaimed: usize,
+    /// Total bytes freed across reclaimed blobs.
+    pub bytes_reclaimed: u64,
+    /// Number of pinned/referenced blobs preserved by the mark phase.
+    pub pinned_preserved: usize,
+    /// Total persistent CAS bytes remaining after garbage collection.
+    pub remaining_bytes: u64,
+}
+
+/// Resumable chunked upload session for transferring large blobs over flaky WAN/Wi-Fi links
+/// without restarting from byte `0` after an interruption.
+#[derive(Debug)]
+pub struct ResumableUpload<'a> {
+    cas: &'a LocalCas,
+    upload_id: String,
+    expected_digest: Option<BlobDigest>,
+    part_path: Option<PathBuf>,
+    mem_buf: Vec<u8>,
+    committed_bytes: u64,
+}
+
+impl<'a> ResumableUpload<'a> {
+    /// Identifier of this resumable upload session.
+    #[inline]
+    pub fn upload_id(&self) -> &str {
+        &self.upload_id
+    }
+
+    /// Number of contiguous bytes already durably committed (resume offset after reconnect).
+    #[inline]
+    pub const fn committed_bytes(&self) -> u64 {
+        self.committed_bytes
+    }
+
+    /// Append `chunk` strictly at `offset == self.committed_bytes()`, advancing the durable
+    /// committed offset.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ClusterError::Protocol`] if `offset != self.committed_bytes()`, or
+    /// [`ClusterError::Io`] on filesystem write failure.
+    pub fn append_chunk(&mut self, offset: u64, chunk: &[u8]) -> Result<u64, ClusterError> {
+        if offset != self.committed_bytes {
+            return Err(ClusterError::Protocol {
+                message: format!(
+                    "resumable upload `{}` offset mismatch: expected {}, got {offset}",
+                    self.upload_id, self.committed_bytes
+                ),
+            });
+        }
+
+        if let Some(ref path) = self.part_path {
+            let mut file = OpenOptions::new().create(true).append(true).open(path)?;
+            file.write_all(chunk)?;
+            file.flush()?;
+        } else {
+            self.mem_buf.extend_from_slice(chunk);
+        }
+
+        self.committed_bytes = self.committed_bytes.saturating_add(chunk.len() as u64);
+        Ok(self.committed_bytes)
+    }
+
+    /// Finalize this upload by computing/verifying its streaming SHA-256 digest and atomically
+    /// promoting the artifact into [`LocalCas`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ClusterError::DigestMismatch`] if `expected_digest` was provided and does not
+    /// match the uploaded bytes, or [`ClusterError::Io`] on filesystem failure.
+    pub fn finish(self) -> Result<(BlobDigest, u64), ClusterError> {
+        let total = self.committed_bytes;
+
+        if let Some(ref path) = self.part_path {
+            let mut hasher = Sha256::new();
+            let mut buf = vec![0u8; STREAM_CHUNK_BYTES];
+
+            {
+                let file = File::open(path)?;
+                let mut reader = BufReader::with_capacity(STREAM_CHUNK_BYTES, file);
+                loop {
+                    let n = reader.read(&mut buf)?;
+                    if n == 0 {
+                        break;
+                    }
+                    hasher.update(&buf[..n]);
+                }
+            }
+
+            let actual = BlobDigest::from_bytes(hasher.finalize());
+            if let Some(expected) = self.expected_digest
+                && actual != expected
+            {
+                let _ = fs::remove_file(path);
+                return Err(ClusterError::DigestMismatch { expected, actual });
+            }
+
+            self.cas.persistent.promote_disk_file(path, actual, total)?;
+            self.cas.touch_lru(actual);
+            Ok((actual, total))
+        } else {
+            let actual = BlobDigest::compute(&self.mem_buf);
+            if let Some(expected) = self.expected_digest
+                && actual != expected
+            {
+                return Err(ClusterError::DigestMismatch { expected, actual });
+            }
+
+            self.cas.persistent.put_verified(actual, self.mem_buf)?;
+            self.cas.touch_lru(actual);
+            Ok((actual, total))
+        }
+    }
+
+    /// Discard the partial upload file and cancel the session.
+    pub fn abort(self) {
+        if let Some(ref path) = self.part_path {
+            let _ = fs::remove_file(path);
+        }
+    }
+}
+
 /// Standalone local-first `SHA-256` Content-Addressed Storage engine (`#![forbid(unsafe_code)]`),
-/// usable directly without networking (for run ledgers, waveform pointers, and compiled model
-/// caches) or shared with peer workers.
+/// usable directly without networking (for Layer 3.5 run ledgers, waveform pyramids, and compiled
+/// model caches) or shared with peer workers.
 ///
 /// Supports:
 /// - Plaintext content-addressed blobs and `(source_sha256, target_triple)` compiled artifacts;
-/// - Optional client-side [`EncryptedEnvelope`] sealing/unwrapping so disk/object layers never
-///   store plaintext for sensitive PDKs or netlists;
+/// - Crash-safe named retention tags (`pin_tag` / `unpin_tag`), optional `max_cas_bytes` LRU
+///   quota, and atomic mark-and-sweep [`Self::gc_unreferenced`];
+/// - Constant-memory (`256 KiB` buffer) streaming [`Self::put_reader`] / [`Self::get_writer`],
+///   streaming chunked `ChaCha20-Poly1305` encryption, and [`ResumableUpload`] partial recovery;
 /// - Strict [`RetentionPolicy::RamOnly`] isolation keeping ephemeral blobs strictly in RAM.
 #[derive(Debug)]
 pub struct LocalCas {
     persistent: Arc<BlobStore>,
     ephemeral: Arc<BlobStore>,
     target_index: RwLock<HashMap<BlobDigest, BlobDigest>>,
+    pins: RwLock<BTreeMap<String, BTreeSet<BlobDigest>>>,
+    lru_ticks: RwLock<HashMap<BlobDigest, u64>>,
+    access_clock: AtomicU64,
+    max_cas_bytes: RwLock<Option<u64>>,
 }
 
 impl LocalCas {
@@ -138,17 +287,51 @@ impl LocalCas {
             persistent: Arc::new(BlobStore::in_memory()),
             ephemeral: Arc::new(BlobStore::in_memory()),
             target_index: RwLock::new(HashMap::new()),
+            pins: RwLock::new(BTreeMap::new()),
+            lru_ticks: RwLock::new(HashMap::new()),
+            access_clock: AtomicU64::new(1),
+            max_cas_bytes: RwLock::new(None),
         }
     }
 
-    /// Create a disk-backed [`LocalCas`] storing persistent blobs under `dir` while keeping
-    /// [`RetentionPolicy::RamOnly`] blobs strictly in RAM.
+    /// Create a disk-backed [`LocalCas`] storing persistent blobs under `dir` (and reloading any
+    /// crash-persisted `pins.ledger` automatically) while keeping [`RetentionPolicy::RamOnly`]
+    /// blobs strictly in RAM.
     pub fn with_disk_dir(dir: PathBuf) -> Self {
+        let loaded_pins = load_pin_ledger(&dir).unwrap_or_default();
+
         Self {
             persistent: Arc::new(BlobStore::with_disk_dir(dir)),
             ephemeral: Arc::new(BlobStore::in_memory()),
             target_index: RwLock::new(HashMap::new()),
+            pins: RwLock::new(loaded_pins),
+            lru_ticks: RwLock::new(HashMap::new()),
+            access_clock: AtomicU64::new(1),
+            max_cas_bytes: RwLock::new(None),
         }
+    }
+
+    /// Create a disk-backed [`LocalCas`] with an explicit persistent disk quota `max_cas_bytes`
+    /// enforced by [`Self::gc_unreferenced`].
+    pub fn with_disk_dir_and_quota(dir: PathBuf, max_cas_bytes: u64) -> Self {
+        let cas = Self::with_disk_dir(dir);
+        cas.set_max_cas_bytes(Some(max_cas_bytes));
+        cas
+    }
+
+    /// Configure or clear the persistent CAS LRU quota (`max_cas_bytes`) enforced during
+    /// [`Self::gc_unreferenced`].
+    pub fn set_max_cas_bytes(&self, max_bytes: Option<u64>) {
+        let mut guard = self
+            .max_cas_bytes
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
+        *guard = max_bytes;
+    }
+
+    /// Read the currently configured persistent CAS byte quota (`None` = sweep all unpinned).
+    pub fn max_cas_bytes(&self) -> Option<u64> {
+        *self.max_cas_bytes.read().unwrap_or_else(|e| e.into_inner())
     }
 
     /// Borrow the underlying persistent [`BlobStore`] (for sharing with peer workers).
@@ -157,17 +340,277 @@ impl LocalCas {
         &self.persistent
     }
 
+    /// Atomically attach (or replace) a named retention pin tag (such as `"tapeout-rev1"` or an
+    /// active run ledger ID) protecting every digest in `digests` from garbage collection.
+    ///
+    /// Persisted atomically to `<disk_dir>/pins.ledger` when disk-backed.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ClusterError::Protocol`] if `tag` is empty or contains newlines/tabs, or
+    /// [`ClusterError::Io`] if atomic ledger persistence fails.
+    pub fn pin_tag(
+        &self,
+        tag: impl Into<String>,
+        digests: &[BlobDigest],
+    ) -> Result<(), ClusterError> {
+        let tag = tag.into();
+        if tag.is_empty() || tag.contains('\n') || tag.contains('\r') || tag.contains('\t') {
+            return Err(ClusterError::Protocol {
+                message: "pin tag must be non-empty and free of control characters".into(),
+            });
+        }
+
+        let set: BTreeSet<BlobDigest> = digests.iter().copied().collect();
+
+        {
+            let mut guard = self.pins.write().unwrap_or_else(|e| e.into_inner());
+            guard.insert(tag, set);
+
+            if let Some(dir) = self.persistent.disk_dir() {
+                persist_pin_ledger(dir, &guard)?;
+            }
+        }
+
+        for &d in digests {
+            self.touch_lru(d);
+        }
+
+        Ok(())
+    }
+
+    /// Remove a named retention pin tag so its previously pinned blobs become eligible for GC
+    /// (unless referenced by another tag).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ClusterError::Io`] if atomic ledger persistence fails.
+    pub fn unpin_tag(&self, tag: &str) -> Result<bool, ClusterError> {
+        let mut guard = self.pins.write().unwrap_or_else(|e| e.into_inner());
+        let removed = guard.remove(tag).is_some();
+
+        if removed && let Some(dir) = self.persistent.disk_dir() {
+            persist_pin_ledger(dir, &guard)?;
+        }
+
+        Ok(removed)
+    }
+
+    /// Return `true` if `digest` is currently protected by at least one named retention pin tag.
+    pub fn is_pinned(&self, digest: &BlobDigest) -> bool {
+        let guard = self.pins.read().unwrap_or_else(|e| e.into_inner());
+        guard.values().any(|set| set.contains(digest))
+    }
+
+    /// Snapshot all active named retention pin tags and their protected digests.
+    pub fn pinned_tags(&self) -> BTreeMap<String, Vec<BlobDigest>> {
+        let guard = self.pins.read().unwrap_or_else(|e| e.into_inner());
+        guard
+            .iter()
+            .map(|(k, v)| (k.clone(), v.iter().copied().collect()))
+            .collect()
+    }
+
+    /// Run crash-safe mark-and-sweep garbage collection over persistent blobs.
+    ///
+    /// - Every blob protected by a named retention tag ([`Self::pin_tag`]) is **always preserved**.
+    /// - If `max_cas_bytes` is `Some(quota)`, evicts unpinned blobs in strict LRU order until
+    ///   total persistent bytes fit within `quota`.
+    /// - If `max_cas_bytes` is `None`, sweeps all unpinned persistent blobs.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ClusterError::Io`] on filesystem error.
+    pub fn gc_unreferenced(&self) -> Result<CasGcReport, ClusterError> {
+        let quota = self.max_cas_bytes();
+        self.gc_with_target_quota(quota)
+    }
+
+    /// Sweep every unpinned persistent blob regardless of [`Self::max_cas_bytes`], preserving all
+    /// pinned retention tags.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ClusterError::Io`] on filesystem error.
+    pub fn gc_all_unpinned(&self) -> Result<CasGcReport, ClusterError> {
+        self.gc_with_target_quota(Some(0))
+    }
+
+    fn gc_with_target_quota(&self, target_quota: Option<u64>) -> Result<CasGcReport, ClusterError> {
+        // Mark phase: collect all pinned roots.
+        let pinned_set: HashSet<BlobDigest> = {
+            let guard = self.pins.read().unwrap_or_else(|e| e.into_inner());
+            guard.values().flat_map(|s| s.iter().copied()).collect()
+        };
+
+        let all_blobs = self.persistent.list_digests_with_sizes();
+        let lru_snapshot: HashMap<BlobDigest, u64> = {
+            let guard = self.lru_ticks.read().unwrap_or_else(|e| e.into_inner());
+            guard.clone()
+        };
+
+        let mut total_bytes = 0u64;
+        let mut pinned_preserved = 0usize;
+        let mut unpinned: Vec<(BlobDigest, u64, u64)> = Vec::new();
+
+        for (digest, size) in all_blobs {
+            total_bytes = total_bytes.saturating_add(size);
+            if pinned_set.contains(&digest) {
+                pinned_preserved += 1;
+            } else {
+                let tick = lru_snapshot.get(&digest).copied().unwrap_or(0);
+                unpinned.push((digest, size, tick));
+            }
+        }
+
+        // Oldest-accessed blobs evicted first.
+        unpinned.sort_by_key(|&(_d, _sz, tick)| tick);
+
+        let mut blobs_reclaimed = 0usize;
+        let mut bytes_reclaimed = 0u64;
+
+        for (digest, size, _tick) in unpinned {
+            if let Some(quota) = target_quota
+                && total_bytes <= quota
+            {
+                break;
+            }
+
+            // Re-check pin state immediately before deletion to remain safe under concurrent pinning.
+            if self.is_pinned(&digest) {
+                pinned_preserved += 1;
+                continue;
+            }
+
+            if self.persistent.remove(&digest) {
+                blobs_reclaimed += 1;
+                bytes_reclaimed = bytes_reclaimed.saturating_add(size);
+                total_bytes = total_bytes.saturating_sub(size);
+
+                let mut lru = self.lru_ticks.write().unwrap_or_else(|e| e.into_inner());
+                lru.remove(&digest);
+            }
+        }
+
+        Ok(CasGcReport {
+            blobs_reclaimed,
+            bytes_reclaimed,
+            pinned_preserved,
+            remaining_bytes: total_bytes,
+        })
+    }
+
     /// Store a plaintext blob respecting `retention` (`RamOnly` never touches disk) and return
     /// its SHA-256 [`BlobDigest`].
     pub fn put_with_retention(&self, data: Vec<u8>, retention: RetentionPolicy) -> BlobDigest {
-        match retention {
+        let digest = match retention {
             RetentionPolicy::RamOnly { .. } => self.ephemeral.put(data),
             RetentionPolicy::DiskCache { .. } => self.persistent.put(data),
+        };
+        self.touch_lru(digest);
+        digest
+    }
+
+    /// Stream a potentially multi-gigabyte blob from `reader` into `LocalCas` using a fixed
+    /// `256 KiB` buffer, returning `(digest, total_bytes)`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ClusterError::Io`] on read or write failure.
+    pub fn put_reader<R: Read>(
+        &self,
+        reader: &mut R,
+        retention: RetentionPolicy,
+    ) -> Result<(BlobDigest, u64), ClusterError> {
+        let (digest, total) = match retention {
+            RetentionPolicy::RamOnly { .. } => self.ephemeral.put_reader(reader)?,
+            RetentionPolicy::DiskCache { .. } => self.persistent.put_reader(reader)?,
+        };
+        self.touch_lru(digest);
+        Ok((digest, total))
+    }
+
+    /// Stream a stored blob directly to `writer` using a fixed `256 KiB` buffer while verifying
+    /// its SHA-256 integrity.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ClusterError::DigestMismatch`] on corruption or [`ClusterError::Io`] on I/O error.
+    pub fn get_writer<W: Write>(
+        &self,
+        digest: &BlobDigest,
+        writer: &mut W,
+    ) -> Result<Option<u64>, ClusterError> {
+        self.touch_lru(*digest);
+
+        if let Some(n) = self.ephemeral.get_writer(digest, writer)? {
+            return Ok(Some(n));
+        }
+
+        self.persistent.get_writer(digest, writer)
+    }
+
+    /// Begin or resume a chunked [`ResumableUpload`] session identified by `upload_id`.
+    ///
+    /// When disk-backed, calling this again with the same `upload_id` after an interrupted
+    /// transfer automatically detects `<disk_dir>/uploads/<upload_id>.part` and resumes from
+    /// [`ResumableUpload::committed_bytes`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ClusterError::Protocol`] if `upload_id` contains path separators or is empty,
+    /// or [`ClusterError::Io`] on filesystem failure.
+    pub fn begin_resumable_upload(
+        &self,
+        upload_id: &str,
+        expected_digest: Option<BlobDigest>,
+    ) -> Result<ResumableUpload<'_>, ClusterError> {
+        if upload_id.is_empty()
+            || !upload_id
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+            || upload_id.contains("..")
+        {
+            return Err(ClusterError::Protocol {
+                message: format!("invalid resumable upload_id `{upload_id}`"),
+            });
+        }
+
+        if let Some(dir) = self.persistent.disk_dir() {
+            let uploads_dir = dir.join("uploads");
+            fs::create_dir_all(&uploads_dir)?;
+
+            let part_path = uploads_dir.join(format!("{upload_id}.part"));
+            let committed_bytes = if part_path.is_file() {
+                fs::metadata(&part_path)?.len()
+            } else {
+                0
+            };
+
+            Ok(ResumableUpload {
+                cas: self,
+                upload_id: upload_id.to_owned(),
+                expected_digest,
+                part_path: Some(part_path),
+                mem_buf: Vec::new(),
+                committed_bytes,
+            })
+        } else {
+            Ok(ResumableUpload {
+                cas: self,
+                upload_id: upload_id.to_owned(),
+                expected_digest,
+                part_path: None,
+                mem_buf: Vec::new(),
+                committed_bytes: 0,
+            })
         }
     }
 
     /// Retrieve a blob from either the RAM-only ephemeral tier or the persistent disk tier.
     pub fn get_plain(&self, digest: &BlobDigest) -> Option<Arc<[u8]>> {
+        self.touch_lru(*digest);
+
         self.ephemeral
             .get(digest)
             .or_else(|| self.persistent.get(digest))
@@ -197,7 +640,7 @@ impl LocalCas {
     ///
     /// Returns [`ClusterError::Protocol`] if the envelope is missing or malformed,
     /// [`ClusterError::UnauthorizedTrustZone`] if `zone` is not authorized, or
-    /// [`ClusterError::EnvelopeAuthFailed`] if MAC or plaintext-digest verification fails.
+    /// [`ClusterError::EnvelopeAuthFailed`] if AEAD or plaintext-digest verification fails.
     pub fn get_decrypted(
         &self,
         envelope_digest: &BlobDigest,
@@ -213,12 +656,328 @@ impl LocalCas {
         env.open(zone, kek)
     }
 
+    /// Stream-encrypt a potentially multi-gigabyte artifact from `reader` using chunked
+    /// `ChaCha20-Poly1305` AEAD (`256 KiB` frames, unique per-chunk nonces, explicit final-chunk
+    /// authentication preventing truncation/reordering), storing ONLY ciphertext in `LocalCas`.
+    ///
+    /// Returns `(ciphertext_digest, plaintext_digest, plaintext_bytes)`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ClusterError::Crypto`] or [`ClusterError::Io`] on encryption or I/O failure.
+    pub fn put_encrypted_reader<R: Read>(
+        &self,
+        reader: &mut R,
+        aad: &[u8],
+        dek: &EnvelopeKey,
+        base_nonce: [u8; 12],
+        authorized_zones: &[(&str, &EnvelopeKey)],
+        retention: RetentionPolicy,
+    ) -> Result<(BlobDigest, BlobDigest, u64), ClusterError> {
+        let mut header = Vec::with_capacity(128 + aad.len());
+        header.extend_from_slice(STREAM_ENC_MAGIC);
+        header.push(STREAM_ENC_VERSION);
+        header.extend_from_slice(&base_nonce);
+        header.extend_from_slice(&(aad.len() as u32).to_le_bytes());
+        header.extend_from_slice(aad);
+        header.extend_from_slice(&(authorized_zones.len() as u32).to_le_bytes());
+
+        for (idx, &(zone, kek)) in authorized_zones.iter().enumerate() {
+            let mut wrap_nonce = base_nonce;
+            wrap_nonce[0] ^= 0x5A;
+            let idx_b = (idx as u32).to_le_bytes();
+            wrap_nonce[8] ^= idx_b[0];
+            wrap_nonce[9] ^= idx_b[1];
+            wrap_nonce[10] ^= idx_b[2];
+            wrap_nonce[11] ^= idx_b[3];
+
+            let mut wrap_aad = Vec::with_capacity(24 + zone.len());
+            wrap_aad.extend_from_slice(b"cauldrun-stream-wrap-v1:");
+            wrap_aad.extend_from_slice(zone.as_bytes());
+
+            let wrapped = aead_seal(kek, &wrap_nonce, &wrap_aad, dek.as_bytes())?;
+            let z = zone.as_bytes();
+            header.extend_from_slice(&(z.len() as u32).to_le_bytes());
+            header.extend_from_slice(z);
+            header.extend_from_slice(&wrap_nonce);
+            header.extend_from_slice(&wrapped);
+        }
+
+        struct EncryptingStreamReader<'a, R: Read> {
+            inner: &'a mut R,
+            dek: &'a EnvelopeKey,
+            base_nonce: [u8; 12],
+            aad: &'a [u8],
+            plain_hasher: Sha256,
+            plain_bytes: u64,
+            chunk_idx: u64,
+            eof_sent: bool,
+            out_buf: Vec<u8>,
+            out_pos: usize,
+            read_buf: Vec<u8>,
+            next_buf: Vec<u8>,
+            buffered_len: Option<usize>,
+        }
+
+        impl<R: Read> EncryptingStreamReader<'_, R> {
+            fn fill_chunk(&mut self) -> std::io::Result<bool> {
+                if self.eof_sent {
+                    return Ok(false);
+                }
+
+                // Read current chunk (either prefetched from previous iteration or fresh).
+                let cur_len = if let Some(n) = self.buffered_len.take() {
+                    n
+                } else {
+                    read_full_chunk(self.inner, &mut self.read_buf)?
+                };
+
+                // Peek ahead one chunk so we know definitively if `cur` is the final chunk.
+                let next_len = if cur_len == 0 {
+                    0
+                } else {
+                    read_full_chunk(self.inner, &mut self.next_buf)?
+                };
+                let is_final = next_len == 0;
+
+                if !is_final {
+                    self.buffered_len = Some(next_len);
+                } else {
+                    self.eof_sent = true;
+                }
+
+                let plain_slice = &self.read_buf[..cur_len];
+                self.plain_hasher.update(plain_slice);
+                self.plain_bytes = self.plain_bytes.saturating_add(cur_len as u64);
+
+                let chunk_nonce = derive_stream_chunk_nonce(&self.base_nonce, self.chunk_idx);
+                let chunk_aad = build_stream_chunk_aad(self.chunk_idx, is_final, self.aad);
+
+                let sealed = aead_seal(self.dek, &chunk_nonce, &chunk_aad, plain_slice)
+                    .map_err(|err| std::io::Error::other(err.to_string()))?;
+
+                self.out_buf.clear();
+                self.out_pos = 0;
+                self.out_buf.push(u8::from(is_final));
+                self.out_buf
+                    .extend_from_slice(&(sealed.len() as u32).to_le_bytes());
+                self.out_buf.extend_from_slice(&sealed);
+                self.chunk_idx = self.chunk_idx.saturating_add(1);
+
+                if !is_final {
+                    std::mem::swap(&mut self.read_buf, &mut self.next_buf);
+                }
+
+                Ok(true)
+            }
+        }
+
+        impl<R: Read> Read for EncryptingStreamReader<'_, R> {
+            fn read(&mut self, dst: &mut [u8]) -> std::io::Result<usize> {
+                while self.out_pos >= self.out_buf.len() {
+                    if !self.fill_chunk()? {
+                        return Ok(0);
+                    }
+                }
+
+                let avail = self.out_buf.len() - self.out_pos;
+                let take = avail.min(dst.len());
+                dst[..take].copy_from_slice(&self.out_buf[self.out_pos..self.out_pos + take]);
+                self.out_pos += take;
+                Ok(take)
+            }
+        }
+
+        let mut enc_reader = EncryptingStreamReader {
+            inner: reader,
+            dek,
+            base_nonce,
+            aad,
+            plain_hasher: Sha256::new(),
+            plain_bytes: 0,
+            chunk_idx: 0,
+            eof_sent: false,
+            out_buf: header,
+            out_pos: 0,
+            read_buf: vec![0u8; STREAM_CHUNK_BYTES],
+            next_buf: vec![0u8; STREAM_CHUNK_BYTES],
+            buffered_len: None,
+        };
+
+        let (ct_digest, _ct_len) = self.put_reader(&mut enc_reader, retention)?;
+        let pt_digest = BlobDigest::from_bytes(enc_reader.plain_hasher.finalize());
+        let pt_bytes = enc_reader.plain_bytes;
+
+        Ok((ct_digest, pt_digest, pt_bytes))
+    }
+
+    /// Stream-decrypt an artifact previously stored by [`Self::put_encrypted_reader`] directly
+    /// into `writer` with constant `~256 KiB` RAM overhead, verifying every chunk's Poly1305 tag
+    /// and the final-chunk terminator flag.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ClusterError::UnauthorizedTrustZone`], [`ClusterError::EnvelopeAuthFailed`],
+    /// [`ClusterError::Protocol`], or [`ClusterError::Io`] on failure.
+    pub fn get_decrypted_writer<W: Write>(
+        &self,
+        ciphertext_digest: &BlobDigest,
+        zone: &str,
+        kek: &EnvelopeKey,
+        writer: &mut W,
+    ) -> Result<(BlobDigest, u64), ClusterError> {
+        let mut source: Box<dyn Read> = if let Some(mem) = self.ephemeral.get(ciphertext_digest) {
+            Box::new(std::io::Cursor::new(mem))
+        } else if let Some(dir) = self.persistent.disk_dir() {
+            let path = crate::blob::blob_file_path(dir, *ciphertext_digest);
+            if path.is_file() {
+                Box::new(BufReader::with_capacity(
+                    STREAM_CHUNK_BYTES,
+                    File::open(path)?,
+                ))
+            } else if let Some(mem) = self.persistent.get(ciphertext_digest) {
+                Box::new(std::io::Cursor::new(mem))
+            } else {
+                return Err(ClusterError::Protocol {
+                    message: format!("encrypted stream blob {ciphertext_digest} not found"),
+                });
+            }
+        } else if let Some(mem) = self.persistent.get(ciphertext_digest) {
+            Box::new(std::io::Cursor::new(mem))
+        } else {
+            return Err(ClusterError::Protocol {
+                message: format!("encrypted stream blob {ciphertext_digest} not found"),
+            });
+        };
+
+        self.touch_lru(*ciphertext_digest);
+
+        let mut magic = [0u8; 4];
+        source.read_exact(&mut magic)?;
+        if &magic != STREAM_ENC_MAGIC {
+            return Err(ClusterError::Protocol {
+                message: "invalid encrypted stream magic".into(),
+            });
+        }
+
+        let mut ver = [0u8; 1];
+        source.read_exact(&mut ver)?;
+        if ver[0] != STREAM_ENC_VERSION {
+            return Err(ClusterError::Protocol {
+                message: "unsupported encrypted stream version".into(),
+            });
+        }
+
+        let mut base_nonce = [0u8; 12];
+        source.read_exact(&mut base_nonce)?;
+
+        let aad_len = read_u32_le(&mut source)? as usize;
+        if aad_len > 1024 * 1024 {
+            return Err(ClusterError::Protocol {
+                message: "encrypted stream AAD exceeds 1 MiB".into(),
+            });
+        }
+        let mut aad = vec![0u8; aad_len];
+        source.read_exact(&mut aad)?;
+
+        let zone_count = read_u32_le(&mut source)? as usize;
+        if zone_count > 1024 {
+            return Err(ClusterError::Protocol {
+                message: "encrypted stream zone count exceeds limit".into(),
+            });
+        }
+
+        let mut matched_wrap: Option<([u8; 12], Vec<u8>)> = None;
+        for _ in 0..zone_count {
+            let z_len = read_u32_le(&mut source)? as usize;
+            if z_len > 1024 {
+                return Err(ClusterError::Protocol {
+                    message: "encrypted stream zone name exceeds limit".into(),
+                });
+            }
+            let mut z_bytes = vec![0u8; z_len];
+            source.read_exact(&mut z_bytes)?;
+            let z_name = String::from_utf8(z_bytes).map_err(|_| ClusterError::Protocol {
+                message: "invalid UTF-8 zone name in encrypted stream".into(),
+            })?;
+
+            let mut wrap_nonce = [0u8; 12];
+            source.read_exact(&mut wrap_nonce)?;
+
+            let mut wrapped = vec![0u8; 32 + AEAD_TAG_LEN];
+            source.read_exact(&mut wrapped)?;
+
+            if z_name == zone {
+                matched_wrap = Some((wrap_nonce, wrapped));
+            }
+        }
+
+        let Some((wrap_nonce, wrapped)) = matched_wrap else {
+            return Err(ClusterError::UnauthorizedTrustZone {
+                zone: zone.to_owned(),
+            });
+        };
+
+        let mut wrap_aad = Vec::with_capacity(24 + zone.len());
+        wrap_aad.extend_from_slice(b"cauldrun-stream-wrap-v1:");
+        wrap_aad.extend_from_slice(zone.as_bytes());
+
+        let mut dek_vec = aead_open(kek, &wrap_nonce, &wrap_aad, &wrapped)?;
+        if dek_vec.len() != 32 {
+            dek_vec.zeroize();
+            return Err(ClusterError::EnvelopeAuthFailed);
+        }
+        let mut dek_bytes = [0u8; 32];
+        dek_bytes.copy_from_slice(&dek_vec);
+        dek_vec.zeroize();
+        let dek = EnvelopeKey::from_bytes(dek_bytes);
+        dek_bytes.zeroize();
+
+        let mut plain_hasher = Sha256::new();
+        let mut total_plain = 0u64;
+        let mut chunk_idx = 0u64;
+
+        loop {
+            let mut flag = [0u8; 1];
+            source.read_exact(&mut flag)?;
+            let is_final = flag[0] != 0;
+
+            let ct_len = read_u32_le(&mut source)? as usize;
+            if !(AEAD_TAG_LEN..=STREAM_CHUNK_BYTES + AEAD_TAG_LEN).contains(&ct_len) {
+                return Err(ClusterError::Protocol {
+                    message: format!("invalid encrypted stream chunk length {ct_len}"),
+                });
+            }
+
+            let mut ct = vec![0u8; ct_len];
+            source.read_exact(&mut ct)?;
+
+            let chunk_nonce = derive_stream_chunk_nonce(&base_nonce, chunk_idx);
+            let chunk_aad = build_stream_chunk_aad(chunk_idx, is_final, &aad);
+            let plain = aead_open(&dek, &chunk_nonce, &chunk_aad, &ct)?;
+
+            plain_hasher.update(&plain);
+            writer.write_all(&plain)?;
+            total_plain = total_plain.saturating_add(plain.len() as u64);
+            chunk_idx = chunk_idx.saturating_add(1);
+
+            if is_final {
+                break;
+            }
+        }
+
+        writer.flush()?;
+        Ok((BlobDigest::from_bytes(plain_hasher.finalize()), total_plain))
+    }
+
     /// Store a compiled binary artifact indexed by `(source_sha256, target_triple)` so
     /// heterogeneous machines retrieve only binaries matching their own host triple.
     pub fn put_target_artifact(&self, key: &TargetArtifactKey, binary: Vec<u8>) -> BlobDigest {
         let bin_digest = self.persistent.put(binary);
         let mut idx = self.target_index.write().unwrap_or_else(|e| e.into_inner());
         idx.insert(key.index_digest(), bin_digest);
+        drop(idx);
+        self.touch_lru(bin_digest);
         bin_digest
     }
 
@@ -229,6 +988,7 @@ impl LocalCas {
             let idx = self.target_index.read().unwrap_or_else(|e| e.into_inner());
             *idx.get(&key.index_digest())?
         };
+        self.touch_lru(bin_digest);
         self.persistent.get(&bin_digest)
     }
 
@@ -246,11 +1006,19 @@ impl LocalCas {
     pub fn ephemeral_stats(&self) -> BlobStoreStats {
         self.ephemeral.stats()
     }
+
+    fn touch_lru(&self, digest: BlobDigest) {
+        let tick = self.access_clock.fetch_add(1, Ordering::Relaxed);
+        let mut guard = self.lru_ticks.write().unwrap_or_else(|e| e.into_inner());
+        guard.insert(digest, tick);
+    }
 }
 
 impl BlobStoreBackend for LocalCas {
     fn put_verified(&self, digest: BlobDigest, data: Vec<u8>) -> Result<bool, ClusterError> {
-        self.persistent.put_verified(digest, data)
+        let inserted = self.persistent.put_verified(digest, data)?;
+        self.touch_lru(digest);
+        Ok(inserted)
     }
 
     fn get(&self, digest: &BlobDigest) -> Result<Option<Arc<[u8]>>, ClusterError> {
@@ -278,6 +1046,97 @@ impl BlobStoreBackend for LocalCas {
     fn stats(&self) -> BlobStoreStats {
         self.persistent.stats()
     }
+}
+
+fn read_full_chunk<R: Read>(reader: &mut R, dst: &mut [u8]) -> std::io::Result<usize> {
+    let mut filled = 0usize;
+    while filled < dst.len() {
+        let n = reader.read(&mut dst[filled..])?;
+        if n == 0 {
+            break;
+        }
+        filled += n;
+    }
+    Ok(filled)
+}
+
+fn read_u32_le<R: Read>(reader: &mut R) -> Result<u32, ClusterError> {
+    let mut b = [0u8; 4];
+    reader.read_exact(&mut b)?;
+    Ok(u32::from_le_bytes(b))
+}
+
+fn derive_stream_chunk_nonce(base_nonce: &[u8; 12], chunk_idx: u64) -> [u8; 12] {
+    let mut out = *base_nonce;
+    let idx = chunk_idx.to_le_bytes();
+
+    for i in 0..8 {
+        out[4 + i] ^= idx[i];
+    }
+
+    out
+}
+
+fn build_stream_chunk_aad(chunk_idx: u64, is_final: bool, aad: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(32 + aad.len());
+    out.extend_from_slice(b"cauldrun-stream-chunk-v1:");
+    out.extend_from_slice(&chunk_idx.to_le_bytes());
+    out.push(u8::from(is_final));
+    out.extend_from_slice(&(aad.len() as u64).to_le_bytes());
+    out.extend_from_slice(aad);
+    out
+}
+
+fn persist_pin_ledger(
+    dir: &Path,
+    pins: &BTreeMap<String, BTreeSet<BlobDigest>>,
+) -> Result<(), ClusterError> {
+    fs::create_dir_all(dir)?;
+
+    let mut content = String::from(PIN_LEDGER_HEADER);
+    content.push('\n');
+
+    for (tag, digests) in pins {
+        for digest in digests {
+            content.push_str(tag);
+            content.push('\t');
+            content.push_str(&digest.to_hex());
+            content.push('\n');
+        }
+    }
+
+    let nonce = PIN_TMP_NONCE.fetch_add(1, Ordering::Relaxed);
+    let pid = std::process::id();
+    let tmp_path = dir.join(format!("{PIN_LEDGER_FILE}.{pid}.{nonce}.tmp"));
+    let final_path = dir.join(PIN_LEDGER_FILE);
+
+    fs::write(&tmp_path, content.as_bytes())?;
+    fs::rename(&tmp_path, &final_path)?;
+    Ok(())
+}
+
+fn load_pin_ledger(dir: &Path) -> Result<BTreeMap<String, BTreeSet<BlobDigest>>, ClusterError> {
+    let path = dir.join(PIN_LEDGER_FILE);
+    if !path.is_file() {
+        return Ok(BTreeMap::new());
+    }
+
+    let raw = fs::read_to_string(&path)?;
+    let mut lines = raw.lines();
+    if lines.next() != Some(PIN_LEDGER_HEADER) {
+        return Ok(BTreeMap::new());
+    }
+
+    let mut map: BTreeMap<String, BTreeSet<BlobDigest>> = BTreeMap::new();
+    for line in lines {
+        if let Some((tag, hex)) = line.split_once('\t')
+            && let Ok(digest) = BlobDigest::from_hex(hex)
+        {
+            map.entry(tag.to_owned()).or_default().insert(digest);
+        }
+    }
+
+    Ok(map)
 }
 
 #[cfg(test)]
@@ -308,7 +1167,6 @@ mod tests {
                 .is_none()
         );
 
-        // RamOnly blobs purge cleanly without touching persistent store.
         let ram_digest = cas.put_with_retention(
             b"ephemeral-secret".to_vec(),
             RetentionPolicy::RamOnly { ttl_job_end: true },
@@ -318,7 +1176,6 @@ mod tests {
         assert!(!cas.contains(&ram_digest));
         assert!(cas.get_target_artifact(&mac_key).is_some());
 
-        // Client-side envelope encryption stores only ciphertext.
         let dek = EnvelopeKey::derive_from_secret(b"dek-seed", b"cas-test");
         let kek = EnvelopeKey::derive_from_secret(b"kek-seed", b"zone:personal");
         let (env_digest, pt_digest) = cas.put_encrypted(

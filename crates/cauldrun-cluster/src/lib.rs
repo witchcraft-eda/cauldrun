@@ -13,6 +13,8 @@ mod cas;
 mod client;
 mod crypto;
 mod daemon;
+#[cfg(feature = "http-cas")]
+mod http_cas;
 mod mdns;
 mod pairing;
 mod policy;
@@ -21,8 +23,10 @@ mod pull;
 mod tls;
 mod worker;
 
-pub use blob::{BlobDigest, BlobStore, BlobStoreStats};
-pub use cas::{BlobStoreBackend, LocalCas, TargetArtifactKey, host_target_triple};
+pub use blob::{BlobDigest, BlobStore, BlobStoreStats, STREAM_CHUNK_BYTES};
+pub use cas::{
+    BlobStoreBackend, CasGcReport, LocalCas, ResumableUpload, TargetArtifactKey, host_target_triple,
+};
 pub use client::{ClusterCancelToken, ClusterClient, ClusterJob, ClusterJobReport};
 pub use crypto::{
     EncryptedEnvelope, EnvelopeKey, WrappedZoneKey, aead_open, aead_seal, constant_time_eq,
@@ -33,6 +37,8 @@ pub use daemon::{
     ServiceTemplateKind, WorkerCliAction, WorkerDaemonConfig, parse_worker_cli_args,
     render_service_template, worker_cli_help,
 };
+#[cfg(feature = "http-cas")]
+pub use http_cas::{HttpPresignedCas, PresignedUrlProvider, StaticPrefixUrlProvider};
 pub use mdns::{
     MDNS_MULTICAST_V4, MDNS_PORT, MDNS_SERVICE_TYPE, MdnsAnnouncement, MdnsBrowser, MdnsResponder,
     decode_mdns_response, encode_mdns_query, encode_mdns_response, is_mdns_service_query,

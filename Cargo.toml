@@ -54,7 +54,8 @@ scheduler = ["std", "dep:cauldrun-scheduler"]
 metal = ["std", "dep:cauldrun-metal"]
 hip = ["std", "dep:cauldrun-hip"]
 cluster = ["std", "dep:cauldrun-cluster"]
-full = ["scheduler", "metal", "hip", "cluster"]
+http-cas = ["cluster", "cauldrun-cluster/http-cas"]
+full = ["scheduler", "metal", "hip", "cluster", "http-cas"]
 trace = [
     "std",
     "cauldrun-core/trace",

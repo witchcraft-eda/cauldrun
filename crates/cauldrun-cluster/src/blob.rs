@@ -1,15 +1,20 @@
 //! Pure-Rust FIPS 180-4 SHA-256 content digests ([`BlobDigest`]) and thread-safe
-//! content-addressed artifact caching ([`BlobStore`]).
+//! content-addressed artifact caching ([`BlobStore`]) with bounded-memory streaming I/O.
 #![forbid(unsafe_code)]
 
 use crate::ClusterError;
 use cauldrun_core::hash::{Sha256, encode_hex};
 use std::collections::HashMap;
 use std::fmt;
-use std::fs;
-use std::path::PathBuf;
+use std::fs::{self, File};
+use std::io::{BufReader, BufWriter, Read, Write};
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
+
+/// Fixed streaming I/O buffer size (`256 KiB`) used by [`BlobStore::put_reader`] and
+/// [`BlobStore::get_writer`] so multi-gigabyte artifacts transfer with constant RSS.
+pub const STREAM_CHUNK_BYTES: usize = 256 * 1024;
 
 static TEMP_NONCE: AtomicU64 = AtomicU64::new(0);
 
@@ -106,7 +111,8 @@ pub struct BlobStoreStats {
     pub dedup_hits: u64,
     /// Total digest probes where the blob was absent and had to be uploaded.
     pub missing_probes: u64,
-    /// Total payload bytes ingested by [`BlobStore::put`] / [`BlobStore::put_verified`].
+    /// Total payload bytes ingested by [`BlobStore::put`] / [`BlobStore::put_verified`] /
+    /// [`BlobStore::put_reader`].
     pub bytes_received: u64,
 }
 
@@ -146,6 +152,12 @@ impl BlobStore {
         }
     }
 
+    /// Optional backing on-disk directory for this store.
+    #[inline]
+    pub fn disk_dir(&self) -> Option<&Path> {
+        self.disk_dir.as_deref()
+    }
+
     /// Insert `data` into the store and return its SHA-256 [`BlobDigest`].
     ///
     /// If the digest is already present, increments `dedup_hits` without replacing the stored slice.
@@ -170,6 +182,205 @@ impl BlobStore {
         }
 
         Ok(self.insert_verified_inner(expected, data))
+    }
+
+    /// Stream a potentially multi-gigabyte artifact from `reader` into this store using a fixed
+    /// [`STREAM_CHUNK_BYTES`] (`256 KiB`) buffer, returning `(digest, total_bytes)`.
+    ///
+    /// When backed by a `disk_dir`, writes directly to an atomic temporary file and renames it
+    /// into place without buffering the full blob in RAM.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ClusterError::Io`] on read or filesystem write failures.
+    pub fn put_reader<R: Read>(&self, reader: &mut R) -> Result<(BlobDigest, u64), ClusterError> {
+        let mut hasher = Sha256::new();
+        let mut buf = vec![0u8; STREAM_CHUNK_BYTES];
+        let mut total_bytes = 0u64;
+
+        if let Some(ref dir) = self.disk_dir {
+            fs::create_dir_all(dir)?;
+
+            let nonce = TEMP_NONCE.fetch_add(1, Ordering::Relaxed);
+            let pid = std::process::id();
+            let tmp_path = dir.join(format!("ingest.{pid}.{nonce}.tmp"));
+
+            let write_result = (|| -> std::io::Result<()> {
+                let file = File::create(&tmp_path)?;
+                let mut writer = BufWriter::with_capacity(STREAM_CHUNK_BYTES, file);
+
+                loop {
+                    let n = reader.read(&mut buf)?;
+                    if n == 0 {
+                        break;
+                    }
+                    hasher.update(&buf[..n]);
+                    writer.write_all(&buf[..n])?;
+                    total_bytes = total_bytes.saturating_add(n as u64);
+                }
+
+                writer.flush()?;
+                Ok(())
+            })();
+
+            if let Err(err) = write_result {
+                let _ = fs::remove_file(&tmp_path);
+                return Err(ClusterError::Io(err));
+            }
+
+            let digest = BlobDigest::from_bytes(hasher.finalize());
+            let final_path = blob_file_path(dir, digest);
+
+            if final_path.is_file() {
+                let _ = fs::remove_file(&tmp_path);
+                self.dedup_hits.fetch_add(1, Ordering::Relaxed);
+                return Ok((digest, total_bytes));
+            }
+
+            if let Err(err) = fs::rename(&tmp_path, &final_path) {
+                let _ = fs::remove_file(&tmp_path);
+                if !final_path.is_file() {
+                    return Err(ClusterError::Io(err));
+                }
+                self.dedup_hits.fetch_add(1, Ordering::Relaxed);
+                return Ok((digest, total_bytes));
+            }
+
+            self.put_calls.fetch_add(1, Ordering::Relaxed);
+            self.bytes_received
+                .fetch_add(total_bytes, Ordering::Relaxed);
+            Ok((digest, total_bytes))
+        } else {
+            let mut full = Vec::new();
+
+            loop {
+                let n = reader.read(&mut buf)?;
+                if n == 0 {
+                    break;
+                }
+                hasher.update(&buf[..n]);
+                full.extend_from_slice(&buf[..n]);
+                total_bytes = total_bytes.saturating_add(n as u64);
+            }
+
+            let digest = BlobDigest::from_bytes(hasher.finalize());
+            let _ = self.insert_verified_inner(digest, full);
+            Ok((digest, total_bytes))
+        }
+    }
+
+    /// Stream a stored blob directly to `writer` using a fixed [`STREAM_CHUNK_BYTES`] (`256 KiB`)
+    /// buffer while incrementally verifying its SHA-256 digest matches `digest`.
+    ///
+    /// Returns `Ok(Some(bytes_written))` if present, or `Ok(None)` if not found.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ClusterError::DigestMismatch`] if backing bytes fail integrity verification or
+    /// [`ClusterError::Io`] on I/O failures.
+    pub fn get_writer<W: Write>(
+        &self,
+        digest: &BlobDigest,
+        writer: &mut W,
+    ) -> Result<Option<u64>, ClusterError> {
+        {
+            let guard = self.entries.read().unwrap_or_else(|e| e.into_inner());
+            if let Some(found) = guard.get(digest) {
+                let slice = Arc::clone(found);
+                drop(guard);
+
+                let mut hasher = Sha256::new();
+                for chunk in slice.chunks(STREAM_CHUNK_BYTES) {
+                    hasher.update(chunk);
+                    writer.write_all(chunk)?;
+                }
+                writer.flush()?;
+
+                let actual = BlobDigest::from_bytes(hasher.finalize());
+                if actual != *digest {
+                    return Err(ClusterError::DigestMismatch {
+                        expected: *digest,
+                        actual,
+                    });
+                }
+
+                return Ok(Some(slice.len() as u64));
+            }
+        }
+
+        let Some(ref dir) = self.disk_dir else {
+            return Ok(None);
+        };
+
+        let path = blob_file_path(dir, *digest);
+        if !path.is_file() {
+            return Ok(None);
+        }
+
+        let file = File::open(&path)?;
+        let mut reader = BufReader::with_capacity(STREAM_CHUNK_BYTES, file);
+        let mut hasher = Sha256::new();
+        let mut buf = vec![0u8; STREAM_CHUNK_BYTES];
+        let mut total = 0u64;
+
+        loop {
+            let n = reader.read(&mut buf)?;
+            if n == 0 {
+                break;
+            }
+            hasher.update(&buf[..n]);
+            writer.write_all(&buf[..n])?;
+            total = total.saturating_add(n as u64);
+        }
+
+        writer.flush()?;
+
+        let actual = BlobDigest::from_bytes(hasher.finalize());
+        if actual != *digest {
+            return Err(ClusterError::DigestMismatch {
+                expected: *digest,
+                actual,
+            });
+        }
+
+        Ok(Some(total))
+    }
+
+    /// Promote an already-verified on-disk temporary file directly into the CAS at `digest`
+    /// without re-reading it into memory.
+    pub(crate) fn promote_disk_file(
+        &self,
+        tmp_path: &Path,
+        digest: BlobDigest,
+        byte_len: u64,
+    ) -> Result<bool, ClusterError> {
+        let Some(ref dir) = self.disk_dir else {
+            return Err(ClusterError::Protocol {
+                message: "promote_disk_file requires a disk-backed BlobStore".into(),
+            });
+        };
+
+        fs::create_dir_all(dir)?;
+        let final_path = blob_file_path(dir, digest);
+
+        if final_path.is_file() {
+            let _ = fs::remove_file(tmp_path);
+            self.dedup_hits.fetch_add(1, Ordering::Relaxed);
+            return Ok(false);
+        }
+
+        if let Err(err) = fs::rename(tmp_path, &final_path) {
+            let _ = fs::remove_file(tmp_path);
+            if final_path.is_file() {
+                self.dedup_hits.fetch_add(1, Ordering::Relaxed);
+                return Ok(false);
+            }
+            return Err(ClusterError::Io(err));
+        }
+
+        self.put_calls.fetch_add(1, Ordering::Relaxed);
+        self.bytes_received.fetch_add(byte_len, Ordering::Relaxed);
+        Ok(true)
     }
 
     fn insert_verified_inner(&self, digest: BlobDigest, data: Vec<u8>) -> bool {
@@ -259,6 +470,37 @@ impl BlobStore {
         Some(Arc::clone(entry))
     }
 
+    /// List all unique `(digest, byte_size)` pairs currently held in memory or on disk without
+    /// loading disk blob payloads into RAM.
+    pub fn list_digests_with_sizes(&self) -> Vec<(BlobDigest, u64)> {
+        let mut sizes: HashMap<BlobDigest, u64> = {
+            let guard = self.entries.read().unwrap_or_else(|e| e.into_inner());
+            guard.iter().map(|(&d, v)| (d, v.len() as u64)).collect()
+        };
+
+        if let Some(ref dir) = self.disk_dir
+            && let Ok(entries) = fs::read_dir(dir)
+        {
+            for entry in entries.flatten() {
+                let name = entry.file_name();
+                let Some(name_str) = name.to_str() else {
+                    continue;
+                };
+                let Some(hex) = name_str.strip_suffix(".blob") else {
+                    continue;
+                };
+                if let Ok(digest) = BlobDigest::from_hex(hex)
+                    && let Ok(meta) = entry.metadata()
+                    && meta.is_file()
+                {
+                    sizes.entry(digest).or_insert(meta.len());
+                }
+            }
+        }
+
+        sizes.into_iter().collect()
+    }
+
     /// Remove `digest` from in-memory and optional on-disk cache, returning `true` if removed.
     pub fn remove(&self, digest: &BlobDigest) -> bool {
         let mem_removed = {
@@ -273,6 +515,12 @@ impl BlobStore {
         };
 
         mem_removed || disk_removed
+    }
+
+    /// Evict `digest` from the in-memory cache while preserving any on-disk file.
+    pub fn evict_from_memory(&self, digest: &BlobDigest) -> bool {
+        let mut guard = self.entries.write().unwrap_or_else(|e| e.into_inner());
+        guard.remove(digest).is_some()
     }
 
     /// Clear all cached in-memory entries (used to wipe RAM-only ephemeral stores on job end).
@@ -298,15 +546,11 @@ impl BlobStore {
     }
 }
 
-fn blob_file_path(dir: &std::path::Path, digest: BlobDigest) -> PathBuf {
+pub(crate) fn blob_file_path(dir: &Path, digest: BlobDigest) -> PathBuf {
     dir.join(format!("{}.blob", digest.to_hex()))
 }
 
-fn write_blob_atomic(
-    dir: &std::path::Path,
-    digest: BlobDigest,
-    bytes: &[u8],
-) -> std::io::Result<()> {
+fn write_blob_atomic(dir: &Path, digest: BlobDigest, bytes: &[u8]) -> std::io::Result<()> {
     fs::create_dir_all(dir)?;
 
     let final_path = blob_file_path(dir, digest);
