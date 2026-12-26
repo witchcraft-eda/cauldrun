@@ -4,9 +4,41 @@
 use crate::{HipArena, HipBuffer, HipBufferLease, HipContext, HipError, HipFlight, HipPipeline};
 use cauldrun_core::compute::{
     ComputeArena, ComputeBackendKind, ComputeBuffer, ComputeDevice, ComputeDeviceInfo,
-    ComputeDispatchReceipt, ComputeError, ComputeFlight, ComputePipeline,
+    ComputeDispatchReceipt, ComputeError, ComputeFlight, ComputeGraph, ComputePipeline,
+    MemoryArchitecture,
 };
 use std::time::Instant;
+
+/// Replayable HIP compute command graph handle (seam for `hipStreamBeginCapture` / `hipGraphLaunch`).
+#[derive(Debug)]
+pub struct HipComputeGraph {
+    pass_count: usize,
+}
+
+impl HipComputeGraph {
+    /// Construct an empty placeholder [`HipComputeGraph`] (populated by live HIP stream capture).
+    #[inline]
+    pub const fn empty() -> Self {
+        Self { pass_count: 0 }
+    }
+
+    /// Number of compute passes recorded in this graph.
+    #[inline]
+    pub const fn pass_count(&self) -> usize {
+        self.pass_count
+    }
+}
+
+impl ComputeGraph for HipComputeGraph {
+    #[inline]
+    fn pass_count(&self) -> usize {
+        self.pass_count
+    }
+
+    fn launch(&self) -> Result<ComputeDispatchReceipt, ComputeError> {
+        Err(ComputeError::Unavailable)
+    }
+}
 
 impl From<HipError> for ComputeError {
     fn from(err: HipError) -> Self {
@@ -125,15 +157,31 @@ impl ComputeDevice for HipContext {
     type Buffer = HipBuffer;
     type Pipeline = HipPipeline;
     type Flight<'a> = HipFlight;
+    type Graph<'a> = HipComputeGraph;
 
     fn device_info(&self) -> ComputeDeviceInfo {
         let info = self.info();
+        let native_fp64 = info.prefers_native_fp64();
+        let unified = info.integrated;
+
         ComputeDeviceInfo {
             backend: ComputeBackendKind::Hip,
             name: info.name.clone(),
-            unified_memory: false,
-            native_fp64: info.prefers_native_fp64(),
+            memory_architecture: if unified {
+                MemoryArchitecture::Unified
+            } else {
+                MemoryArchitecture::Discrete
+            },
+            unified_memory: unified,
+            native_fp64,
+            native_fp64_ratio: if native_fp64 { 0.5 } else { 1.0 / 32.0 },
+            fp16_wmma: info.is_rdna() || info.is_cdna(),
+            bf16_wmma: info.is_rdna() || info.is_cdna(),
+            wave_size: info.wavefront_size,
+            lds_bytes_per_group: info.shared_mem_per_block,
+            vram_bytes: info.total_global_mem,
             max_working_set_bytes: info.total_global_mem,
+            pcie_bandwidth_hint_gbps: if unified { 0.0 } else { 32.0 },
         }
     }
 
@@ -164,6 +212,7 @@ mod tests {
     fn assert_compute_arena<A: ComputeArena>() {}
     fn assert_compute_pipeline<P: ComputePipeline>() {}
     fn assert_compute_flight<F: ComputeFlight>() {}
+    fn assert_compute_graph<G: ComputeGraph>() {}
 
     #[test]
     fn hip_types_implement_compute_traits_and_error_mapping() {
@@ -171,6 +220,8 @@ mod tests {
         assert_compute_arena::<HipArena>();
         assert_compute_pipeline::<HipPipeline>();
         assert_compute_flight::<HipFlight>();
+        assert_compute_graph::<HipComputeGraph>();
+        assert!(HipComputeGraph::empty().is_empty());
 
         assert_eq!(
             ComputeError::from(HipError::Unavailable),

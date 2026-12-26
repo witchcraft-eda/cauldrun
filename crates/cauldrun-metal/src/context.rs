@@ -571,6 +571,11 @@ mod imp {
             0
         }
 
+        #[inline]
+        pub(crate) fn max_threadgroup_memory_bytes(&self) -> usize {
+            0
+        }
+
         /// No-op on targets without Metal.
         pub fn set_binary_archive_cache_dir(&self, _dir: Option<PathBuf>) {}
 

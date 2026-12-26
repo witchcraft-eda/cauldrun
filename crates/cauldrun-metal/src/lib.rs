@@ -22,7 +22,9 @@ pub use arena::{MetalArenaStats, SharedBufferLease, SharedMetalArena};
 pub use buffer::{MetalBufferBinding, MetalBytesBinding, MetalPod, SharedMetalBuffer};
 pub use cauldrun_core::accelerator::metal_disabled_by_env;
 pub use context::{MetalContext, MetalPipeline};
-pub use dispatch::{MetalDispatchReceipt, MetalDispatchSpec, MetalFlight, MtlSize};
+pub use dispatch::{
+    MetalComputeGraph, MetalDispatchReceipt, MetalDispatchSpec, MetalFlight, MtlSize,
+};
 pub use ds::{DS_FLOAT2_MSL_HEADER, checked_f64_to_ds, ds_to_f64, f64_to_ds};
 
 /// Apple Silicon VM page alignment (`16 KiB`) enforced for all `MTLResourceStorageModeShared` allocations.

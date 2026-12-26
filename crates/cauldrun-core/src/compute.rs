@@ -1,5 +1,5 @@
 //! Backend-neutral, zero-overhead GPU compute traits ([`ComputeDevice`], [`ComputeBuffer`],
-//! [`ComputePipeline`], [`ComputeFlight`], and [`ComputeArena`]).
+//! [`ComputePipeline`], [`ComputeFlight`], [`ComputeGraph`], and [`ComputeArena`]).
 //!
 //! Designed to unify Apple Metal (`cauldrun-metal`, zero-copy Unified Memory) and AMD HIP/ROCm
 //! (`cauldrun-hip`, explicit discrete VRAM + pinned-host DMA streams), as well as future Vulkan
@@ -9,6 +9,35 @@
 
 use alloc::string::String;
 use core::ops::{Deref, DerefMut};
+
+/// Physical host↔device memory architecture reported by [`ComputeDeviceInfo`].
+#[non_exhaustive]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum MemoryArchitecture {
+    /// CPU and GPU share coherent physical memory (e.g., Apple Silicon UMA or integrated APUs);
+    /// zero-copy host slices avoid explicit PCIe staging transfers.
+    Unified,
+    /// Dedicated device VRAM separated from host RAM across an interconnect (e.g., PCIe discrete
+    /// Radeon/Instinct/GeForce GPUs); benefits from pinned-host DMA staging and stream overlap.
+    Discrete,
+}
+
+impl MemoryArchitecture {
+    /// Stable lowercase identifier for diagnostics, profile caches, and telemetry.
+    #[inline]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Unified => "unified",
+            Self::Discrete => "discrete",
+        }
+    }
+
+    /// Return `true` when CPU and GPU share physical Unified Memory.
+    #[inline]
+    pub const fn is_unified(self) -> bool {
+        matches!(self, Self::Unified)
+    }
+}
 
 /// Accelerator runtime backend kind reported by [`ComputeDeviceInfo`].
 #[non_exhaustive]
@@ -83,19 +112,45 @@ pub enum ComputeError {
     },
 }
 
-/// Static hardware capabilities and precision characteristics of a [`ComputeDevice`].
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// Static hardware capabilities, memory architecture, and precision characteristics of a [`ComputeDevice`].
+#[derive(Clone, Debug, PartialEq)]
 pub struct ComputeDeviceInfo {
     /// Backend runtime family (`Metal`, `Hip`, etc.).
     pub backend: ComputeBackendKind,
     /// Human-readable hardware device name.
     pub name: String,
+    /// Physical memory architecture (`Unified` vs. `Discrete` VRAM).
+    pub memory_architecture: MemoryArchitecture,
     /// `true` when CPU and GPU share coherent physical Unified Memory (`as_unified_bytes` returns `Some`).
     pub unified_memory: bool,
     /// `true` when full- or half-rate native hardware `FP64` is preferred over ~48-bit `ds_float2`.
     pub native_fp64: bool,
+    /// Hardware native `FP64`-to-`FP32` throughput ratio (`0.0` when absent, `~0.03125` on RDNA,
+    /// `0.5`–`1.0` on datacenter CDNA).
+    pub native_fp64_ratio: f32,
+    /// `true` if hardware `FP16` matrix/WMMA/simdgroup_matrix acceleration is supported.
+    pub fp16_wmma: bool,
+    /// `true` if hardware `BF16` matrix/WMMA acceleration is supported.
+    pub bf16_wmma: bool,
+    /// Hardware SIMD-group / wavefront / warp width (`32` on Metal & RDNA, `64` on CDNA).
+    pub wave_size: u32,
+    /// Local data share / threadgroup shared memory capacity per workgroup in bytes.
+    pub lds_bytes_per_group: usize,
+    /// Total device VRAM or unified memory pool size in bytes (`0` if unknown).
+    pub vram_bytes: u64,
     /// Recommended working-set or total device VRAM capacity in bytes (`0` if unknown).
     pub max_working_set_bytes: u64,
+    /// Advisory unidirectional PCIe / interconnect bandwidth hint in GB/s (`0.0` for zero-copy UMA).
+    pub pcie_bandwidth_hint_gbps: f32,
+}
+
+impl ComputeDeviceInfo {
+    /// Return `true` when callers should prefer ~48-bit double-single (`ds_float2`) GPU kernels
+    /// paired with host `FP64` polish rather than native hardware `FP64`.
+    #[inline]
+    pub fn prefers_double_single(&self) -> bool {
+        !self.native_fp64 && self.native_fp64_ratio < 0.25
+    }
 }
 
 /// Backend-neutral 3D compute dispatch grid or workgroup extent.
@@ -272,6 +327,27 @@ pub trait ComputeFlight {
     fn wait(self) -> Result<ComputeDispatchReceipt, ComputeError>;
 }
 
+/// Backend-neutral pre-validated replayable compute command graph (cutting repeated launch
+/// overhead across iterative AMG, Newton-Raphson, and multi-pass FFT loops).
+pub trait ComputeGraph {
+    /// Number of compute passes encoded in this graph.
+    fn pass_count(&self) -> usize;
+
+    /// Return `true` when no passes are recorded in this graph.
+    #[inline]
+    fn is_empty(&self) -> bool {
+        self.pass_count() == 0
+    }
+
+    /// Execute the entire recorded pass sequence and return its hardware/wall timing receipt.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ComputeError::Unavailable`] on stub targets or [`ComputeError::ExecutionFailed`]
+    /// if graph submission or completion fails.
+    fn launch(&self) -> Result<ComputeDispatchReceipt, ComputeError>;
+}
+
 /// Backend-neutral LRU-budgeted pool of reusable [`ComputeBuffer`] leases.
 pub trait ComputeArena {
     /// Concrete buffer type managed by this arena.
@@ -320,6 +396,11 @@ pub trait ComputeDevice {
     where
         Self: 'a;
 
+    /// Replayable command-graph handle produced by this device.
+    type Graph<'a>: ComputeGraph
+    where
+        Self: 'a;
+
     /// Return static hardware capabilities, UMA status, and native `FP64` preference.
     fn device_info(&self) -> ComputeDeviceInfo;
 
@@ -351,6 +432,11 @@ mod tests {
         assert_eq!(ComputeBackendKind::Hip.as_str(), "hip");
         assert_eq!(ComputeBackendKind::Vulkan.as_str(), "vulkan");
         assert_eq!(ComputeBackendKind::Cuda.as_str(), "cuda");
+
+        assert_eq!(MemoryArchitecture::Unified.as_str(), "unified");
+        assert!(MemoryArchitecture::Unified.is_unified());
+        assert_eq!(MemoryArchitecture::Discrete.as_str(), "discrete");
+        assert!(!MemoryArchitecture::Discrete.is_unified());
 
         assert_eq!(ComputeGrid::new_1d(128).checked_volume(), Some(128));
         assert_eq!(ComputeGrid::new_2d(16, 8).checked_volume(), Some(128));

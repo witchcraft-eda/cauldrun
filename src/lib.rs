@@ -24,11 +24,12 @@ pub use cauldrun_cluster as cluster;
 
 pub use cauldrun_core::{
     Cancelled, ComputeArena, ComputeBackendKind, ComputeBuffer, ComputeDevice, ComputeDeviceInfo,
-    ComputeDispatchReceipt, ComputeError, ComputeFlight, ComputeGrid, ComputePipeline,
-    CoprocessorThresholds, DeterministicBackend, DeterministicFold, DeviceScheduler, Executor,
-    Fission, JobPriority, KernelPreference, LANE_ALIGN, MatrixUnitGovernor, MatrixUnitLease,
-    MemBuffer, MemStack, MemoryBudget, MemoryBudgetExceeded, MemoryReservation, ParallelBackend,
-    Scratch, ScratchError, StackReq, fission_scratch_req_for_lanes,
+    ComputeDispatchReceipt, ComputeError, ComputeFlight, ComputeGraph, ComputeGrid,
+    ComputePipeline, CoprocessorThresholds, DeterministicBackend, DeterministicFold,
+    DeviceScheduler, Executor, Fission, JobPriority, KernelPreference, LANE_ALIGN,
+    MatrixUnitGovernor, MatrixUnitLease, MemBuffer, MemStack, MemoryArchitecture, MemoryBudget,
+    MemoryBudgetExceeded, MemoryReservation, ParallelBackend, Scratch, ScratchError, StackReq,
+    fission_scratch_req_for_lanes,
 };
 
 #[cfg(feature = "std")]
@@ -116,18 +117,19 @@ fn detected_primary_gpu_name() -> alloc::string::String {
 #[cfg(feature = "metal")]
 pub use cauldrun_metal::{
     DS_FLOAT2_MSL_HEADER, METAL_PAGE_ALIGN, MetalArenaStats, MetalBufferBinding, MetalBytesBinding,
-    MetalContext, MetalDispatchReceipt, MetalDispatchSpec, MetalError, MetalFlight, MetalPipeline,
-    MetalPod, MtlSize, SharedBufferLease, SharedMetalArena, SharedMetalBuffer, align_metal_bytes,
-    checked_align_metal_bytes, checked_f64_to_ds, ds_to_f64, f64_to_ds,
+    MetalComputeGraph, MetalContext, MetalDispatchReceipt, MetalDispatchSpec, MetalError,
+    MetalFlight, MetalPipeline, MetalPod, MtlSize, SharedBufferLease, SharedMetalArena,
+    SharedMetalBuffer, align_metal_bytes, checked_align_metal_bytes, checked_f64_to_ds, ds_to_f64,
+    f64_to_ds,
 };
 
 #[cfg(feature = "hip")]
 pub use cauldrun_hip::{
     DS_FLOAT2_HIP_HEADER, Dim3, HIP_BUFFER_ALIGN, HipArchFamily, HipArena, HipArenaStats,
-    HipBuffer, HipBufferLease, HipCacheStats, HipCompileOptions, HipContext, HipDeviceInfo,
-    HipError, HipEvent, HipFlight, HipFp64Preference, HipKernelArgs, HipPipeline, HipPod,
-    PinnedBufferLease, PinnedHostBuffer, align_hip_bytes, c64_to_dsc, checked_align_hip_bytes,
-    dsc_to_c64,
+    HipBuffer, HipBufferLease, HipCacheStats, HipCompileOptions, HipComputeGraph, HipContext,
+    HipDeviceInfo, HipError, HipEvent, HipFlight, HipFp64Preference, HipKernelArgs, HipPipeline,
+    HipPod, PinnedBufferLease, PinnedHostBuffer, align_hip_bytes, c64_to_dsc,
+    checked_align_hip_bytes, dsc_to_c64,
 };
 
 #[cfg(all(feature = "hip", not(feature = "metal")))]

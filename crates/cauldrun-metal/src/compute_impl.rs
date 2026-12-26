@@ -2,12 +2,13 @@
 #![forbid(unsafe_code)]
 
 use crate::{
-    MetalContext, MetalDispatchReceipt, MetalError, MetalFlight, MetalPipeline, SharedBufferLease,
-    SharedMetalArena, SharedMetalBuffer,
+    MetalComputeGraph, MetalContext, MetalDispatchReceipt, MetalError, MetalFlight, MetalPipeline,
+    SharedBufferLease, SharedMetalArena, SharedMetalBuffer,
 };
 use cauldrun_core::compute::{
     ComputeArena, ComputeBackendKind, ComputeBuffer, ComputeDevice, ComputeDeviceInfo,
-    ComputeDispatchReceipt, ComputeError, ComputeFlight, ComputePipeline,
+    ComputeDispatchReceipt, ComputeError, ComputeFlight, ComputeGraph, ComputePipeline,
+    MemoryArchitecture,
 };
 
 impl From<MetalError> for ComputeError {
@@ -159,6 +160,20 @@ impl ComputeFlight for MetalFlight<'_> {
     }
 }
 
+impl ComputeGraph for MetalComputeGraph<'_> {
+    #[inline]
+    fn pass_count(&self) -> usize {
+        MetalComputeGraph::pass_count(self)
+    }
+
+    #[inline]
+    fn launch(&self) -> Result<ComputeDispatchReceipt, ComputeError> {
+        self.launch_timed()
+            .map(ComputeDispatchReceipt::from)
+            .map_err(ComputeError::from)
+    }
+}
+
 impl ComputeArena for SharedMetalArena {
     type Buffer = SharedMetalBuffer;
     type Lease<'a> = SharedBufferLease<'a>;
@@ -193,14 +208,30 @@ impl ComputeDevice for MetalContext {
     type Buffer = SharedMetalBuffer;
     type Pipeline = MetalPipeline;
     type Flight<'a> = MetalFlight<'a>;
+    type Graph<'a> = MetalComputeGraph<'a>;
 
     fn device_info(&self) -> ComputeDeviceInfo {
+        let unified = self.has_unified_memory();
+        let ws = self.recommended_max_working_set_size();
+
         ComputeDeviceInfo {
             backend: ComputeBackendKind::Metal,
             name: self.device_name().to_owned(),
-            unified_memory: self.has_unified_memory(),
+            memory_architecture: if unified {
+                MemoryArchitecture::Unified
+            } else {
+                MemoryArchitecture::Discrete
+            },
+            unified_memory: unified,
             native_fp64: false,
-            max_working_set_bytes: self.recommended_max_working_set_size(),
+            native_fp64_ratio: 0.0,
+            fp16_wmma: true,
+            bf16_wmma: false,
+            wave_size: 32,
+            lds_bytes_per_group: self.max_threadgroup_memory_bytes(),
+            vram_bytes: ws,
+            max_working_set_bytes: ws,
+            pcie_bandwidth_hint_gbps: if unified { 0.0 } else { 32.0 },
         }
     }
 

@@ -36,7 +36,8 @@ pub use accelerator::{
 #[cfg(feature = "alloc")]
 pub use compute::{
     ComputeArena, ComputeBackendKind, ComputeBuffer, ComputeDevice, ComputeDeviceInfo,
-    ComputeDispatchReceipt, ComputeError, ComputeFlight, ComputeGrid, ComputePipeline,
+    ComputeDispatchReceipt, ComputeError, ComputeFlight, ComputeGraph, ComputeGrid,
+    ComputePipeline, MemoryArchitecture,
 };
 
 pub use coprocessor::{

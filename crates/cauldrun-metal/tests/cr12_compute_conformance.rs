@@ -3,10 +3,11 @@
 
 use cauldrun_core::compute::{
     ComputeArena, ComputeBackendKind, ComputeBuffer, ComputeDevice, ComputeError, ComputeFlight,
-    ComputePipeline,
+    ComputeGraph, ComputePipeline, MemoryArchitecture,
 };
 use cauldrun_metal::{
-    METAL_PAGE_ALIGN, MetalBufferBinding, MetalContext, MetalError, SharedMetalArena,
+    METAL_PAGE_ALIGN, MetalBufferBinding, MetalComputeGraph, MetalContext, MetalDispatchSpec,
+    MetalError, MtlSize, SharedMetalArena,
 };
 
 fn exercise_generic_device<D: ComputeDevice>(dev: &D) {
@@ -15,6 +16,13 @@ fn exercise_generic_device<D: ComputeDevice>(dev: &D) {
     assert!(!info.name.is_empty());
     assert!(info.max_working_set_bytes > 0);
     assert!(!info.native_fp64);
+    assert!(info.prefers_double_single());
+    assert_eq!(info.wave_size, 32);
+    assert!(info.lds_bytes_per_group >= 16_384);
+    if info.unified_memory {
+        assert_eq!(info.memory_architecture, MemoryArchitecture::Unified);
+        assert_eq!(info.pcie_bandwidth_hint_gbps, 0.0);
+    }
 
     let receipt = dev.sync_noop().expect("sync_noop should succeed");
     assert!(receipt.effective_elapsed_us() < 5_000_000);
@@ -89,6 +97,14 @@ fn wait_generic_flight<F: ComputeFlight>(flight: F) -> u64 {
     receipt.effective_elapsed_us()
 }
 
+fn replay_generic_graph<G: ComputeGraph>(graph: &G, reps: usize) {
+    assert!(!graph.is_empty());
+    for _ in 0..reps {
+        let receipt = graph.launch().expect("generic graph replay");
+        assert!(receipt.effective_elapsed_us() < 5_000_000);
+    }
+}
+
 #[test]
 fn metal_implements_compute_device_arena_pipeline_and_flight_traits() {
     let Some(ctx) = MetalContext::global() else {
@@ -131,6 +147,59 @@ kernel void cr12_scale_u32(
     for (i, &val) in buf.as_slice::<u32>(n).iter().enumerate() {
         assert_eq!(val, (i as u32) * 3 + 7);
     }
+
+    // Exercise replayable multi-pass `ComputeGraph` with intra-encoder memory barrier.
+    let msl_graph = r#"
+#include <metal_stdlib>
+kernel void cr12_graph_add(device uint* buf [[buffer(0)]], uint gid [[thread_position_in_grid]]) {
+    buf[gid] += 1u;
+}
+kernel void cr12_graph_mul2(device uint* buf [[buffer(0)]], uint gid [[thread_position_in_grid]]) {
+    buf[gid] *= 2u;
+}
+"#;
+    let pipes = ctx
+        .compile_library_kernels(
+            "cr12_graph_lib",
+            msl_graph,
+            &["cr12_graph_add", "cr12_graph_mul2"],
+        )
+        .expect("compile graph kernels");
+    let mut gbuf = ctx.alloc_shared::<u32>(n).expect("alloc graph buf");
+    gbuf.as_mut_slice::<u32>(n).fill(1);
+
+    let bindings = [MetalBufferBinding::new(0, &gbuf)];
+    let passes = [
+        MetalDispatchSpec {
+            pipeline: &pipes[0],
+            buffers: &bindings,
+            bytes: &[],
+            threadgroup_mem: &[],
+            dispatch_by_threadgroups: false,
+            grid: MtlSize::new_1d(n),
+            threadgroup: MtlSize::new_1d(64),
+            memory_barrier: false,
+        },
+        MetalDispatchSpec {
+            pipeline: &pipes[1],
+            buffers: &bindings,
+            bytes: &[],
+            threadgroup_mem: &[],
+            dispatch_by_threadgroups: false,
+            grid: MtlSize::new_1d(n),
+            threadgroup: MtlSize::new_1d(64),
+            memory_barrier: true,
+        },
+    ];
+
+    // SAFETY: `gbuf` is exclusively owned and remains borrowed for the lifetime of `graph`.
+    let graph = unsafe { MetalComputeGraph::new(ctx, &passes) }.expect("build MetalComputeGraph");
+    assert_eq!(graph.pass_count(), 2);
+    replay_generic_graph(&graph, 3);
+    drop(graph);
+
+    // 1 -> (1+1)*2=4 -> (4+1)*2=10 -> (10+1)*2=22.
+    assert!(gbuf.as_slice::<u32>(n).iter().all(|&v| v == 22));
 }
 
 #[test]

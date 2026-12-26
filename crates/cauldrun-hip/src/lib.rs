@@ -22,6 +22,7 @@ mod pipeline;
 pub use arena::{HipArena, HipArenaStats, HipBufferLease, PinnedBufferLease};
 pub use buffer::{HipBuffer, HipKernelArgs, HipPod, PinnedHostBuffer};
 pub use cauldrun_core::accelerator::hip_disabled_by_env;
+pub use compute_impl::HipComputeGraph;
 pub use context::HipContext;
 pub use device::{HipArchFamily, HipDeviceInfo, HipFp64Preference};
 pub use ds::{

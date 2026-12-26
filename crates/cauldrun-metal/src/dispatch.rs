@@ -240,6 +240,73 @@ impl<'a> MetalDispatchSpec<'a> {
     }
 }
 
+/// Pre-validated replayable multi-pass Metal compute graph borrowing its context, pipelines,
+/// and buffers for `'a`.
+///
+/// Validates every pass's geometry, bindings, inline byte lengths, and threadgroup memory limits
+/// once at construction, then replays all passes in a single serial `MTLComputeCommandEncoder`
+/// + `MTLCommandBuffer` on each [`Self::launch_timed`] call.
+pub struct MetalComputeGraph<'a> {
+    ctx: &'a MetalContext,
+    passes: Vec<MetalDispatchSpec<'a>>,
+}
+
+impl<'a> MetalComputeGraph<'a> {
+    /// Pre-validate `passes` and construct a replayable [`MetalComputeGraph`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MetalError::InvalidArgument`] if any pass violates dispatch pre-validation rules,
+    /// or [`MetalError::Unavailable`] on non-Apple / Miri targets.
+    ///
+    /// # Safety
+    /// Every pass in `passes` must uphold shader ABI, buffer bounds, alignment, and race-free
+    /// exclusive output access across every subsequent [`Self::launch_timed`] invocation until
+    /// this graph is dropped.
+    pub unsafe fn new(
+        ctx: &'a MetalContext,
+        passes: &[MetalDispatchSpec<'a>],
+    ) -> Result<Self, MetalError> {
+        #[cfg(not(all(target_vendor = "apple", not(miri))))]
+        {
+            let _ = (ctx, passes);
+            Err(MetalError::Unavailable)
+        }
+
+        #[cfg(all(target_vendor = "apple", not(miri)))]
+        {
+            let max_tg_mem = ctx.max_threadgroup_memory_bytes();
+            for pass in passes {
+                validate_dispatch_pass(pass, max_tg_mem)?;
+            }
+
+            Ok(Self {
+                ctx,
+                passes: passes.to_vec(),
+            })
+        }
+    }
+
+    /// Number of compute passes encoded in this graph.
+    #[inline]
+    pub fn pass_count(&self) -> usize {
+        self.passes.len()
+    }
+
+    /// Execute the entire recorded pass sequence in one serial Metal encoder (honoring the global
+    /// interactive arbiter) and return hardware/wall timing telemetry.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MetalError::Unavailable`] on non-Apple targets or [`MetalError::ExecutionFailed`]
+    /// if GPU submission or completion fails.
+    pub fn launch_timed(&self) -> Result<MetalDispatchReceipt, MetalError> {
+        // SAFETY: `MetalComputeGraph::new` validated every pass and the caller established the
+        // shader ABI / exclusive-access invariant for the lifetime `'a` of this graph.
+        unsafe { self.ctx.execute_batch_timed(&self.passes) }
+    }
+}
+
 /// RAII handle to an asynchronously committed Metal command buffer.
 ///
 /// While a [`MetalFlight`] is live, every pipeline and [`crate::SharedMetalBuffer`] bound to it
