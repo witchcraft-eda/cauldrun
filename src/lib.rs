@@ -5,6 +5,8 @@
 
 #[cfg(feature = "scheduler")]
 extern crate alloc;
+#[cfg(feature = "std")]
+extern crate std;
 
 pub use cauldrun_core as core;
 pub use cauldrun_core::compute;
@@ -43,30 +45,33 @@ pub use cauldrun_core::{
 pub use cauldrun_scheduler::{
     ActiveWorkerGuard, ArbiterMode, ArbiterStatsSnapshot, CachePadded, CancelPolicy, CancelScope,
     CancelToken, CheckpointHook, DEFAULT_INTERACTIVE_LEASE_TTL_MS, DEFAULT_METAL_SLICE_BUDGET_US,
-    DEFAULT_METAL_SLICE_PACE_US, Dispatch, DispatchOptions, GenerationEpoch,
-    HOST_PROFILE_SCHEMA_VERSION, HardwareArbiter, HardwareTopology, HostProfile, InteractiveLease,
-    InteractiveLeaseGuard, LaneDispatch, LocalityDomain, LocalityPolicy, MapCancel, NoCancel,
-    PauseBarrier, PerfLevel, PerfTierKind, SchedulerPartition, SchedulerPolicy,
-    SchedulerStatsSnapshot, Scope, Sme2Governor, Sme2Permit, Sme2StatsSnapshot, TaskContext,
-    ThermalState, ThreadPool, ThreadQos, WorkScheduler, available_system_memory_bytes,
-    calibrate_host_cpu, calibrate_host_fresh_with_gpu, calibrate_host_with_cache,
-    current_ambient_cancel, current_ambient_priority, current_lane_cap, current_nested_lane_budget,
-    default_host_profile_cache_path, detect_thermal_state, global_lane_cap, is_ambient_cancelled,
-    is_in_parallel_scope, parse_linux_meminfo_available_bytes, parse_linux_thermal_millic,
-    pin_current_thread_to_cpus, recommended_performance_lanes, set_current_thread_qos,
+    DEFAULT_METAL_SLICE_PACE_US, DesktopGpuYieldGuard, DesktopGpuYieldState, Dispatch,
+    DispatchOptions, GenerationEpoch, GpuCalibrationMetrics, HOST_PROFILE_SCHEMA_VERSION,
+    HardwareArbiter, HardwareTopology, HostProfile, InteractiveLease, InteractiveLeaseGuard,
+    LaneDispatch, LocalityDomain, LocalityPolicy, MapCancel, NoCancel, PauseBarrier, PerfLevel,
+    PerfTierKind, SchedulerPartition, SchedulerPolicy, SchedulerStatsSnapshot, Scope, Sme2Governor,
+    Sme2Permit, Sme2StatsSnapshot, TaskContext, ThermalState, ThreadPool, ThreadQos, WorkScheduler,
+    available_system_memory_bytes, calibrate_host_cpu, calibrate_host_fresh_with_gpu,
+    calibrate_host_fresh_with_metrics, calibrate_host_with_cache,
+    calibrate_host_with_metrics_cache, current_ambient_cancel, current_ambient_priority,
+    current_lane_cap, current_nested_lane_budget, default_host_profile_cache_path,
+    detect_thermal_state, global_lane_cap, is_ambient_cancelled, is_in_parallel_scope,
+    parse_linux_meminfo_available_bytes, parse_linux_thermal_millic, pin_current_thread_to_cpus,
+    recommended_performance_lanes, register_desktop_gpu_yield_probe, set_current_thread_qos,
     set_global_lane_cap, system_memory_budget, try_yield_one_pending_task, with_ambient_context,
     with_lane_cap, with_serial_scope,
 };
 
 /// Calibrate (or load from `~/.cache/cauldrun/host_profile.json`) the host's empirical
-/// [`HostProfile`], automatically probing live Metal or HIP GPU launch floor when available.
+/// cross-architecture [`HostProfile`], automatically probing live Metal or HIP GPU launch floor
+/// and discrete PCIe H2D/D2H bandwidth when available.
 ///
 /// Cache hits return in `< 1 ms` without running microbenchmarks or touching GPU queues.
 #[cfg(feature = "scheduler")]
 pub fn calibrate_host() -> HostProfile {
     let gpu_name = detected_primary_gpu_name();
 
-    let measure_gpu = || -> u64 {
+    let measure_gpu = || -> GpuCalibrationMetrics {
         #[cfg(feature = "metal")]
         if let Some(ctx) = cauldrun_metal::MetalContext::global() {
             let _ = ctx.sync_noop();
@@ -75,28 +80,75 @@ pub fn calibrate_host() -> HostProfile {
                 *slot = ctx.sync_noop().map_or(0, |r| r.effective_elapsed_us());
             }
             samples.sort_unstable();
-            return samples[samples.len() / 2];
+            return GpuCalibrationMetrics {
+                gpu_name: alloc::string::String::from(ctx.device_name()),
+                gpu_launch_floor_us: samples[samples.len() / 2],
+                pcie_h2d_gbps_x100: 0,
+                pcie_d2h_gbps_x100: 0,
+            };
         }
 
         #[cfg(feature = "hip")]
         if let Some(ctx) = cauldrun_hip::HipContext::global() {
+            let info = ctx.device_info();
             let _ = ctx.sync_noop();
             let mut samples = [0u64; 5];
             for slot in &mut samples {
                 *slot = ctx.sync_noop().map_or(0, |r| r.effective_elapsed_us());
             }
             samples.sort_unstable();
-            return samples[samples.len() / 2];
+
+            let (h2d_x100, d2h_x100) = if !info.unified_memory {
+                measure_discrete_pcie_x100(ctx)
+            } else {
+                (0, 0)
+            };
+
+            return GpuCalibrationMetrics {
+                gpu_name: info.name,
+                gpu_launch_floor_us: samples[samples.len() / 2],
+                pcie_h2d_gbps_x100: h2d_x100,
+                pcie_d2h_gbps_x100: d2h_x100,
+            };
         }
 
-        0
+        GpuCalibrationMetrics::default()
     };
 
     if let Some(path) = default_host_profile_cache_path() {
-        calibrate_host_with_cache(&path, &gpu_name, measure_gpu).0
+        calibrate_host_with_metrics_cache(&path, &gpu_name, measure_gpu).0
     } else {
-        calibrate_host_fresh_with_gpu(&gpu_name, measure_gpu())
+        calibrate_host_fresh_with_metrics(&measure_gpu())
     }
+}
+
+#[cfg(all(feature = "scheduler", feature = "hip"))]
+fn measure_discrete_pcie_x100(ctx: &cauldrun_hip::HipContext) -> (u64, u64) {
+    const PROBE_BYTES: usize = 4 * 1024 * 1024;
+    let Ok(mut dev_buf) = ctx.alloc_bytes(PROBE_BYTES) else {
+        return (0, 0);
+    };
+    let mut host = alloc::vec![0x5Au8; PROBE_BYTES];
+
+    let _ = dev_buf.write_bytes(&host);
+    let t_h2d = std::time::Instant::now();
+    if dev_buf.write_bytes(&host).is_err() {
+        return (0, 0);
+    }
+    let h2d_s = t_h2d.elapsed().as_secs_f64().max(1e-9);
+
+    let t_d2h = std::time::Instant::now();
+    if dev_buf.read_bytes(&mut host).is_err() {
+        return (0, 0);
+    }
+    let d2h_s = t_d2h.elapsed().as_secs_f64().max(1e-9);
+
+    let h2d_gbps = (PROBE_BYTES as f64) / h2d_s / 1e9;
+    let d2h_gbps = (PROBE_BYTES as f64) / d2h_s / 1e9;
+    (
+        (h2d_gbps * 100.0).clamp(0.0, u64::MAX as f64) as u64,
+        (d2h_gbps * 100.0).clamp(0.0, u64::MAX as f64) as u64,
+    )
 }
 
 #[cfg(feature = "scheduler")]

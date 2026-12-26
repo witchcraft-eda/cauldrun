@@ -5,9 +5,10 @@
 //! 4. `HostProfile` self-calibration & `< 1 ms` JSON cache hit / invalidation round-trip
 
 use cauldrun_scheduler::{
-    HardwareArbiter, HardwareTopology, HostProfile, JobPriority, MemoryBudget,
-    MemoryBudgetExceeded, PauseBarrier, PerfLevel, PerfTierKind, SchedulerPolicy, ThermalState,
-    WorkScheduler, calibrate_host_with_cache,
+    DesktopGpuYieldState, GpuCalibrationMetrics, HardwareArbiter, HardwareTopology, HostProfile,
+    JobPriority, MemoryBudget, MemoryBudgetExceeded, PauseBarrier, PerfLevel, PerfTierKind,
+    SchedulerPolicy, ThermalState, WorkScheduler, calibrate_host_with_cache,
+    calibrate_host_with_metrics_cache,
 };
 use std::collections::HashSet;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -237,6 +238,61 @@ fn thermal_throttling_scales_batch_duty_cycle_without_touching_interactive() {
 }
 
 #[test]
+fn desktop_gpu_yield_hooks_throttle_batch_while_keeping_interactive_unthrottled() {
+    let policy = synthetic_m6_policy();
+    let arbiter = HardwareArbiter::with_policy(policy);
+
+    assert_eq!(
+        arbiter.desktop_gpu_yield_state(),
+        DesktopGpuYieldState::Available
+    );
+    assert!(!arbiter.should_yield_discrete_gpu(JobPriority::Batch));
+    assert!(!arbiter.should_yield_discrete_gpu(JobPriority::Interactive));
+
+    {
+        let _guard = arbiter.acquire_desktop_gpu_yield(DesktopGpuYieldState::FullscreenExclusive);
+        assert_eq!(
+            arbiter.desktop_gpu_yield_state(),
+            DesktopGpuYieldState::FullscreenExclusive
+        );
+        assert!(arbiter.should_yield_discrete_gpu(JobPriority::Batch));
+        assert!(!arbiter.should_yield_discrete_gpu(JobPriority::Interactive));
+        assert_eq!(
+            arbiter.metal_slice_budget(JobPriority::Batch),
+            Some(Duration::from_micros(500))
+        );
+        assert_eq!(arbiter.metal_slice_budget(JobPriority::Interactive), None);
+        assert_eq!(
+            arbiter.stats().desktop_gpu_yield_state,
+            DesktopGpuYieldState::FullscreenExclusive
+        );
+        assert!(arbiter.stats().desktop_gpu_yields_enforced >= 1);
+    }
+
+    assert_eq!(
+        arbiter.desktop_gpu_yield_state(),
+        DesktopGpuYieldState::Available
+    );
+
+    arbiter.pulse_desktop_gpu_yield(Duration::from_millis(30));
+    assert_eq!(
+        arbiter.desktop_gpu_yield_state(),
+        DesktopGpuYieldState::InteractiveForeground
+    );
+    assert_eq!(
+        arbiter.metal_slice_budget(JobPriority::Batch),
+        Some(Duration::from_micros(1_000))
+    );
+
+    thread::sleep(Duration::from_millis(45));
+    assert_eq!(
+        arbiter.desktop_gpu_yield_state(),
+        DesktopGpuYieldState::Available
+    );
+    assert_eq!(arbiter.metal_slice_budget(JobPriority::Batch), None);
+}
+
+#[test]
 fn host_profile_calibration_caches_and_reloads_under_1ms_without_reprobing() {
     let dir =
         std::env::temp_dir().join(format!("cauldrun-cr14-profile-test-{}", std::process::id()));
@@ -275,15 +331,24 @@ fn host_profile_calibration_caches_and_reloads_under_1ms_without_reprobing() {
         "cached host profile lookup took {warm_elapsed:?}"
     );
 
-    // Different GPU name invalidates cache cleanly.
-    let (recal_profile, recal_hit) = calibrate_host_with_cache(&cache_path, "Test-GPU-B", || {
-        gpu_probe_calls.fetch_add(1, Ordering::Relaxed);
-        27
-    });
+    // Different GPU name invalidates cache cleanly and persists discrete PCIe metrics.
+    let (recal_profile, recal_hit) =
+        calibrate_host_with_metrics_cache(&cache_path, "RX 9070 XT", || {
+            gpu_probe_calls.fetch_add(1, Ordering::Relaxed);
+            GpuCalibrationMetrics {
+                gpu_name: "RX 9070 XT".into(),
+                gpu_launch_floor_us: 27,
+                pcie_h2d_gbps_x100: 2_650,
+                pcie_d2h_gbps_x100: 2_510,
+            }
+        });
     assert!(!recal_hit);
     assert_eq!(gpu_probe_calls.load(Ordering::Relaxed), 2);
-    assert_eq!(recal_profile.gpu_name, "Test-GPU-B");
+    assert_eq!(recal_profile.gpu_name, "RX 9070 XT");
     assert_eq!(recal_profile.gpu_launch_floor_us, 27);
+    assert!(recal_profile.cross_domain_latency_ns > 0);
+    assert!((recal_profile.pcie_h2d_gbps() - 26.5).abs() < 1e-9);
+    assert!((recal_profile.pcie_d2h_gbps() - 25.1).abs() < 1e-9);
 
     // Ensure JSON persisted cleanly on disk.
     let raw = std::fs::read_to_string(&cache_path).expect("read cached json");

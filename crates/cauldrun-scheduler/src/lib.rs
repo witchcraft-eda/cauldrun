@@ -17,12 +17,14 @@ pub mod topology;
 
 pub use arbiter::{
     ArbiterMode, ArbiterStatsSnapshot, DEFAULT_INTERACTIVE_LEASE_TTL_MS,
-    DEFAULT_METAL_SLICE_BUDGET_US, DEFAULT_METAL_SLICE_PACE_US, HardwareArbiter, InteractiveLease,
-    InteractiveLeaseGuard,
+    DEFAULT_METAL_SLICE_BUDGET_US, DEFAULT_METAL_SLICE_PACE_US, DesktopGpuYieldGuard,
+    DesktopGpuYieldState, HardwareArbiter, InteractiveLease, InteractiveLeaseGuard,
+    register_desktop_gpu_yield_probe,
 };
 pub use calibrate::{
-    HOST_PROFILE_SCHEMA_VERSION, HostProfile, calibrate_host_cpu, calibrate_host_fresh_with_gpu,
-    calibrate_host_with_cache, default_host_profile_cache_path,
+    GpuCalibrationMetrics, HOST_PROFILE_SCHEMA_VERSION, HostProfile, calibrate_host_cpu,
+    calibrate_host_fresh_with_gpu, calibrate_host_fresh_with_metrics, calibrate_host_with_cache,
+    calibrate_host_with_metrics_cache, default_host_profile_cache_path,
 };
 pub use cauldrun_core::{
     CoprocessorThresholds, DeterministicBackend, DeterministicFold, Executor, Fission,

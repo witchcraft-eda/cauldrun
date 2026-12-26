@@ -13,9 +13,33 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
 
 /// Current on-disk JSON schema version for [`HostProfile`].
-pub const HOST_PROFILE_SCHEMA_VERSION: u32 = 1;
+pub const HOST_PROFILE_SCHEMA_VERSION: u32 = 2;
 
 static PROFILE_TMP_NONCE: AtomicU64 = AtomicU64::new(0);
+
+/// GPU launch floor and discrete PCIe transfer throughput metrics supplied during calibration.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GpuCalibrationMetrics {
+    /// Primary compute GPU device name (or `"none"` when unavailable).
+    pub gpu_name: String,
+    /// Measured empty GPU command-buffer launch floor in microseconds (`0` when unavailable).
+    pub gpu_launch_floor_us: u64,
+    /// Measured discrete PCIe host-to-device bandwidth in `0.01 GB/s` units (`0` on UMA / CPU-only).
+    pub pcie_h2d_gbps_x100: u64,
+    /// Measured discrete PCIe device-to-host bandwidth in `0.01 GB/s` units (`0` on UMA / CPU-only).
+    pub pcie_d2h_gbps_x100: u64,
+}
+
+impl Default for GpuCalibrationMetrics {
+    fn default() -> Self {
+        Self {
+            gpu_name: "none".to_owned(),
+            gpu_launch_floor_us: 0,
+            pcie_h2d_gbps_x100: 0,
+            pcie_d2h_gbps_x100: 0,
+        }
+    }
+}
 
 /// Empirically calibrated host performance profile cached per `(cpu_brand, os_arch, total_cpus, gpu_name)`.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -36,12 +60,18 @@ pub struct HostProfile {
     pub dispatch_crossover_ns: u64,
     /// Measured `MemStack` lane-fission barrier latency in nanoseconds.
     pub fission_barrier_ns: u64,
+    /// Measured cross-domain / cross-CCD synchronization latency in nanoseconds.
+    pub cross_domain_latency_ns: u64,
     /// Measured L1-resident pointer-stride loop latency per 256 accesses in nanoseconds.
     pub l1_stride_ns: u64,
     /// Measured L2/SLC-resident pointer-stride loop latency per 256 accesses in nanoseconds.
     pub l2_stride_ns: u64,
     /// Measured empty GPU command-buffer launch floor in microseconds (`0` when unavailable).
     pub gpu_launch_floor_us: u64,
+    /// Measured discrete PCIe host-to-device bandwidth in `0.01 GB/s` units (`0` on UMA / CPU-only).
+    pub pcie_h2d_gbps_x100: u64,
+    /// Measured discrete PCIe device-to-host bandwidth in `0.01 GB/s` units (`0` on UMA / CPU-only).
+    pub pcie_d2h_gbps_x100: u64,
 }
 
 impl HostProfile {
@@ -65,6 +95,18 @@ impl HostProfile {
             && self.gpu_name == gpu_name
     }
 
+    /// Measured discrete PCIe host-to-device throughput in GB/s (`0.0` on UMA / CPU-only).
+    #[inline]
+    pub fn pcie_h2d_gbps(&self) -> f64 {
+        (self.pcie_h2d_gbps_x100 as f64) * 0.01
+    }
+
+    /// Measured discrete PCIe device-to-host throughput in GB/s (`0.0` on UMA / CPU-only).
+    #[inline]
+    pub fn pcie_d2h_gbps(&self) -> f64 {
+        (self.pcie_d2h_gbps_x100 as f64) * 0.01
+    }
+
     /// Serialize this profile as human-readable JSON (zero external serializer dependencies).
     pub fn to_json(&self) -> String {
         format!(
@@ -78,9 +120,12 @@ impl HostProfile {
                 "  \"measured_k_sme2\": {},\n",
                 "  \"dispatch_crossover_ns\": {},\n",
                 "  \"fission_barrier_ns\": {},\n",
+                "  \"cross_domain_latency_ns\": {},\n",
                 "  \"l1_stride_ns\": {},\n",
                 "  \"l2_stride_ns\": {},\n",
-                "  \"gpu_launch_floor_us\": {}\n",
+                "  \"gpu_launch_floor_us\": {},\n",
+                "  \"pcie_h2d_gbps_x100\": {},\n",
+                "  \"pcie_d2h_gbps_x100\": {}\n",
                 "}}\n"
             ),
             self.schema_version,
@@ -91,9 +136,12 @@ impl HostProfile {
             self.measured_k_sme2,
             self.dispatch_crossover_ns,
             self.fission_barrier_ns,
+            self.cross_domain_latency_ns,
             self.l1_stride_ns,
             self.l2_stride_ns,
             self.gpu_launch_floor_us,
+            self.pcie_h2d_gbps_x100,
+            self.pcie_d2h_gbps_x100,
         )
     }
 
@@ -107,9 +155,12 @@ impl HostProfile {
         let mut measured_k_sme2 = None;
         let mut dispatch_crossover_ns = None;
         let mut fission_barrier_ns = None;
+        let mut cross_domain_latency_ns = None;
         let mut l1_stride_ns = None;
         let mut l2_stride_ns = None;
         let mut gpu_launch_floor_us = None;
+        let mut pcie_h2d_gbps_x100 = None;
+        let mut pcie_d2h_gbps_x100 = None;
 
         for raw_line in input.lines() {
             let line = raw_line.trim().trim_end_matches(',');
@@ -128,9 +179,12 @@ impl HostProfile {
                 "measured_k_sme2" => measured_k_sme2 = val.parse::<usize>().ok(),
                 "dispatch_crossover_ns" => dispatch_crossover_ns = val.parse::<u64>().ok(),
                 "fission_barrier_ns" => fission_barrier_ns = val.parse::<u64>().ok(),
+                "cross_domain_latency_ns" => cross_domain_latency_ns = val.parse::<u64>().ok(),
                 "l1_stride_ns" => l1_stride_ns = val.parse::<u64>().ok(),
                 "l2_stride_ns" => l2_stride_ns = val.parse::<u64>().ok(),
                 "gpu_launch_floor_us" => gpu_launch_floor_us = val.parse::<u64>().ok(),
+                "pcie_h2d_gbps_x100" => pcie_h2d_gbps_x100 = val.parse::<u64>().ok(),
+                "pcie_d2h_gbps_x100" => pcie_d2h_gbps_x100 = val.parse::<u64>().ok(),
                 _ => {}
             }
         }
@@ -144,9 +198,12 @@ impl HostProfile {
             measured_k_sme2: measured_k_sme2?,
             dispatch_crossover_ns: dispatch_crossover_ns?,
             fission_barrier_ns: fission_barrier_ns?,
+            cross_domain_latency_ns: cross_domain_latency_ns?,
             l1_stride_ns: l1_stride_ns?,
             l2_stride_ns: l2_stride_ns?,
             gpu_launch_floor_us: gpu_launch_floor_us?,
+            pcie_h2d_gbps_x100: pcie_h2d_gbps_x100?,
+            pcie_d2h_gbps_x100: pcie_d2h_gbps_x100?,
         })
     }
 }
@@ -198,12 +255,24 @@ pub fn default_host_profile_cache_path() -> Option<PathBuf> {
 
 /// Run the fast host calibration microbenchmarks directly (bypassing any on-disk cache).
 pub fn calibrate_host_fresh_with_gpu(gpu_name: &str, gpu_launch_floor_us: u64) -> HostProfile {
+    calibrate_host_fresh_with_metrics(&GpuCalibrationMetrics {
+        gpu_name: gpu_name.to_owned(),
+        gpu_launch_floor_us,
+        pcie_h2d_gbps_x100: 0,
+        pcie_d2h_gbps_x100: 0,
+    })
+}
+
+/// Run the fast cross-architecture host calibration microbenchmarks with full GPU launch & PCIe
+/// metrics (bypassing any on-disk cache).
+pub fn calibrate_host_fresh_with_metrics(gpu: &GpuCalibrationMetrics) -> HostProfile {
     let topo = HardwareTopology::detect();
     let policy = SchedulerPolicy::default_for_host();
     let sched = WorkScheduler::global();
 
     let fission_barrier_ns = measure_fission_barrier_ns(sched);
     let dispatch_crossover_ns = measure_dispatch_crossover_ns(sched);
+    let cross_domain_latency_ns = measure_cross_domain_latency_ns(sched);
     let l1_stride_ns = measure_stride_ns(16 * 1024);
     let l2_stride_ns = measure_stride_ns(4 * 1024 * 1024);
 
@@ -212,13 +281,16 @@ pub fn calibrate_host_fresh_with_gpu(gpu_name: &str, gpu_launch_floor_us: u64) -
         cpu_brand: topo.cpu_brand.clone(),
         os_arch: HostProfile::current_os_arch(),
         total_cpus: topo.total_cpus,
-        gpu_name: gpu_name.to_owned(),
+        gpu_name: gpu.gpu_name.clone(),
         measured_k_sme2: policy.max_concurrent_sme2,
         dispatch_crossover_ns,
         fission_barrier_ns,
+        cross_domain_latency_ns,
         l1_stride_ns,
         l2_stride_ns,
-        gpu_launch_floor_us,
+        gpu_launch_floor_us: gpu.gpu_launch_floor_us,
+        pcie_h2d_gbps_x100: gpu.pcie_h2d_gbps_x100,
+        pcie_d2h_gbps_x100: gpu.pcie_d2h_gbps_x100,
     }
 }
 
@@ -233,6 +305,21 @@ pub fn calibrate_host_with_cache(
     gpu_name: &str,
     measure_gpu_floor: impl FnOnce() -> u64,
 ) -> (HostProfile, bool) {
+    calibrate_host_with_metrics_cache(cache_path, gpu_name, || GpuCalibrationMetrics {
+        gpu_name: gpu_name.to_owned(),
+        gpu_launch_floor_us: measure_gpu_floor(),
+        pcie_h2d_gbps_x100: 0,
+        pcie_d2h_gbps_x100: 0,
+    })
+}
+
+/// Load or calibrate a full cross-architecture [`HostProfile`] including discrete PCIe H2D/D2H
+/// transfer bandwidths and cross-domain CPU latency.
+pub fn calibrate_host_with_metrics_cache(
+    cache_path: &Path,
+    gpu_name: &str,
+    measure_gpu: impl FnOnce() -> GpuCalibrationMetrics,
+) -> (HostProfile, bool) {
     let topo = HardwareTopology::detect();
     let os_arch = HostProfile::current_os_arch();
 
@@ -243,8 +330,8 @@ pub fn calibrate_host_with_cache(
         return (cached, true);
     }
 
-    let gpu_floor = measure_gpu_floor();
-    let profile = calibrate_host_fresh_with_gpu(gpu_name, gpu_floor);
+    let metrics = measure_gpu();
+    let profile = calibrate_host_fresh_with_metrics(&metrics);
     let _ = write_profile_atomic(cache_path, &profile);
 
     (profile, false)
@@ -304,6 +391,33 @@ fn measure_dispatch_crossover_ns(sched: &WorkScheduler) -> u64 {
     }
 
     ((t0.elapsed().as_nanos() / u128::from(iters)).min(u64::MAX as u128) as u64).max(1)
+}
+
+fn measure_cross_domain_latency_ns(sched: &WorkScheduler) -> u64 {
+    if sched.fast_lanes() <= 1 {
+        return 1;
+    }
+
+    let token = std::sync::atomic::AtomicUsize::new(0);
+    let rounds = 64u64;
+    let t0 = Instant::now();
+
+    let _ = sched
+        .interactive()
+        .max_lanes(2)
+        .locality(crate::LocalityPolicy::AllDomains)
+        .for_each_index(2, |idx, _| {
+            for r in 0..rounds as usize {
+                let want = r * 2 + idx;
+                while token.load(Ordering::Acquire) != want {
+                    std::hint::spin_loop();
+                }
+                token.store(want + 1, Ordering::Release);
+            }
+        });
+
+    let transfers = rounds * 2;
+    ((t0.elapsed().as_nanos() / u128::from(transfers)).min(u64::MAX as u128) as u64).max(1)
 }
 
 fn measure_stride_ns(region_bytes: usize) -> u64 {
@@ -400,14 +514,19 @@ mod tests {
             measured_k_sme2: 3,
             dispatch_crossover_ns: 950,
             fission_barrier_ns: 1_410,
+            cross_domain_latency_ns: 85,
             l1_stride_ns: 120,
             l2_stride_ns: 840,
             gpu_launch_floor_us: 17,
+            pcie_h2d_gbps_x100: 2_640,
+            pcie_d2h_gbps_x100: 2_510,
         };
 
         let json = profile.to_json();
         let decoded = HostProfile::from_json(&json).expect("decode HostProfile");
         assert_eq!(decoded, profile);
+        assert!((decoded.pcie_h2d_gbps() - 26.4).abs() < 1e-9);
+        assert!((decoded.pcie_d2h_gbps() - 25.1).abs() < 1e-9);
         assert!(decoded.matches_fingerprint(
             "Apple M6 \"Pro\" \\ Dev",
             "macos-aarch64",

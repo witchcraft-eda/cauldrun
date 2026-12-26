@@ -25,8 +25,83 @@ use crate::sme2::Sme2Governor;
 use crate::thermal::{ThermalState, detect_thermal_state};
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Mutex, OnceLock, Weak};
+use std::sync::{Mutex, OnceLock, RwLock, Weak};
 use std::time::{Duration, Instant};
+
+/// Desktop workstation foreground / discrete-GPU contention state reported to [`HardwareArbiter`].
+///
+/// Enables background batch sweeps on shared developer workstations (e.g. Windows Zen 5 +
+/// RX 9070 XT or macOS desktops) to yield discrete GPU compute immediately when interactive 3D
+/// or fullscreen UI workloads run.
+#[non_exhaustive]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum DesktopGpuYieldState {
+    /// Workstation GPU is idle or lightly used; background batch GPU dispatches run at full rate.
+    #[default]
+    Available,
+    /// Interactive foreground 3D/compositor workload is active; background batch GPU dispatches
+    /// yield or use tight `<= 1.0 ms` time slices.
+    InteractiveForeground,
+    /// Fullscreen exclusive / heavy rendering workload is active; background batch discrete GPU
+    /// dispatches must yield completely (or stay `<= 500 µs` on shared UMA).
+    FullscreenExclusive,
+}
+
+impl DesktopGpuYieldState {
+    /// Stable lowercase identifier for diagnostics and telemetry.
+    #[inline]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Available => "available",
+            Self::InteractiveForeground => "interactive_foreground",
+            Self::FullscreenExclusive => "fullscreen_exclusive",
+        }
+    }
+
+    /// Return `true` when background batch jobs should yield discrete GPU work.
+    #[inline]
+    pub const fn is_yielding(self) -> bool {
+        !matches!(self, Self::Available)
+    }
+
+    #[inline]
+    const fn to_u8(self) -> u8 {
+        match self {
+            Self::Available => 1,
+            Self::InteractiveForeground => 2,
+            Self::FullscreenExclusive => 3,
+        }
+    }
+
+    #[inline]
+    const fn from_u8(raw: u8) -> Option<Self> {
+        match raw {
+            1 => Some(Self::Available),
+            2 => Some(Self::InteractiveForeground),
+            3 => Some(Self::FullscreenExclusive),
+            _ => None,
+        }
+    }
+}
+
+static DESKTOP_GPU_YIELD_PROBE: RwLock<Option<fn() -> DesktopGpuYieldState>> = RwLock::new(None);
+
+/// Register an optional OS/host foreground GPU contention probe (for example Windows DXGI/DWM
+/// or compositor hooks) queried by [`HardwareArbiter::global`] when no explicit override is active.
+pub fn register_desktop_gpu_yield_probe(probe: fn() -> DesktopGpuYieldState) {
+    let mut guard = DESKTOP_GPU_YIELD_PROBE
+        .write()
+        .unwrap_or_else(|e| e.into_inner());
+    *guard = Some(probe);
+}
+
+#[inline]
+fn probe_desktop_gpu_yield() -> DesktopGpuYieldState {
+    let guard = DESKTOP_GPU_YIELD_PROBE
+        .read()
+        .unwrap_or_else(|e| e.into_inner());
+    guard.map_or(DesktopGpuYieldState::Available, |f| f())
+}
 
 /// Default sliding TTL for an interactive activity lease (`150 ms`).
 pub const DEFAULT_INTERACTIVE_LEASE_TTL_MS: u64 = 150;
@@ -112,6 +187,10 @@ pub struct ArbiterStatsSnapshot {
     pub batch_sme2_reservations_enforced: u64,
     /// Current effective thermal pressure state observed by the arbiter.
     pub thermal_state: ThermalState,
+    /// Current desktop workstation foreground GPU yield state observed by the arbiter.
+    pub desktop_gpu_yield_state: DesktopGpuYieldState,
+    /// Count of batch discrete-GPU yield checks that advised yielding to desktop foreground work.
+    pub desktop_gpu_yields_enforced: u64,
 }
 
 static MONO_EPOCH: OnceLock<Instant> = OnceLock::new();
@@ -156,6 +235,10 @@ pub struct HardwareArbiter {
     batch_sme2_reservations_enforced: CachePadded<AtomicU64>,
     thermal_override: AtomicU8,
     thermal_throttling_enabled: AtomicBool,
+    desktop_gpu_yield_override: AtomicU8,
+    desktop_gpu_yield_expiry_ns: CachePadded<AtomicU64>,
+    desktop_gpu_yield_probe_enabled: AtomicBool,
+    desktop_gpu_yields_enforced: CachePadded<AtomicU64>,
 }
 
 static GLOBAL_HARDWARE_ARBITER: OnceLock<HardwareArbiter> = OnceLock::new();
@@ -233,7 +316,94 @@ impl HardwareArbiter {
             batch_sme2_reservations_enforced: CachePadded::new(AtomicU64::new(0)),
             thermal_override: AtomicU8::new(0),
             thermal_throttling_enabled: AtomicBool::new(thermal_throttling_enabled),
+            desktop_gpu_yield_override: AtomicU8::new(0),
+            desktop_gpu_yield_expiry_ns: CachePadded::new(AtomicU64::new(0)),
+            desktop_gpu_yield_probe_enabled: AtomicBool::new(thermal_throttling_enabled),
+            desktop_gpu_yields_enforced: CachePadded::new(AtomicU64::new(0)),
         }
+    }
+
+    /// Explicitly override the desktop workstation GPU yield state (pass `None` to restore
+    /// live probe / sliding-TTL behavior).
+    #[inline]
+    pub fn set_desktop_gpu_yield(&self, state: Option<DesktopGpuYieldState>) {
+        let encoded = state.map_or(0, DesktopGpuYieldState::to_u8);
+        self.desktop_gpu_yield_override
+            .store(encoded, Ordering::Release);
+    }
+
+    /// Pulse a sliding-TTL desktop GPU yield window (`InteractiveForeground`) for `ttl`.
+    pub fn pulse_desktop_gpu_yield(&self, ttl: Duration) {
+        let ttl_dur = if ttl.is_zero() {
+            Duration::from_millis(DEFAULT_INTERACTIVE_LEASE_TTL_MS)
+        } else {
+            ttl
+        };
+        let expires_ns =
+            now_monotonic_ns().saturating_add(ttl_dur.as_nanos().min(u64::MAX as u128) as u64);
+        self.desktop_gpu_yield_expiry_ns
+            .fetch_max(expires_ns, Ordering::AcqRel);
+    }
+
+    /// Acquire an RAII [`DesktopGpuYieldGuard`] that holds `state` active until dropped.
+    pub fn acquire_desktop_gpu_yield(
+        &self,
+        state: DesktopGpuYieldState,
+    ) -> DesktopGpuYieldGuard<'_> {
+        let prev = self
+            .desktop_gpu_yield_override
+            .swap(state.to_u8(), Ordering::AcqRel);
+        DesktopGpuYieldGuard {
+            arbiter: self,
+            previous_override: prev,
+        }
+    }
+
+    /// Lock-free query of the current [`DesktopGpuYieldState`].
+    #[inline]
+    pub fn desktop_gpu_yield_state(&self) -> DesktopGpuYieldState {
+        let raw = self.desktop_gpu_yield_override.load(Ordering::Acquire);
+        if let Some(overridden) = DesktopGpuYieldState::from_u8(raw) {
+            return overridden;
+        }
+
+        let expiry = self.desktop_gpu_yield_expiry_ns.load(Ordering::Acquire);
+        if expiry != 0 {
+            if now_monotonic_ns() < expiry {
+                return DesktopGpuYieldState::InteractiveForeground;
+            }
+            let _ = self.desktop_gpu_yield_expiry_ns.compare_exchange(
+                expiry,
+                0,
+                Ordering::AcqRel,
+                Ordering::Relaxed,
+            );
+        }
+
+        if self.desktop_gpu_yield_probe_enabled.load(Ordering::Acquire) {
+            probe_desktop_gpu_yield()
+        } else {
+            DesktopGpuYieldState::Available
+        }
+    }
+
+    /// Return `true` when a background compute worker should yield a shared discrete GPU
+    /// (for example a workstation RX 9070 XT) to foreground interactive desktop/3D workloads.
+    ///
+    /// Always returns `false` for `JobPriority::Interactive`.
+    #[inline]
+    pub fn should_yield_discrete_gpu(&self, priority: JobPriority) -> bool {
+        if priority == JobPriority::Interactive {
+            return false;
+        }
+
+        let yield_now = self.desktop_gpu_yield_state().is_yielding()
+            || matches!(self.thermal_state(), ThermalState::Critical);
+        if yield_now {
+            self.desktop_gpu_yields_enforced
+                .fetch_add(1, Ordering::Relaxed);
+        }
+        yield_now
     }
 
     /// Enable or disable live OS thermal-state probing for background batch throttling.
@@ -643,6 +813,16 @@ impl HardwareArbiter {
             ThermalState::Nominal | ThermalState::Fair => {}
         }
 
+        match self.desktop_gpu_yield_state() {
+            DesktopGpuYieldState::InteractiveForeground => {
+                budget_us = Some(budget_us.map_or(1_000, |b| b.min(1_000)));
+            }
+            DesktopGpuYieldState::FullscreenExclusive => {
+                budget_us = Some(budget_us.map_or(500, |b| b.min(500)));
+            }
+            DesktopGpuYieldState::Available => {}
+        }
+
         budget_us.map(Duration::from_micros)
     }
 
@@ -689,14 +869,20 @@ impl HardwareArbiter {
             ThermalState::Critical => 500,
             ThermalState::Nominal | ThermalState::Fair => 0,
         };
+        let desktop_pace_us = match self.desktop_gpu_yield_state() {
+            DesktopGpuYieldState::InteractiveForeground => 300,
+            DesktopGpuYieldState::FullscreenExclusive => 750,
+            DesktopGpuYieldState::Available => 0,
+        };
+        let extra_pace_us = thermal_pace_us.max(desktop_pace_us);
 
-        if !self.is_interactive_lease_active() && thermal_pace_us == 0 {
+        if !self.is_interactive_lease_active() && extra_pace_us == 0 {
             return;
         }
 
         let pace = self
             .metal_slice_pace()
-            .max(Duration::from_micros(thermal_pace_us));
+            .max(Duration::from_micros(extra_pace_us));
 
         if !pace.is_zero() && slice_elapsed >= Duration::from_micros(250) {
             std::thread::sleep(pace);
@@ -741,6 +927,7 @@ impl HardwareArbiter {
         self.batch_lane_caps_applied.store(0, Ordering::Relaxed);
         self.batch_sme2_reservations_enforced
             .store(0, Ordering::Relaxed);
+        self.desktop_gpu_yields_enforced.store(0, Ordering::Relaxed);
     }
 
     /// Snapshot current mode, active leases, resource budgets, and telemetry counters.
@@ -792,6 +979,8 @@ impl HardwareArbiter {
                 .batch_sme2_reservations_enforced
                 .load(Ordering::Relaxed),
             thermal_state: self.thermal_state(),
+            desktop_gpu_yield_state: self.desktop_gpu_yield_state(),
+            desktop_gpu_yields_enforced: self.desktop_gpu_yields_enforced.load(Ordering::Relaxed),
         }
     }
 }
@@ -822,6 +1011,21 @@ impl InteractiveLeaseGuard<'_> {
 impl Drop for InteractiveLeaseGuard<'_> {
     fn drop(&mut self) {
         self.arbiter.release_interactive_lease(&self.client_id);
+    }
+}
+
+/// RAII handle holding an explicit [`DesktopGpuYieldState`] on a [`HardwareArbiter`].
+#[derive(Debug)]
+pub struct DesktopGpuYieldGuard<'a> {
+    arbiter: &'a HardwareArbiter,
+    previous_override: u8,
+}
+
+impl Drop for DesktopGpuYieldGuard<'_> {
+    fn drop(&mut self) {
+        self.arbiter
+            .desktop_gpu_yield_override
+            .store(self.previous_override, Ordering::Release);
     }
 }
 
