@@ -11,16 +11,16 @@ Default features enable `scheduler` (`core` + `std`). Disable default features f
 
 ## Crate Features
 
-| Feature     | What it provides                                                                                                                       |
-|:----------- |:-------------------------------------------------------------------------------------------------------------------------------------- |
-| `core`      | `#![forbid(unsafe_code)]` `no_std + alloc` `Executor`, `MemStack` fission, `Scratch`, `DeterministicFold`, `MemoryBudget`, `compute`   |
-| `std`       | `std::error::Error`, global governor/scheduler registration, and `CAULDRUN_DISABLE_{METAL,HIP}` probes                                 |
-| `scheduler` | `WorkScheduler`, `Scope`, `ThreadPool`, topology/NUMA/QoS, `CancelToken`, `PauseBarrier`, `ThermalState`, `Sme2Governor`, `HardwareArbiter`, `calibrate_host` |
-| `metal`     | Zero-copy Unified-Memory Apple Metal runtime, async `MetalFlight`, `MTLBinaryArchive` cache, LRU arena, `ds_float2` / `ds_complex`     |
-| `hip`       | Dynamic-FFI AMD HIP/ROCm runtime (zero build-time SDK), HSACO cache, async `HipFlight`, LRU arena, `ds_float2` / `ds_complex`          |
-| `cluster`   | `#![forbid(unsafe_code)]` distributed TCP offload, SHA-256 content-addressed `BlobStore`, `< 50 ms` cancel preemption, worker-drop retry |
-| `full`      | `scheduler` + `metal` + `hip` + `cluster`                                                                                              |
-| `trace`     | Opt-in zero-cost Chrome Trace (`chrome://tracing` / Perfetto) lock-free ring instrumentation                                           |
+| Feature     | What it provides                                                                                                                                      |
+|:----------- |:----------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `core`      | `#![forbid(unsafe_code)]` `no_std + alloc` `Executor`, `MemStack` fission, `Scratch`, `DeterministicFold`, `MemoryBudget`, `compute` (`ComputeGraph`, `MemoryArchitecture`) |
+| `std`       | `std::error::Error`, global governor/scheduler registration, and `CAULDRUN_DISABLE_{METAL,HIP}` probes                                                |
+| `scheduler` | `WorkScheduler`, `Scope`, `ThreadPool`, topology/NUMA/QoS, `CancelToken`, `PauseBarrier`, `ThermalState`, `DesktopGpuYieldState`, `Sme2Governor`, `HardwareArbiter`, `calibrate_host` |
+| `metal`     | Zero-copy Unified-Memory Apple Metal runtime, `MetalFlight`, `MetalComputeGraph`, `MTLBinaryArchive` cache, LRU arena, `ds_float2` / `ds_complex`     |
+| `hip`       | Dynamic-FFI AMD HIP/ROCm runtime (zero build-time SDK), HSACO cache, `HipFlight`, `HipComputeGraph`, LRU arena, `ds_float2` / `ds_complex`            |
+| `cluster`   | `#![forbid(unsafe_code)]` local/tiered `LocalCas` + envelope encryption, outbound `PullWorker`s, mDNS/PIN pairing, attested trust-zone policies, `< 50 ms` cancel |
+| `full`      | `scheduler` + `metal` + `hip` + `cluster`                                                                                                             |
+| `trace`     | Opt-in zero-cost Chrome Trace (`chrome://tracing` / Perfetto) lock-free ring instrumentation                                                          |
 
 ## Runtime Environment Overrides
 
