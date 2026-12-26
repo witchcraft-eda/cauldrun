@@ -1120,6 +1120,7 @@ mod native {
                 _module: Arc::clone(self),
                 raw: func,
                 max_threads_per_block: max_threads,
+                launch_lock: std::sync::Mutex::new(()),
             })
         }
     }
@@ -1139,6 +1140,10 @@ mod native {
         _module: Arc<RawModule>,
         pub(crate) raw: HipFunction,
         pub(crate) max_threads_per_block: usize,
+        /// Serializes host-side `hipModuleLaunchKernel` argument packing on the same
+        /// `hipFunction_t` handle (ROCm CLR mutates internal kernarg staging state per function
+        /// during enqueue); does NOT serialize asynchronous GPU execution across streams.
+        pub(crate) launch_lock: std::sync::Mutex<()>,
     }
 
     // SAFETY: `hipFunction_t` is an immutable handle kept alive by `_module: Arc<RawModule>`.
@@ -1186,6 +1191,22 @@ mod native {
                     message: format!("hipMemset zero-init failed: {}", syms.error_string(zrc)),
                 });
             }
+            // `hipMemset` is asynchronous on stream 0, and `hipStreamNonBlocking` flights do not
+            // implicitly wait on stream 0. Synchronize stream 0 before handing out `dev_ptr`.
+            // SAFETY: Synchronizes only the legacy null stream on the active device.
+            let sync_rc = unsafe { (syms.hip_stream_synchronize)(ptr::null_mut()) };
+            if sync_rc != HIP_SUCCESS {
+                // SAFETY: Release allocation on failure.
+                unsafe {
+                    let _ = (syms.hip_free)(dev_ptr);
+                }
+                return Err(HipError::ExecutionFailed {
+                    message: format!(
+                        "hipStreamSynchronize(0) after hipMemset failed: {}",
+                        syms.error_string(sync_rc)
+                    ),
+                });
+            }
             Ok(Self {
                 syms: Arc::clone(syms),
                 device_id,
@@ -1224,7 +1245,12 @@ mod native {
                     HIP_MEMCPY_HOST_TO_DEVICE,
                 )
             };
-            self.syms.check("hipMemcpy(H2D)", rc)
+            self.syms.check("hipMemcpy(H2D)", rc)?;
+            // Small H2D `hipMemcpy` calls may return asynchronously after staging on stream 0;
+            // synchronize stream 0 so non-blocking `HipFlight` streams immediately observe data.
+            // SAFETY: Synchronizes only the legacy null stream on the active device.
+            let sync_rc = unsafe { (self.syms.hip_stream_synchronize)(ptr::null_mut()) };
+            self.syms.check("hipStreamSynchronize(0)", sync_rc)
         }
 
         pub(crate) fn copy_to_host(&self, dst: &mut [u8]) -> Result<(), HipError> {
@@ -1251,7 +1277,10 @@ mod native {
             self.syms.ensure_device(self.device_id)?;
             // SAFETY: `bytes <= self.byte_len` and `&mut self` guarantees exclusivity.
             let rc = unsafe { (self.syms.hip_memset)(self.ptr, 0, bytes) };
-            self.syms.check("hipMemset", rc)
+            self.syms.check("hipMemset", rc)?;
+            // SAFETY: Ensure stream-0 memset completes before any non-blocking flight reads `self`.
+            let sync_rc = unsafe { (self.syms.hip_stream_synchronize)(ptr::null_mut()) };
+            self.syms.check("hipStreamSynchronize(0)", sync_rc)
         }
     }
 
@@ -1615,6 +1644,7 @@ mod native {
             } else {
                 kernel_params.as_mut_ptr()
             };
+            let _guard = func.launch_lock.lock().unwrap_or_else(|e| e.into_inner());
             // SAFETY: Caller upholds the kernel ABI, grid/block bounds, and live argument storage
             // across this synchronous enqueue call (HIP copies `kernelParams` before returning).
             let rc = unsafe {
@@ -1632,6 +1662,7 @@ mod native {
                     ptr::null_mut(),
                 )
             };
+            drop(_guard);
             self.syms.check("hipModuleLaunchKernel", rc)
         }
     }
