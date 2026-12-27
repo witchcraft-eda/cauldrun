@@ -18,7 +18,7 @@ pub mod thermal;
 pub mod topology;
 
 pub use arbiter::{
-    ArbiterMode, ArbiterStatsSnapshot, DEFAULT_INTERACTIVE_LEASE_TTL_MS,
+    ArbiterMode, ArbiterStatsSnapshot, BatchDispatchLimits, DEFAULT_INTERACTIVE_LEASE_TTL_MS,
     DEFAULT_METAL_SLICE_BUDGET_US, DEFAULT_METAL_SLICE_PACE_US, DesktopGpuYieldGuard,
     DesktopGpuYieldState, HardwareArbiter, InteractiveLease, InteractiveLeaseGuard,
     register_desktop_gpu_yield_probe,

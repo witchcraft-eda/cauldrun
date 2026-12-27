@@ -255,23 +255,15 @@ impl WorkScheduler {
 
         let fast_lanes = self.core.fast_lanes();
         let arbiter = self.core.arbiter();
-        let arbiter_leased_batch =
-            opts.priority == JobPriority::Batch && arbiter.is_interactive_lease_active();
-        let reserved_super = if arbiter_leased_batch {
-            arbiter.reserved_super_lanes_for(&self.core.policy)
-        } else {
-            0
-        };
-        let fast_limit = if arbiter_leased_batch {
-            arbiter.batch_fast_lane_cap_for(&self.core.policy)
-        } else {
-            fast_lanes
-        };
+        let batch_limits = (opts.priority == JobPriority::Batch)
+            .then(|| arbiter.batch_dispatch_limits(&self.core.policy));
+        let arbiter_leased_batch = batch_limits.is_some_and(|l| l.lease_active);
+        let reserved_super = batch_limits.map_or(0, |l| l.reserved_super_lanes);
+        let fast_limit = batch_limits.map_or(fast_lanes, |l| l.fast_lane_cap.min(fast_lanes));
 
         let mut max_lanes = opts.max_lanes.unwrap_or(usize::MAX).min(fast_limit);
-        if arbiter_leased_batch
-            && let Some(cap) =
-                arbiter.effective_lane_cap_for(&self.core.policy, opts.priority, true)
+        if let Some(limits) = batch_limits
+            && let Some(cap) = limits.effective_lane_cap(true)
         {
             max_lanes = max_lanes.min(cap);
             arbiter.record_batch_lane_cap();
@@ -368,6 +360,7 @@ impl WorkScheduler {
         let slot = &slots[slot_idx];
 
         slot.use_range_deques.store(false, Ordering::Relaxed);
+        slot.active_nonempty_lanes.store(0, Ordering::Relaxed);
         slot.next_item.store(0, Ordering::Relaxed);
         slot.published_items.store(0, Ordering::Relaxed);
         slot.exhausted.store(true, Ordering::Relaxed);
@@ -393,6 +386,7 @@ impl WorkScheduler {
                 grain: 1,
                 max_lanes,
                 use_scratch_lanes: false,
+                stop_on_cancel: false,
                 child_lane_budget: 1,
                 allowed_domain,
                 allowed_numa,

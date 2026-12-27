@@ -8,7 +8,9 @@
 
 use crate::pairing::{PairingServer, PairingSession};
 use crate::policy::{ArtifactPolicy, AttestedClaims, DefaultPolicyEngine, PolicyEngine, TrustRoot};
-use crate::protocol::{FrameReader, WireMessage, deterministic_chunk_seed, write_frame};
+use crate::protocol::{
+    FrameReader, WireMessage, deterministic_chunk_seed, write_frame, write_put_blob_frame,
+};
 use crate::tls::{
     CertRevocationList, NodeTlsIdentity, build_coordinator_server_config,
     build_worker_client_config, extract_claims_from_cert_der,
@@ -20,8 +22,9 @@ use crate::{
 use cauldrun_core::{JobPriority, MemoryBudget};
 use rustls::{ClientConnection, ServerConfig, ServerConnection, StreamOwned};
 use rustls_pki_types::ServerName;
-use std::collections::{HashMap, HashSet, VecDeque};
-use std::io::ErrorKind;
+use std::cmp::Reverse;
+use std::collections::{BinaryHeap, HashMap, HashSet, VecDeque};
+use std::io::{ErrorKind, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, RwLock, mpsc};
@@ -31,6 +34,8 @@ use std::time::{Duration, Instant};
 static NEXT_PULL_JOB_ID: AtomicU64 = AtomicU64::new(10_000);
 const DEFAULT_COORD_CERT_TTL: Duration = Duration::from_secs(30 * 24 * 3600);
 const TLS_POLL_TIMEOUT: Duration = Duration::from_millis(5);
+const PUT_BLOB_MAX_IN_FLIGHT_FRAMES: usize = 16;
+const PUT_BLOB_MAX_IN_FLIGHT_BYTES: usize = 4 * 1024 * 1024;
 
 /// Cost-tier routing strategy controlling how [`PullCoordinator`] chooses between free owned
 /// LAN hardware (`cost_tier = 0`) and paid burst/cloud workers (`cost_tier > 0`).
@@ -150,6 +155,20 @@ struct TlsPeerIo {
 impl TlsPeerIo {
     fn write_msg(&mut self, msg: &WireMessage) -> Result<(), ClusterError> {
         write_frame(&mut self.stream, msg)
+    }
+
+    fn write_put_blob_borrowed(
+        &mut self,
+        digest: BlobDigest,
+        data: &[u8],
+        flush: bool,
+    ) -> Result<(), ClusterError> {
+        write_put_blob_frame(&mut self.stream, digest, data, flush)
+    }
+
+    fn flush(&mut self) -> Result<(), ClusterError> {
+        self.stream.flush()?;
+        Ok(())
     }
 
     fn poll_msg(&mut self) -> Result<Option<WireMessage>, ClusterError> {
@@ -288,8 +307,7 @@ impl RegisteredPullPeer {
             }
         };
 
-        let mut uploaded = 0u64;
-
+        let mut pending_uploads: Vec<(BlobDigest, &Arc<[u8]>)> = Vec::with_capacity(missing.len());
         for digest in missing {
             let data = if let Some((extra_d, extra_bytes)) = extra_blob
                 && extra_d == digest
@@ -300,31 +318,64 @@ impl RegisteredPullPeer {
                     message: format!("chunk references unknown local blob {digest}"),
                 })?
             };
+            pending_uploads.push((digest, data));
+        }
 
-            io.write_msg(&WireMessage::PutBlob {
-                digest,
-                data: data.to_vec(),
-            })?;
+        // Pipeline `PutBlob` frames up to `PUT_BLOB_MAX_IN_FLIGHT_FRAMES` / `4 MiB` in-flight
+        // with zero-copy borrowed framing, eliminating `data.to_vec()` copies and `N * RTT` stalls.
+        let mut in_flight: VecDeque<(BlobDigest, usize)> =
+            VecDeque::with_capacity(PUT_BLOB_MAX_IN_FLIGHT_FRAMES);
+        let mut in_flight_bytes = 0usize;
+        let mut next_send = 0usize;
+        let mut uploaded = 0u64;
 
-            loop {
-                match io.read_msg_blocking(Duration::from_secs(30))? {
-                    WireMessage::PutBlobAck {
-                        digest: ack_digest, ..
-                    } if ack_digest == digest => {
-                        uploaded += 1;
-                        break;
-                    }
-                    WireMessage::ChunkCompleted { .. }
-                    | WireMessage::ChunkFailed { .. }
-                    | WireMessage::ChunkCheckpoint { .. }
-                    | WireMessage::ChunkPaused { .. } => continue,
-                    other => {
-                        return Err(ClusterError::Protocol {
-                            message: format!(
-                                "expected PutBlobAck from pull worker `{}`, got {other:?}",
-                                self.claims.node_id
-                            ),
-                        });
+        while next_send < pending_uploads.len() || !in_flight.is_empty() {
+            let mut sent_any = false;
+            while next_send < pending_uploads.len() {
+                let (digest, data) = pending_uploads[next_send];
+                let blob_len = data.len();
+
+                if !in_flight.is_empty()
+                    && (in_flight.len() >= PUT_BLOB_MAX_IN_FLIGHT_FRAMES
+                        || in_flight_bytes.saturating_add(blob_len) > PUT_BLOB_MAX_IN_FLIGHT_BYTES)
+                {
+                    break;
+                }
+
+                io.write_put_blob_borrowed(digest, data, false)?;
+                in_flight.push_back((digest, blob_len));
+                in_flight_bytes = in_flight_bytes.saturating_add(blob_len);
+                next_send += 1;
+                sent_any = true;
+            }
+
+            if sent_any {
+                io.flush()?;
+            }
+
+            if let Some((expected_digest, expected_len)) = in_flight.front().copied() {
+                loop {
+                    match io.read_msg_blocking(Duration::from_secs(30))? {
+                        WireMessage::PutBlobAck {
+                            digest: ack_digest, ..
+                        } if ack_digest == expected_digest => {
+                            in_flight.pop_front();
+                            in_flight_bytes = in_flight_bytes.saturating_sub(expected_len);
+                            uploaded += 1;
+                            break;
+                        }
+                        WireMessage::ChunkCompleted { .. }
+                        | WireMessage::ChunkCheckpoint { .. }
+                        | WireMessage::ChunkPaused { .. } => continue,
+                        WireMessage::ChunkFailed { job_id, .. } if job_id != 0 => continue,
+                        other => {
+                            return Err(ClusterError::Protocol {
+                                message: format!(
+                                    "expected PutBlobAck for {expected_digest} from pull worker `{}`, got {other:?}",
+                                    self.claims.node_id
+                                ),
+                            });
+                        }
                     }
                 }
             }
@@ -734,7 +785,7 @@ impl PullCoordinator {
             checkpoints: Vec<Option<(BlobDigest, Arc<[u8]>)>>,
             active_attempts: Vec<Vec<InFlightAttempt>>,
             speculated_slots: Vec<bool>,
-            completed_durations_us: Vec<u64>,
+            completed_durations: RunningMedian,
             completed: usize,
             in_flight: usize,
             active_workers: usize,
@@ -746,6 +797,8 @@ impl PullCoordinator {
         }
 
         let total_chunks = job.chunks.len();
+        let slot_done: Box<[AtomicBool]> =
+            (0..total_chunks).map(|_| AtomicBool::new(false)).collect();
         let mut queue = VecDeque::with_capacity(total_chunks);
         for slot_idx in 0..total_chunks {
             queue.push_back(PendingItem {
@@ -762,7 +815,7 @@ impl PullCoordinator {
                 checkpoints: vec![None; total_chunks],
                 active_attempts: vec![Vec::new(); total_chunks],
                 speculated_slots: vec![false; total_chunks],
-                completed_durations_us: Vec::with_capacity(total_chunks),
+                completed_durations: RunningMedian::with_capacity(total_chunks),
                 completed: 0,
                 in_flight: 0,
                 active_workers: eligible.len(),
@@ -807,6 +860,7 @@ impl PullCoordinator {
         let progress_ref = &on_progress;
         let straggler_policy = routing.straggler_policy;
         let eligible_ref = &eligible;
+        let slot_done_ref = &slot_done[..];
 
         thread::scope(|scope| {
             for (peer_idx, peer) in eligible.iter().enumerate() {
@@ -827,7 +881,7 @@ impl PullCoordinator {
                                 }
 
                                 if let Some(next) = st.queue.pop_front() {
-                                    if st.results[next.slot_idx].is_some() {
+                                    if slot_done_ref[next.slot_idx].load(Ordering::Relaxed) {
                                         continue;
                                     }
 
@@ -848,13 +902,14 @@ impl PullCoordinator {
                                 }
 
                                 // Check if an incomplete in-flight chunk is paused or lagging
-                                // behind the fleet median so this idle peer can speculate.
+                                // behind the incrementally cached fleet median so this idle peer
+                                // can speculate with zero per-poll allocations.
                                 if straggler_policy.enabled || straggler_policy.speculate_on_pause {
                                     let threshold_us = if straggler_policy.enabled
-                                        && st.completed_durations_us.len()
+                                        && st.completed_durations.len()
                                             >= straggler_policy.min_completed_samples
                                     {
-                                        let med = median_u64(&st.completed_durations_us);
+                                        let med = st.completed_durations.median();
                                         let scaled = med.saturating_mul(u64::from(
                                             straggler_policy.slowdown_factor_x100.max(100),
                                         )) / 100;
@@ -870,7 +925,7 @@ impl PullCoordinator {
 
                                     let mut candidate: Option<usize> = None;
                                     for slot_idx in 0..total_chunks {
-                                        if st.results[slot_idx].is_some()
+                                        if slot_done_ref[slot_idx].load(Ordering::Relaxed)
                                             || st.speculated_slots[slot_idx]
                                         {
                                             continue;
@@ -981,16 +1036,13 @@ impl PullCoordinator {
                                     return Err(ClusterError::Cancelled);
                                 }
 
-                                // Fast exit if another peer already won this chunk via speculation!
-                                {
-                                    let st = shared.0.lock().unwrap_or_else(|e| e.into_inner());
-                                    if st.results[item.slot_idx].is_some() {
-                                        let _ = io.write_msg(&WireMessage::CancelChunk {
-                                            job_id,
-                                            chunk_id: spec.chunk_id,
-                                        });
-                                        return Ok(AttemptOutcome::Superseded);
-                                    }
+                                // Lock-free fast exit if another peer already won this chunk via speculation!
+                                if slot_done_ref[item.slot_idx].load(Ordering::Acquire) {
+                                    let _ = io.write_msg(&WireMessage::CancelChunk {
+                                        job_id,
+                                        chunk_id: spec.chunk_id,
+                                    });
+                                    return Ok(AttemptOutcome::Superseded);
                                 }
 
                                 if Instant::now() >= deadline {
@@ -1047,12 +1099,7 @@ impl PullCoordinator {
                                     }) if r_job == job_id && r_chunk == spec.chunk_id => {
                                         // If already completed by a speculative winner, treat cancel
                                         // as a benign superseded attempt rather than a job error!
-                                        let already_won = {
-                                            let st =
-                                                shared.0.lock().unwrap_or_else(|e| e.into_inner());
-                                            st.results[item.slot_idx].is_some()
-                                        };
-                                        if already_won {
+                                        if slot_done_ref[item.slot_idx].load(Ordering::Acquire) {
                                             return Ok(AttemptOutcome::Superseded);
                                         }
 
@@ -1094,8 +1141,9 @@ impl PullCoordinator {
                                             chunk_id: spec.chunk_id,
                                             payload,
                                         });
+                                        slot_done_ref[item.slot_idx].store(true, Ordering::Release);
                                         st.completed += 1;
-                                        st.completed_durations_us.push(elapsed_us);
+                                        st.completed_durations.push(elapsed_us);
                                     }
 
                                     let c = st.completed;
@@ -1273,14 +1321,59 @@ impl Drop for PullCoordinator {
     }
 }
 
-fn median_u64(samples: &[u64]) -> u64 {
-    if samples.is_empty() {
-        return 0;
+/// Exact running upper-median tracker (`sorted[len / 2]`) backed by balanced lower max-heap
+/// and upper min-heap: `O(log N)` update on chunk completion, `O(1)` zero-allocation reads
+/// during straggler polling.
+#[derive(Default)]
+struct RunningMedian {
+    lower: BinaryHeap<u64>,
+    upper: BinaryHeap<Reverse<u64>>,
+    cached_median: u64,
+}
+
+impl RunningMedian {
+    fn with_capacity(cap: usize) -> Self {
+        let half = cap.div_ceil(2);
+        Self {
+            lower: BinaryHeap::with_capacity(half),
+            upper: BinaryHeap::with_capacity(half),
+            cached_median: 0,
+        }
     }
 
-    let mut sorted = samples.to_vec();
-    sorted.sort_unstable();
-    sorted[sorted.len() / 2]
+    fn push(&mut self, value: u64) {
+        if let Some(&Reverse(upper_min)) = self.upper.peek() {
+            if value >= upper_min {
+                self.upper.push(Reverse(value));
+            } else {
+                self.lower.push(value);
+            }
+        } else {
+            self.upper.push(Reverse(value));
+        }
+
+        if self.upper.len() > self.lower.len() + 1 {
+            if let Some(Reverse(v)) = self.upper.pop() {
+                self.lower.push(v);
+            }
+        } else if self.lower.len() > self.upper.len()
+            && let Some(v) = self.lower.pop()
+        {
+            self.upper.push(Reverse(v));
+        }
+
+        self.cached_median = self.upper.peek().map_or(0, |r| r.0);
+    }
+
+    #[inline]
+    fn len(&self) -> usize {
+        self.lower.len() + self.upper.len()
+    }
+
+    #[inline]
+    fn median(&self) -> u64 {
+        self.cached_median
+    }
 }
 
 fn accept_mtls_worker(
@@ -1815,5 +1908,46 @@ fn serve_pull_worker(
     drop(chunk_tx);
     if let Ok(handle) = exec_thread {
         let _ = handle.join();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::RunningMedian;
+
+    fn reference_median(samples: &[u64]) -> u64 {
+        let mut sorted = samples.to_vec();
+        sorted.sort_unstable();
+        sorted[sorted.len() / 2]
+    }
+
+    #[test]
+    fn running_median_matches_exact_sorted_upper_median_across_sequences() {
+        let sequences: &[Vec<u64>] = &[
+            vec![10, 30, 20, 5, 25, 40, 15, 35],
+            (1..=64).collect(),
+            (1..=64).rev().collect(),
+            vec![7, 7, 7, 1, 7, 99, 7, 1, 99, 7],
+            (0..128).map(|i| ((i * 73 + 19) % 53) as u64 * 11).collect(),
+        ];
+
+        for seq in sequences {
+            let mut tracker = RunningMedian::with_capacity(seq.len());
+            assert_eq!(tracker.len(), 0);
+            assert_eq!(tracker.median(), 0);
+
+            let mut seen = Vec::with_capacity(seq.len());
+            for &val in seq {
+                seen.push(val);
+                tracker.push(val);
+                assert_eq!(tracker.len(), seen.len());
+                assert_eq!(
+                    tracker.median(),
+                    reference_median(&seen),
+                    "RunningMedian diverged after inserting {val} (len={})",
+                    seen.len()
+                );
+            }
+        }
     }
 }

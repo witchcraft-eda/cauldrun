@@ -2,14 +2,16 @@
 //! cancellation (`< 50 ms`), automatic worker-drop retry, and deterministic tree reduction.
 #![forbid(unsafe_code)]
 
-use crate::protocol::{WireMessage, deterministic_chunk_seed, read_frame, write_frame};
+use crate::protocol::{
+    WireMessage, deterministic_chunk_seed, read_frame, write_frame, write_put_blob_frame,
+};
 use crate::{
     BlobDigest, BlobStore, ChunkProgress, ChunkResult, ChunkSpec, ClusterError, JobLimits,
     WorkerCapabilities,
 };
 use cauldrun_core::{DeterministicFold, JobPriority};
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::io::ErrorKind;
+use std::io::{ErrorKind, Write};
 use std::net::{SocketAddr, TcpStream};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
@@ -17,6 +19,8 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 static NEXT_JOB_ID: AtomicU64 = AtomicU64::new(1);
+const CLIENT_PUT_BLOB_MAX_IN_FLIGHT_FRAMES: usize = 16;
+const CLIENT_PUT_BLOB_MAX_IN_FLIGHT_BYTES: usize = 4 * 1024 * 1024;
 
 /// Cooperative cancellation token broadcast out-of-band to all active remote workers.
 #[derive(Clone, Debug)]
@@ -273,36 +277,63 @@ impl WorkerConn {
             }
         };
 
-        let mut uploaded = 0u64;
-
+        let mut pending_uploads: Vec<(BlobDigest, &Arc<[u8]>)> = Vec::with_capacity(missing.len());
         for digest in missing {
             let data = blobs.get(&digest).ok_or_else(|| ClusterError::Protocol {
                 message: format!("chunk references unknown local blob {digest}"),
             })?;
+            pending_uploads.push((digest, data));
+        }
 
+        let mut in_flight: VecDeque<(BlobDigest, usize)> =
+            VecDeque::with_capacity(CLIENT_PUT_BLOB_MAX_IN_FLIGHT_FRAMES);
+        let mut in_flight_bytes = 0usize;
+        let mut next_send = 0usize;
+        let mut uploaded = 0u64;
+
+        while next_send < pending_uploads.len() || !in_flight.is_empty() {
             {
                 let mut w = self.writer.lock().unwrap_or_else(|e| e.into_inner());
-                write_frame(
-                    &mut *w,
-                    &WireMessage::PutBlob {
-                        digest,
-                        data: data.to_vec(),
-                    },
-                )?;
+                let mut sent_any = false;
+
+                while next_send < pending_uploads.len() {
+                    let (digest, data) = pending_uploads[next_send];
+                    let blob_len = data.len();
+
+                    if !in_flight.is_empty()
+                        && (in_flight.len() >= CLIENT_PUT_BLOB_MAX_IN_FLIGHT_FRAMES
+                            || in_flight_bytes.saturating_add(blob_len)
+                                > CLIENT_PUT_BLOB_MAX_IN_FLIGHT_BYTES)
+                    {
+                        break;
+                    }
+
+                    write_put_blob_frame(&mut *w, digest, data, false)?;
+                    in_flight.push_back((digest, blob_len));
+                    in_flight_bytes = in_flight_bytes.saturating_add(blob_len);
+                    next_send += 1;
+                    sent_any = true;
+                }
+
+                if sent_any {
+                    w.flush()?;
+                }
             }
 
-            {
+            if let Some((expected_digest, expected_len)) = in_flight.front().copied() {
                 let mut r = self.reader.lock().unwrap_or_else(|e| e.into_inner());
                 match read_frame(&mut *r)? {
                     WireMessage::PutBlobAck {
                         digest: ack_digest, ..
-                    } if ack_digest == digest => {
+                    } if ack_digest == expected_digest => {
+                        in_flight.pop_front();
+                        in_flight_bytes = in_flight_bytes.saturating_sub(expected_len);
                         uploaded += 1;
                     }
                     other => {
                         return Err(ClusterError::Protocol {
                             message: format!(
-                                "expected PutBlobAck for {digest} from {}, got {other:?}",
+                                "expected PutBlobAck for {expected_digest} from {}, got {other:?}",
                                 self.addr
                             ),
                         });

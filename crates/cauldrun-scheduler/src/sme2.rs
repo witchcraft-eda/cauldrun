@@ -17,9 +17,28 @@ use cauldrun_core::{
     CoprocessorThresholds, MatrixUnitGovernor, MatrixUnitLease, register_default_matrix_governor,
 };
 use std::cell::Cell;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::Duration;
+
+// Single-word packed synchronization state for `Sme2Governor`:
+//   bits  0..20 : `available` permits (up to 1,048,575)
+//   bits 20..42 : `interactive_waiters` (up to 4,194,303)
+//   bits 42..64 : `batch_waiters` (up to 4,194,303)
+// Packing all three counters into one `CachePadded<AtomicU64>` lets `release_raw` increment
+// `available` and observe waiter counts in a single atomic RMW on a single cache line.
+const AVAIL_BITS: u32 = 20;
+const AVAIL_MASK: u64 = (1u64 << AVAIL_BITS) - 1;
+const AVAIL_ONE: u64 = 1u64;
+const UI_WAIT_SHIFT: u32 = AVAIL_BITS;
+const UI_WAIT_BITS: u32 = 22;
+const UI_WAIT_MASK: u64 = ((1u64 << UI_WAIT_BITS) - 1) << UI_WAIT_SHIFT;
+const UI_WAIT_ONE: u64 = 1u64 << UI_WAIT_SHIFT;
+const BATCH_WAIT_SHIFT: u32 = UI_WAIT_SHIFT + UI_WAIT_BITS;
+const BATCH_WAIT_BITS: u32 = 22;
+const BATCH_WAIT_MASK: u64 = ((1u64 << BATCH_WAIT_BITS) - 1) << BATCH_WAIT_SHIFT;
+const BATCH_WAIT_ONE: u64 = 1u64 << BATCH_WAIT_SHIFT;
+const ANY_WAITERS_MASK: u64 = UI_WAIT_MASK | BATCH_WAIT_MASK;
 
 thread_local! {
     /// `(governor_address, nested_depth)` tracking re-entrant permit ownership on this thread.
@@ -57,9 +76,8 @@ pub struct Sme2Governor {
     max_permits: usize,
     thresholds: CoprocessorThresholds,
     arbiter: ArbiterBinding,
-    available: CachePadded<AtomicUsize>,
-    interactive_waiters: CachePadded<AtomicUsize>,
-    batch_waiters: CachePadded<AtomicUsize>,
+    /// Packed `(batch_waiters: u22 << 42) | (interactive_waiters: u22 << 20) | (available: u20)`.
+    state: CachePadded<AtomicU64>,
     wait_mu: Mutex<()>,
     interactive_cv: Condvar,
     batch_cv: Condvar,
@@ -128,14 +146,13 @@ impl Sme2Governor {
         thresholds: CoprocessorThresholds,
         arbiter: ArbiterBinding,
     ) -> Self {
-        let cap = max_permits.max(1);
+        let cap = max_permits.clamp(1, AVAIL_MASK as usize);
+
         Self {
             max_permits: cap,
             thresholds,
             arbiter,
-            available: CachePadded::new(AtomicUsize::new(cap)),
-            interactive_waiters: CachePadded::new(AtomicUsize::new(0)),
-            batch_waiters: CachePadded::new(AtomicUsize::new(0)),
+            state: CachePadded::new(AtomicU64::new(cap as u64)),
             wait_mu: Mutex::new(()),
             interactive_cv: Condvar::new(),
             batch_cv: Condvar::new(),
@@ -144,6 +161,18 @@ impl Sme2Governor {
             sme2_batched: CachePadded::new(AtomicU64::new(0)),
             sme2_waited: CachePadded::new(AtomicU64::new(0)),
         }
+    }
+
+    #[cfg(test)]
+    #[inline]
+    fn interactive_waiter_count(&self) -> usize {
+        ((self.state.load(Ordering::SeqCst) & UI_WAIT_MASK) >> UI_WAIT_SHIFT) as usize
+    }
+
+    #[cfg(test)]
+    #[inline]
+    fn batch_waiter_count(&self) -> usize {
+        ((self.state.load(Ordering::SeqCst) & BATCH_WAIT_MASK) >> BATCH_WAIT_SHIFT) as usize
     }
 
     /// Wake parked waiters on the global governor only if it has already been initialized.
@@ -158,14 +187,17 @@ impl Sme2Governor {
     #[inline]
     pub fn notify_all_waiters(&self) {
         std::sync::atomic::fence(Ordering::SeqCst);
-        let has_interactive = self.interactive_waiters.load(Ordering::SeqCst) > 0;
-        let has_batch = self.batch_waiters.load(Ordering::SeqCst) > 0;
-        if has_interactive || has_batch {
+        let cur = self.state.load(Ordering::SeqCst);
+        if (cur & ANY_WAITERS_MASK) != 0 {
+            let has_interactive = (cur & UI_WAIT_MASK) != 0;
+            let has_batch = (cur & BATCH_WAIT_MASK) != 0;
             let _g = self.wait_mu.lock();
-            if has_interactive || self.interactive_waiters.load(Ordering::SeqCst) > 0 {
+            let latest = self.state.load(Ordering::SeqCst);
+
+            if has_interactive || (latest & UI_WAIT_MASK) != 0 {
                 self.interactive_cv.notify_all();
             }
-            if has_batch || self.batch_waiters.load(Ordering::SeqCst) > 0 {
+            if has_batch || (latest & BATCH_WAIT_MASK) != 0 {
                 self.batch_cv.notify_all();
             }
         }
@@ -198,7 +230,7 @@ impl Sme2Governor {
     /// Number of currently unallocated permits.
     #[inline]
     pub fn available_permits(&self) -> usize {
-        self.available.load(Ordering::Relaxed)
+        (self.state.load(Ordering::Relaxed) & AVAIL_MASK) as usize
     }
 
     /// Non-blocking attempt to acquire an `SME2` permit using ambient [`JobPriority`].
@@ -255,7 +287,7 @@ impl Sme2Governor {
             ArbiterBinding::Global | ArbiterBinding::Local(_) => arbiter.shm_arbiter(),
         };
         let permit = self.try_acquire_with_reserved_and_shm(reserved, shm);
-        if permit.is_none() && reserved > 0 && self.available.load(Ordering::Relaxed) > 0 {
+        if permit.is_none() && reserved > 0 && self.available_permits() > 0 {
             arbiter.record_batch_sme2_reservation();
         }
         (permit, lease_cleared)
@@ -278,14 +310,16 @@ impl Sme2Governor {
             });
         }
 
-        let mut cur = self.available.load(Ordering::Acquire);
+        let mut cur = self.state.load(Ordering::Acquire);
         loop {
-            if cur <= reserved {
+            let avail = (cur & AVAIL_MASK) as usize;
+            if avail <= reserved {
                 return None;
             }
-            match self.available.compare_exchange_weak(
+
+            match self.state.compare_exchange_weak(
                 cur,
-                cur - 1,
+                cur - AVAIL_ONE,
                 Ordering::AcqRel,
                 Ordering::Relaxed,
             ) {
@@ -296,7 +330,7 @@ impl Sme2Governor {
                     }
                     cauldrun_core::trace::record_instant(
                         cauldrun_core::trace::TraceEventKind::Sme2Acquire,
-                        (cur - 1) as u32,
+                        (avail - 1) as u32,
                         0,
                     );
                     if depth == 0 {
@@ -381,9 +415,9 @@ impl Sme2Governor {
             u32::from(priority == JobPriority::Interactive),
             0,
         );
-        let (waiter_counter, cv) = match priority {
-            JobPriority::Interactive => (&self.interactive_waiters, &self.interactive_cv),
-            JobPriority::Batch => (&self.batch_waiters, &self.batch_cv),
+        let (waiter_one, cv) = match priority {
+            JobPriority::Interactive => (UI_WAIT_ONE, &self.interactive_cv),
+            JobPriority::Batch => (BATCH_WAIT_ONE, &self.batch_cv),
         };
 
         loop {
@@ -404,16 +438,22 @@ impl Sme2Governor {
 
             // Park quietly on the priority-separated turnstile until an active holder drops its
             // permit or an interactive lease expires.
-            struct WaiterGuard<'g>(&'g AtomicUsize);
+            struct WaiterGuard<'g> {
+                state: &'g AtomicU64,
+                delta: u64,
+            }
             impl Drop for WaiterGuard<'_> {
                 fn drop(&mut self) {
-                    self.0.fetch_sub(1, Ordering::SeqCst);
+                    self.state.fetch_sub(self.delta, Ordering::SeqCst);
                 }
             }
 
-            waiter_counter.fetch_add(1, Ordering::SeqCst);
+            self.state.fetch_add(waiter_one, Ordering::SeqCst);
             std::sync::atomic::fence(Ordering::SeqCst);
-            let _waiter_guard = WaiterGuard(waiter_counter);
+            let _waiter_guard = WaiterGuard {
+                state: &self.state,
+                delta: waiter_one,
+            };
             let mut guard = self
                 .wait_mu
                 .lock()
@@ -468,7 +508,7 @@ impl Sme2Governor {
     pub fn stats(&self) -> Sme2StatsSnapshot {
         Sme2StatsSnapshot {
             max_permits: self.max_permits,
-            available_permits: self.available.load(Ordering::Relaxed),
+            available_permits: self.available_permits(),
             sme2_acquired: self.sme2_acquired.load(Ordering::Relaxed),
             neon_spilled: self.neon_spilled.load(Ordering::Relaxed),
             sme2_batched: self.sme2_batched.load(Ordering::Relaxed),
@@ -513,25 +553,24 @@ impl Sme2Governor {
         if let Some(shm) = self.bound_shm_arbiter() {
             shm.sub_sme2_permits(1);
         }
-        // `fetch_add(SeqCst)` followed by `load(SeqCst)` establishes a strict SeqCst Dekker total
-        // order against the waiter's `waiter_counter.fetch_add(SeqCst); fence(SeqCst);
-        // available.load(Acquire)` without emitting a redundant second barrier on x86_64.
-        self.available.fetch_add(1, Ordering::SeqCst);
-        let has_interactive = self.interactive_waiters.load(Ordering::SeqCst) > 0;
-        let has_batch = self.batch_waiters.load(Ordering::SeqCst) > 0;
 
-        if has_interactive || has_batch {
+        // Single atomic RMW on the packed `(batch_waiters | interactive_waiters | available)` word
+        // establishes a total modification order with waiter registration on the exact same atomic,
+        // eliminating separate cache-line reads and `SeqCst` fences on the uncontended fast path.
+        let prev = self.state.fetch_add(AVAIL_ONE, Ordering::AcqRel);
+        if (prev & ANY_WAITERS_MASK) != 0 {
             // Acquire lock briefly to avoid lost wakeup between waiter's `try_acquire` and `wait`.
             // Prioritize Interactive waiters over Batch waiters, waking one waiter per permit.
             let _g = self.wait_mu.lock();
+            let cur = self.state.load(Ordering::Acquire);
 
-            if self.interactive_waiters.load(Ordering::SeqCst) > 0 {
+            if (cur & UI_WAIT_MASK) != 0 {
                 self.interactive_cv.notify_one();
-            } else if self.batch_waiters.load(Ordering::SeqCst) > 0 {
+            } else if (cur & BATCH_WAIT_MASK) != 0 {
                 let (reserved, lease_cleared) = self.current_batch_reserved_no_notify();
                 if lease_cleared {
                     self.batch_cv.notify_all();
-                } else if self.available.load(Ordering::SeqCst) > reserved {
+                } else if ((cur & AVAIL_MASK) as usize) > reserved {
                     self.batch_cv.notify_one();
                 }
             }
@@ -591,6 +630,7 @@ impl MatrixUnitGovernor for Sme2Governor {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::AtomicUsize;
     use std::sync::{Arc, Barrier};
     use std::thread;
 
@@ -822,10 +862,7 @@ mod tests {
 
             // Wait until all 5 waiters are parked on the interactive/batch condvars.
             let start = std::time::Instant::now();
-            while gov.interactive_waiters.load(Ordering::SeqCst)
-                + gov.batch_waiters.load(Ordering::SeqCst)
-                < 5
-            {
+            while gov.interactive_waiter_count() + gov.batch_waiter_count() < 5 {
                 assert!(
                     start.elapsed() < Duration::from_secs(2),
                     "waiters failed to park"
@@ -876,7 +913,7 @@ mod tests {
             }
 
             let start = std::time::Instant::now();
-            while gov.batch_waiters.load(Ordering::SeqCst) < 2 {
+            while gov.batch_waiter_count() < 2 {
                 assert!(start.elapsed() < Duration::from_secs(2));
                 thread::yield_now();
             }
@@ -889,7 +926,7 @@ mod tests {
                 ord.lock().unwrap().push("interactive");
             });
 
-            while gov.interactive_waiters.load(Ordering::SeqCst) < 1 {
+            while gov.interactive_waiter_count() < 1 {
                 assert!(start.elapsed() < Duration::from_secs(2));
                 thread::yield_now();
             }
@@ -967,5 +1004,19 @@ mod tests {
 
         drop(p1);
         assert_eq!(shm.active_sme2_permits(), 0);
+    }
+
+    #[test]
+    fn packed_u64_state_tracks_permits_and_waiters_on_single_cache_line() {
+        let gov = Sme2Governor::with_limit(4);
+        assert_eq!(std::mem::size_of_val(&gov.state), 128);
+        assert_eq!(gov.available_permits(), 4);
+        assert_eq!(gov.interactive_waiter_count(), 0);
+        assert_eq!(gov.batch_waiter_count(), 0);
+
+        let p = gov.try_acquire().expect("permit");
+        assert_eq!(gov.available_permits(), 3);
+        drop(p);
+        assert_eq!(gov.available_permits(), 4);
     }
 }

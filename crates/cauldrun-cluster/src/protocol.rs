@@ -623,6 +623,50 @@ pub(crate) fn write_frame<W: Write>(w: &mut W, msg: &WireMessage) -> Result<(), 
     Ok(())
 }
 
+/// Zero-copy borrowed framing for `WireMessage::PutBlob`, avoiding `data.to_vec()` and intermediate
+/// encoding buffers while producing bit-identical wire bytes to `write_frame`.
+pub(crate) fn write_put_blob_frame<W: Write>(
+    w: &mut W,
+    digest: BlobDigest,
+    data: &[u8],
+    flush: bool,
+) -> Result<(), ClusterError> {
+    let data_len = u32::try_from(data.len()).map_err(|_| ClusterError::Protocol {
+        message: "PutBlob payload length exceeds u32".into(),
+    })?;
+    let payload_len = 1usize
+        .checked_add(32)
+        .and_then(|n| n.checked_add(4))
+        .and_then(|n| n.checked_add(data.len()))
+        .ok_or_else(|| ClusterError::Protocol {
+            message: "PutBlob wire frame length overflow".into(),
+        })?;
+
+    if payload_len > MAX_FRAME_BYTES {
+        return Err(ClusterError::Protocol {
+            message: format!("encoded frame {payload_len} exceeds MAX_FRAME_BYTES"),
+        });
+    }
+
+    let frame_len = u32::try_from(payload_len).map_err(|_| ClusterError::Protocol {
+        message: "wire frame length exceeds u32".into(),
+    })?;
+
+    let mut header = [0u8; 41];
+    header[0..4].copy_from_slice(&frame_len.to_le_bytes());
+    header[4] = TAG_PUT_BLOB;
+    header[5..37].copy_from_slice(digest.as_bytes());
+    header[37..41].copy_from_slice(&data_len.to_le_bytes());
+
+    w.write_all(&header)?;
+    w.write_all(data)?;
+    if flush {
+        w.flush()?;
+    }
+
+    Ok(())
+}
+
 pub(crate) fn read_frame<R: Read>(r: &mut R) -> Result<WireMessage, ClusterError> {
     let mut len_buf = [0u8; 4];
     r.read_exact(&mut len_buf)?;
@@ -956,6 +1000,37 @@ mod tests {
         assert_ne!(
             deterministic_chunk_seed(12345, 7),
             deterministic_chunk_seed(54321, 7)
+        );
+    }
+
+    #[test]
+    fn write_put_blob_frame_matches_owned_wire_message_bit_for_bit() {
+        let payload = b"zero-copy-borrowed-put-blob-payload-0123456789abcdef";
+        let digest = BlobDigest::compute(payload);
+
+        let mut owned_wire = Vec::new();
+        write_frame(
+            &mut owned_wire,
+            &WireMessage::PutBlob {
+                digest,
+                data: payload.to_vec(),
+            },
+        )
+        .expect("write owned frame");
+
+        let mut borrowed_wire = Vec::new();
+        write_put_blob_frame(&mut borrowed_wire, digest, payload, true)
+            .expect("write borrowed frame");
+
+        assert_eq!(borrowed_wire, owned_wire);
+
+        let decoded = read_frame(&mut borrowed_wire.as_slice()).expect("decode borrowed frame");
+        assert_eq!(
+            decoded,
+            WireMessage::PutBlob {
+                digest,
+                data: payload.to_vec(),
+            }
         );
     }
 }

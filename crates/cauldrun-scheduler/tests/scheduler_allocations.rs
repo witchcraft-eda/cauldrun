@@ -1,11 +1,12 @@
 //! Verify zero heap allocations inside steady-state `WorkScheduler::par_for_each_indexed`
 //! with persistent per-worker 128-byte-aligned `MemStack` arenas.
 use cauldrun_scheduler::{
-    HardwareArbiter, HardwareTopology, JobPriority, LANE_ALIGN, LocalityPolicy, PerfLevel,
-    PerfTierKind, SchedulerPolicy, Sme2Governor, StackReq, WorkScheduler,
+    CancelToken, HardwareArbiter, HardwareTopology, JobPriority, LANE_ALIGN, LocalityPolicy,
+    PerfLevel, PerfTierKind, SchedulerPolicy, Sme2Governor, StackReq, WorkScheduler,
     default_os_gpu_yield_probe,
 };
 use std::alloc::{GlobalAlloc, Layout, System};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst};
 
 struct Counter;
@@ -88,6 +89,8 @@ fn work_scheduler_steady_state_par_for_each_is_zero_allocation() {
         .unwrap();
     drop(_warm_gp);
 
+    let cancel_flag = Arc::new(AtomicBool::new(false));
+    let cancel_token = CancelToken::flag(Arc::clone(&cancel_flag));
     let total = AtomicUsize::new(0);
     ALLOCATIONS.store(0, SeqCst);
     TRACK.store(true, SeqCst);
@@ -109,6 +112,7 @@ fn work_scheduler_steady_state_par_for_each_is_zero_allocation() {
         let mut scratch_items = [0usize; 16];
         scheduler
             .interactive()
+            .cancel(cancel_token.clone())
             .try_for_each_mut(&mut scratch_items, |slot, _| -> Result<(), ()> {
                 *slot = 1;
                 Ok(())

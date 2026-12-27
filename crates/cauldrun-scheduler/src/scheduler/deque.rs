@@ -99,12 +99,17 @@ const fn unpack_range(packed: u64) -> (u32, u32) {
     (packed as u32, (packed >> 32) as u32)
 }
 
-struct SplitGuard<'a>(&'a AtomicUsize);
+struct SplitReserveGuard<'a> {
+    active_nonempty_lanes: &'a AtomicUsize,
+    exhausted: &'a AtomicBool,
+}
 
-impl Drop for SplitGuard<'_> {
+impl Drop for SplitReserveGuard<'_> {
     #[inline]
     fn drop(&mut self) {
-        self.0.fetch_sub(1, Ordering::Release);
+        if self.active_nonempty_lanes.fetch_sub(1, Ordering::AcqRel) == 1 {
+            self.exhausted.store(true, Ordering::Release);
+        }
     }
 }
 
@@ -120,35 +125,35 @@ pub(super) struct JobSlot {
     pub(super) next_item: CachePadded<AtomicUsize>,
     /// Dynamic upper bound for [`super::Scope`] tasks published incrementally while active.
     pub(super) published_items: CachePadded<AtomicUsize>,
+    /// Count of non-empty `lane_ranges` plus in-flight half-range split deposits, enabling `O(1)`
+    /// exhaustion confirmation without per-worker `SeqCst` fences or `O(P)` empty scans.
+    pub(super) active_nonempty_lanes: CachePadded<AtomicUsize>,
+    /// Set to `true` once `active_nonempty_lanes` reaches `0` (or fallback cursor completes).
+    pub(super) exhausted: CachePadded<AtomicBool>,
+    /// Set to `true` when any worker panics or cancellation triggers.
+    pub(super) stop: CachePadded<AtomicBool>,
+    /// Fast-path flag indicating the driver thread is registering or parked on `driver_waiter`.
+    driver_waiting: CachePadded<AtomicBool>,
+    /// Read-only payload written before `state = SLOT_ACTIVE` (`Release`) and isolated on its own
+    /// cache line from mutable flags above and cold panic/waiter state below.
+    pub(super) payload: CachePadded<UnsafeCell<JobPayload>>,
     /// Per-fast-lane packed work-stealing ranges `((end: u32) << 32) | (cur: u32)`.
     /// Eliminates shared-counter contention across cores/sockets and preserves deterministic
     /// home-range L2/L3/NUMA affinity across repeated solver iterations.
     lane_ranges: Box<[CachePadded<AtomicU64>]>,
+    /// Per-lane cache-padded busy flags for executor callbacks claiming an exclusive logical
+    /// scratch lane for the duration of an in-slot drain.
+    scratch_lanes: Box<[CachePadded<AtomicBool>]>,
     /// True when this job uses `lane_ranges` (`n <= u32::MAX`), false for `next_item` fallback.
     pub(super) use_range_deques: AtomicBool,
-    /// Number of workers currently publishing a stolen half-range into their own `lane_ranges`.
-    splitting: CachePadded<AtomicUsize>,
-    /// Set to `true` once every lane range is confirmed empty with `splitting == 0`.
-    pub(super) exhausted: AtomicBool,
-    /// Set to `true` when any worker panics or cancellation triggers.
-    pub(super) stop: AtomicBool,
-    /// Set to `true` only when a worker captures a panic in `panic_payload` (avoids locking on hot path).
-    pub(super) has_panic: AtomicBool,
-    /// Set to `true` if cancellation caused unstarted items to be skipped.
-    pub(super) was_cancelled: AtomicBool,
     /// Set to `true` when `ThroughputPool` E-cores are permitted to steal from this slot.
     pub(super) allow_ecores: AtomicBool,
-    /// Payload fields written before `state = SLOT_ACTIVE` (`Release`) and read only while
-    /// holding an `in_flight` reference acquired atomically during `SLOT_ACTIVE`.
-    pub(super) payload: UnsafeCell<JobPayload>,
-    /// For executor callbacks, claim a logical scratch lane for the duration
-    /// of each drain. Physical worker IDs can exceed a partition's budget and
-    /// several cooperating drivers can all have ID zero.
-    scratch_lanes: Box<[AtomicBool]>,
+    /// Set to `true` only when a worker captures a panic in `panic_payload` (cold cache line).
+    pub(super) has_panic: CachePadded<AtomicBool>,
+    /// Set to `true` if cancellation caused unstarted items to be skipped.
+    pub(super) was_cancelled: AtomicBool,
     /// First panic payload captured from any worker.
     pub(super) panic_payload: Mutex<Option<Box<dyn Any + Send>>>,
-    /// Fast-path flag indicating the driver thread is registering or parked on `driver_waiter`.
-    driver_waiting: AtomicBool,
     /// Driver thread parked waiting for `in_flight` to reach `0`.
     driver_waiter: Mutex<Option<Thread>>,
 }
@@ -161,6 +166,10 @@ pub(super) struct JobPayload {
     pub(super) grain: usize,
     pub(super) max_lanes: usize,
     pub(super) use_scratch_lanes: bool,
+    /// When `true`, worker drains abort the slot on `cancel.is_cancelled()` and report `Cancelled`.
+    /// When `false`, `cancel` is still installed once per worker drain into `TaskContext` and
+    /// ambient TLS while letting fallible closures handle cancellation deterministically.
+    pub(super) stop_on_cancel: bool,
     /// Per-chunk nested lane budget propagated to inner dispatches (`1` when outer saturates pool,
     /// `active_outer_lanes / num_chunks` when outer is coarser than the pool).
     pub(super) child_lane_budget: usize,
@@ -235,17 +244,11 @@ impl JobSlot {
             control: CachePadded::new(AtomicU64::new(SLOT_FREE)),
             next_item: CachePadded::new(AtomicUsize::new(0)),
             published_items: CachePadded::new(AtomicUsize::new(0)),
-            lane_ranges: (0..range_count)
-                .map(|_| CachePadded::new(AtomicU64::new(pack_range(0, 0))))
-                .collect(),
-            use_range_deques: AtomicBool::new(true),
-            splitting: CachePadded::new(AtomicUsize::new(0)),
-            exhausted: AtomicBool::new(false),
-            stop: AtomicBool::new(false),
-            has_panic: AtomicBool::new(false),
-            was_cancelled: AtomicBool::new(false),
-            allow_ecores: AtomicBool::new(false),
-            payload: UnsafeCell::new(JobPayload {
+            active_nonempty_lanes: CachePadded::new(AtomicUsize::new(0)),
+            exhausted: CachePadded::new(AtomicBool::new(false)),
+            stop: CachePadded::new(AtomicBool::new(false)),
+            driver_waiting: CachePadded::new(AtomicBool::new(false)),
+            payload: CachePadded::new(UnsafeCell::new(JobPayload {
                 func: None,
                 arg: std::ptr::null(),
                 total_items: 0,
@@ -253,6 +256,7 @@ impl JobSlot {
                 grain: 1,
                 max_lanes: usize::MAX,
                 use_scratch_lanes: false,
+                stop_on_cancel: true,
                 child_lane_budget: 1,
                 allowed_domain: None,
                 allowed_numa: None,
@@ -260,10 +264,18 @@ impl JobSlot {
                 scratch_req: StackReq::EMPTY,
                 priority: JobPriority::Batch,
                 cancel: CancelToken::None,
-            }),
-            scratch_lanes: (0..total_lanes).map(|_| AtomicBool::new(false)).collect(),
+            })),
+            lane_ranges: (0..range_count)
+                .map(|_| CachePadded::new(AtomicU64::new(pack_range(0, 0))))
+                .collect(),
+            scratch_lanes: (0..total_lanes)
+                .map(|_| CachePadded::new(AtomicBool::new(false)))
+                .collect(),
+            use_range_deques: AtomicBool::new(true),
+            allow_ecores: AtomicBool::new(false),
+            has_panic: CachePadded::new(AtomicBool::new(false)),
+            was_cancelled: AtomicBool::new(false),
             panic_payload: Mutex::new(None),
-            driver_waiting: AtomicBool::new(false),
             driver_waiter,
         }
     }
@@ -392,52 +404,15 @@ impl JobSlot {
         )
     }
 
-    #[inline]
-    fn all_ranges_empty(
-        &self,
-        core: &SchedulerCore,
-        allowed_domain: Option<usize>,
-        allowed_numa: Option<usize>,
-    ) -> bool {
-        if allowed_domain.is_none() && allowed_numa.is_none() {
-            for range in &self.lane_ranges[..] {
-                let (cur, end) = unpack_range(range.load(Ordering::Acquire));
-                if cur < end {
-                    return false;
-                }
-            }
-            return true;
-        }
-
-        let range_len = self.lane_ranges.len();
-        for (dom_idx, dom) in core.fast_domains.iter().enumerate() {
-            if let Some(req_dom) = allowed_domain
-                && dom_idx != req_dom
-            {
-                continue;
-            }
-            if let Some(req_numa) = allowed_numa
-                && dom.numa_node != req_numa
-            {
-                continue;
-            }
-
-            let end_lane = dom.lane_end.min(range_len);
-            for range in &self.lane_ranges[dom.lane_start..end_lane] {
-                let (cur, end) = unpack_range(range.load(Ordering::Acquire));
-                if cur < end {
-                    return false;
-                }
-            }
-        }
-
-        true
-    }
-
     /// Fast-path L1-local pop from this lane's private `lane_ranges[lane_id]` without touching
     /// any peer cache line or entering the cold work-stealing loop.
     #[inline(always)]
-    fn try_pop_home_range(home: &AtomicU64, grain_u32: u32) -> Option<(usize, usize)> {
+    fn try_pop_home_range(
+        home: &AtomicU64,
+        grain_u32: u32,
+        active_nonempty_lanes: &AtomicUsize,
+        exhausted: &AtomicBool,
+    ) -> Option<(usize, usize)> {
         let mut packed = home.load(Ordering::Relaxed);
         loop {
             let (cur, end) = unpack_range(packed);
@@ -452,14 +427,21 @@ impl JobSlot {
                 Ordering::AcqRel,
                 Ordering::Relaxed,
             ) {
-                Ok(_) => return Some((cur as usize, take_end as usize)),
+                Ok(_) => {
+                    if take_end >= end && active_nonempty_lanes.fetch_sub(1, Ordering::AcqRel) == 1
+                    {
+                        exhausted.store(true, Ordering::Release);
+                    }
+                    return Some((cur as usize, take_end as usize));
+                }
                 Err(actual) => packed = actual,
             }
         }
     }
 
     /// Claim the next `[start, end)` chunk from `self.lane_ranges` using L1-local home-range pops
-    /// first, then locality-ordered half-range stealing (same cache domain -> same NUMA -> remote).
+    /// first, then locality-ordered half-range stealing with `O(1)` exhaustion via
+    /// `active_nonempty_lanes`.
     #[inline]
     fn claim_range_chunk(
         &self,
@@ -475,17 +457,29 @@ impl JobSlot {
         if can_claim_tail
             && mode.lane_id < range_len
             && (mode.is_driver || mode.lane_id > 0)
-            && let Some(chunk) =
-                Self::try_pop_home_range(&self.lane_ranges[mode.lane_id], grain_u32)
+            && let Some(chunk) = Self::try_pop_home_range(
+                &self.lane_ranges[mode.lane_id],
+                grain_u32,
+                &self.active_nonempty_lanes,
+                &self.exhausted,
+            )
         {
             return Some(chunk);
+        }
+
+        if self.active_nonempty_lanes.load(Ordering::Acquire) == 0 {
+            if can_claim_tail {
+                self.exhausted.store(true, Ordering::Release);
+            }
+            return None;
         }
 
         self.claim_range_steal(core, mode, shape)
     }
 
-    /// Cold work-stealing path (locality-ordered half-range stealing + E-core cutoff + Dekker
-    /// exhaustion confirmation), kept out-of-line so the L1-local home-range pop stays inline.
+    /// Cold work-stealing path (locality-ordered half-range stealing + E-core cutoff + `O(1)`
+    /// `active_nonempty_lanes` exhaustion confirmation), kept out-of-line so the L1-local
+    /// home-range pop stays inline.
     #[cold]
     #[inline(never)]
     fn claim_range_steal(
@@ -510,6 +504,13 @@ impl JobSlot {
         let can_claim_tail = is_fast_core || is_driver;
         let grain_u32 = (grain as u32).max(1);
         let range_len = self.lane_ranges.len();
+
+        if self.active_nonempty_lanes.load(Ordering::Acquire) == 0 {
+            if can_claim_tail {
+                self.exhausted.store(true, Ordering::Release);
+            }
+            return None;
+        }
 
         // 1. E-core worker path: steal at most 1 chunk strictly below `total - ecore_tail_reserve`.
         if !can_claim_tail {
@@ -540,6 +541,11 @@ impl JobSlot {
                         )
                         .is_ok()
                     {
+                        if take_end >= end
+                            && self.active_nonempty_lanes.fetch_sub(1, Ordering::AcqRel) == 1
+                        {
+                            self.exhausted.store(true, Ordering::Release);
+                        }
                         return Some((cur as usize, take_end as usize));
                     }
                 }
@@ -603,9 +609,13 @@ impl JobSlot {
 
                             if mid > cur && mid < end {
                                 let take_end = mid.saturating_add(grain_u32).min(end);
-                                let _split_guard = if take_end < end {
-                                    self.splitting.fetch_add(1, Ordering::AcqRel);
-                                    Some(SplitGuard(&self.splitting))
+                                let deposits = take_end < end;
+                                let mut reserve_guard = if deposits {
+                                    self.active_nonempty_lanes.fetch_add(1, Ordering::AcqRel);
+                                    Some(SplitReserveGuard {
+                                        active_nonempty_lanes: &self.active_nonempty_lanes,
+                                        exhausted: &self.exhausted,
+                                    })
                                 } else {
                                     None
                                 };
@@ -619,9 +629,12 @@ impl JobSlot {
                                     )
                                     .is_ok()
                                 {
-                                    if take_end < end {
+                                    if deposits {
                                         self.lane_ranges[lane_id]
                                             .store(pack_range(take_end, end), Ordering::Release);
+                                        if let Some(guard) = reserve_guard.take() {
+                                            std::mem::forget(guard);
+                                        }
                                     }
                                     cauldrun_core::trace::record_instant(
                                         cauldrun_core::trace::TraceEventKind::WorkSteal,
@@ -644,6 +657,11 @@ impl JobSlot {
                             )
                             .is_ok()
                         {
+                            if take_end >= end
+                                && self.active_nonempty_lanes.fetch_sub(1, Ordering::AcqRel) == 1
+                            {
+                                self.exhausted.store(true, Ordering::Release);
+                            }
                             cauldrun_core::trace::record_instant(
                                 cauldrun_core::trace::TraceEventKind::WorkSteal,
                                 lane_id as u32,
@@ -655,22 +673,18 @@ impl JobSlot {
                 }
             }
 
-            // Confirm exhaustion only when no peer is mid-split-publish.
-            if self.splitting.load(Ordering::Acquire) == 0 {
-                std::sync::atomic::fence(Ordering::SeqCst);
-                if self.all_ranges_empty(core, allowed_domain, allowed_numa)
-                    && self.splitting.load(Ordering::Acquire) == 0
-                {
-                    self.exhausted.store(true, Ordering::Release);
-                    return None;
-                }
-            } else {
-                std::hint::spin_loop();
+            // O(1) exhaustion confirmation: `active_nonempty_lanes` includes both every non-empty
+            // lane range and every in-flight half-range split deposit.
+            if self.active_nonempty_lanes.load(Ordering::Acquire) == 0 {
+                self.exhausted.store(true, Ordering::Release);
+                return None;
             }
 
             if self.stop.load(Ordering::Acquire) {
                 return None;
             }
+
+            std::hint::spin_loop();
         }
     }
 
@@ -818,6 +832,7 @@ impl JobSlot {
         let scratch_req = payload.scratch_req;
         let priority = payload.priority;
         let cancel = &payload.cancel;
+        let stop_on_cancel = payload.stop_on_cancel;
         let ecore_tail_reserve = payload.ecore_tail_reserve;
         let use_ranges = self.use_range_deques.load(Ordering::Acquire);
 
@@ -825,21 +840,32 @@ impl JobSlot {
             return (false, 0);
         }
 
-        if cancel.is_cancelled() {
+        if stop_on_cancel && cancel.is_cancelled() {
             self.was_cancelled.store(true, Ordering::Release);
             self.stop.store(true, Ordering::Release);
             return (false, 0);
         }
 
-        // For Executor callbacks, claim an exclusive logical scratch lane once for the entire
-        // in-slot drain, releasing it automatically when `in_flight` drops (even on unwind).
+        // For Executor callbacks, claim an exclusive cache-padded logical scratch lane once for
+        // the entire in-slot drain, starting at `lane_id % limit` to hit our own private line.
         if payload.use_scratch_lanes {
-            let Some(idx) = self.scratch_lanes[..payload.max_lanes]
-                .iter()
-                .position(|busy| {
-                    !busy.load(Ordering::Relaxed) && !busy.swap(true, Ordering::Acquire)
-                })
-            else {
+            let limit = payload.max_lanes.min(self.scratch_lanes.len());
+            if limit == 0 {
+                return (false, 0);
+            }
+
+            let start_idx = lane_id % limit;
+            let mut claimed = None;
+            for step in 0..limit {
+                let idx = (start_idx + step) % limit;
+                let busy = &self.scratch_lanes[idx];
+                if !busy.load(Ordering::Relaxed) && !busy.swap(true, Ordering::Acquire) {
+                    claimed = Some(idx);
+                    break;
+                }
+            }
+
+            let Some(idx) = claimed else {
                 return (false, 0);
             };
             in_flight.scratch_lane = Some(idx);
@@ -871,8 +897,17 @@ impl JobSlot {
         };
         let claim_next = || {
             if let Some(home) = fast_home {
-                if let Some(chunk) = Self::try_pop_home_range(home, grain_u32) {
+                if let Some(chunk) = Self::try_pop_home_range(
+                    home,
+                    grain_u32,
+                    &self.active_nonempty_lanes,
+                    &self.exhausted,
+                ) {
                     return Some(chunk);
+                }
+                if self.active_nonempty_lanes.load(Ordering::Acquire) == 0 {
+                    self.exhausted.store(true, Ordering::Release);
+                    return None;
                 }
                 return self.claim_range_steal(core, mode, shape);
             }
@@ -923,7 +958,7 @@ impl JobSlot {
                         break;
                     }
 
-                    if cancel.is_cancelled() {
+                    if stop_on_cancel && cancel.is_cancelled() {
                         self.was_cancelled.store(true, Ordering::Release);
                         self.stop.store(true, Ordering::Release);
                         break;
@@ -1057,16 +1092,17 @@ impl Drop for SlotGuard<'_> {
     }
 }
 
-fn run_inline_serial_core<F>(
+fn run_inline_serial_range_core<F>(
     core: &SchedulerCore,
     n: usize,
     opts: &DispatchOptions,
     use_caller_stack: bool,
     record_autotune: bool,
+    stop_on_cancel: bool,
     f: &F,
 ) -> Result<(), Cancelled>
 where
-    F: Fn(usize, &mut TaskContext<'_>) + Sync,
+    F: Fn(usize, usize, &mut TaskContext<'_>) + Sync,
 {
     let mut cancelled = false;
     let mut work_ns = 0u64;
@@ -1076,31 +1112,32 @@ where
         } else {
             core.policy.worker_arena_bytes
         };
+
     let _ambient = AmbientContextGuard::install(opts.priority, opts.cancel.clone());
     with_driver_arena(min_bytes, opts.scratch_req, |arena| {
         let t0 = record_autotune.then(Instant::now);
 
-        for i in 0..n {
-            if opts.cancel.is_cancelled() {
-                cancelled = true;
-                break;
-            }
-            let mut ctx = TaskContext {
-                stack: MemStack::new(arena),
-                lane_id: 0,
-                is_fast_core: true,
-                cancel: &opts.cancel,
-            };
-            f(i, &mut ctx);
-            core.stats.fast_tasks.fetch_add(1, Ordering::Relaxed);
+        if stop_on_cancel && opts.cancel.is_cancelled() {
+            cancelled = true;
+            return;
         }
 
-        if let Some(start) = t0
-            && !cancelled
-        {
+        let mut ctx = TaskContext {
+            stack: MemStack::new(arena),
+            lane_id: 0,
+            is_fast_core: true,
+            cancel: &opts.cancel,
+        };
+        f(0, n, &mut ctx);
+        core.stats.fast_tasks.fetch_add(n as u64, Ordering::Relaxed);
+
+        if stop_on_cancel && opts.cancel.is_cancelled() {
+            cancelled = true;
+        } else if let Some(start) = t0 {
             work_ns = start.elapsed().as_nanos().min(u64::MAX as u128) as u64;
         }
     });
+
     if cancelled {
         core.stats.cancelled_jobs.fetch_add(1, Ordering::Relaxed);
         Err(Cancelled)
@@ -1116,25 +1153,57 @@ pub(super) fn par_for_each_core<F>(
     core: &Arc<SchedulerCore>,
     scheduler_opt: Option<&WorkScheduler>,
     n: usize,
-    mut opts: DispatchOptions,
+    opts: DispatchOptions,
     allow_budgeted_nesting: bool,
     f: F,
 ) -> Result<(), Cancelled>
 where
     F: Fn(usize, &mut TaskContext<'_>) + Sync,
 {
+    par_for_each_range_core(
+        core,
+        scheduler_opt,
+        n,
+        opts,
+        allow_budgeted_nesting,
+        true,
+        |start, end, ctx| {
+            for i in start..end {
+                if ctx.is_cancelled() {
+                    break;
+                }
+                f(i, ctx);
+            }
+        },
+    )
+}
+
+pub(super) fn par_for_each_range_core<F>(
+    core: &Arc<SchedulerCore>,
+    scheduler_opt: Option<&WorkScheduler>,
+    n: usize,
+    mut opts: DispatchOptions,
+    allow_budgeted_nesting: bool,
+    stop_on_cancel: bool,
+    f: F,
+) -> Result<(), Cancelled>
+where
+    F: Fn(usize, usize, &mut TaskContext<'_>) + Sync,
+{
     let record_autotune = take_active_autotune_flag();
 
     if n == 0 {
         return Ok(());
     }
+
     if matches!(opts.cancel, CancelToken::None) {
         let ambient = current_ambient_cancel();
         if !matches!(ambient, CancelToken::None) {
             opts.cancel = ambient;
         }
     }
-    if opts.cancel.is_cancelled() {
+
+    if stop_on_cancel && opts.cancel.is_cancelled() {
         core.stats.cancelled_jobs.fetch_add(1, Ordering::Relaxed);
         return Err(Cancelled);
     }
@@ -1151,23 +1220,15 @@ where
     let fast_lanes = core.fast_lanes();
     let eff_bg = core.eff_bg();
     let arbiter = core.arbiter();
-    let arbiter_leased_batch =
-        opts.priority == JobPriority::Batch && arbiter.is_interactive_lease_active();
-    let reserved_super = if arbiter_leased_batch {
-        arbiter.reserved_super_lanes_for(&core.policy)
-    } else {
-        0
-    };
-    let fast_limit_for_job = if arbiter_leased_batch {
-        arbiter.batch_fast_lane_cap_for(&core.policy)
-    } else {
-        fast_lanes
-    };
+    let batch_limits =
+        (opts.priority == JobPriority::Batch).then(|| arbiter.batch_dispatch_limits(&core.policy));
+    let arbiter_leased_batch = batch_limits.is_some_and(|l| l.lease_active);
+    let reserved_super = batch_limits.map_or(0, |l| l.reserved_super_lanes);
+    let fast_limit_for_job = batch_limits.map_or(fast_lanes, |l| l.fast_lane_cap.min(fast_lanes));
 
     let mut max_lanes = opts.max_lanes.unwrap_or(usize::MAX);
-    if arbiter_leased_batch
-        && let Some(cap) =
-            arbiter.effective_lane_cap_for(&core.policy, opts.priority, opts.fast_cores_only)
+    if let Some(limits) = batch_limits
+        && let Some(cap) = limits.effective_lane_cap(opts.fast_cores_only)
     {
         max_lanes = max_lanes.min(cap);
         arbiter.record_batch_lane_cap();
@@ -1178,6 +1239,7 @@ where
     if is_in_parallel_scope() && !allow_budgeted_nesting {
         max_lanes = max_lanes.min(current_fission_budget().max(1));
     }
+
     let (driver_lane_id, driver_is_fast) = current_thread_lane_for(core);
     let caller_domain = core.lane_domain_id(driver_lane_id);
 
@@ -1203,11 +1265,27 @@ where
     let num_chunks = n.div_ceil(grain);
 
     if max_lanes <= 1 || num_chunks <= 1 || core.fast_wakers.is_empty() {
-        return run_inline_serial_core(core, n, &opts, allow_budgeted_nesting, record_autotune, &f);
+        return run_inline_serial_range_core(
+            core,
+            n,
+            &opts,
+            allow_budgeted_nesting,
+            record_autotune,
+            stop_on_cancel,
+            &f,
+        );
     }
 
     let Some(slot_idx) = core.acquire_slot(opts.priority) else {
-        return run_inline_serial_core(core, n, &opts, allow_budgeted_nesting, record_autotune, &f);
+        return run_inline_serial_range_core(
+            core,
+            n,
+            &opts,
+            allow_budgeted_nesting,
+            record_autotune,
+            stop_on_cancel,
+            &f,
+        );
     };
 
     let mut use_ecores = opts.priority == JobPriority::Batch
@@ -1230,7 +1308,7 @@ where
     };
     let slot = &slots[slot_idx];
 
-    unsafe fn trampoline<F: Fn(usize, &mut TaskContext<'_>) + Sync>(
+    unsafe fn range_trampoline<F: Fn(usize, usize, &mut TaskContext<'_>) + Sync>(
         arg: *const (),
         start: usize,
         end: usize,
@@ -1238,18 +1316,13 @@ where
     ) {
         // SAFETY: `arg` points to caller's `&F` which stays live until `in_flight == 0`.
         let f = unsafe { &*arg.cast::<F>() };
-        for i in start..end {
-            if ctx.is_cancelled() {
-                break;
-            }
-            f(i, ctx);
-        }
+        f(start, end, ctx);
     }
 
     let use_range_deques = n <= u32::MAX as usize;
     slot.use_range_deques
         .store(use_range_deques, Ordering::Relaxed);
-    slot.splitting.store(0, Ordering::Relaxed);
+    slot.active_nonempty_lanes.store(0, Ordering::Relaxed);
     slot.next_item.store(0, Ordering::Relaxed);
     slot.exhausted.store(false, Ordering::Relaxed);
     slot.stop.store(false, Ordering::Relaxed);
@@ -1333,17 +1406,21 @@ where
         // Pass 2 (zero allocations): assign deterministic contiguous home ranges across eligible
         // lanes starting in `caller_domain` (preserving L2/L3/NUMA affinity across barriers).
         let mut pos = 0usize;
-        let assign = |lane: usize, pos: &mut usize| {
+        let mut initial_nonempty = 0usize;
+        let assign = |lane: usize, pos: &mut usize, nonempty: &mut usize| {
             let chunk_lo = boundary(*pos, num_chunks, eligible_count);
             let chunk_hi = boundary(*pos + 1, num_chunks, eligible_count);
             let item_lo = (chunk_lo * grain).min(n) as u32;
             let item_hi = (chunk_hi * grain).min(n) as u32;
             slot.lane_ranges[lane].store(pack_range(item_lo, item_hi), Ordering::Relaxed);
+            if item_lo < item_hi {
+                *nonempty += 1;
+            }
             *pos += 1;
         };
 
         if driver_is_fast && driver_lane_id < range_len {
-            assign(driver_lane_id, &mut pos);
+            assign(driver_lane_id, &mut pos, &mut initial_nonempty);
         }
         for &dom_idx in &core.fast_domains[caller_domain].victim_domains[..] {
             if pos >= eligible_count {
@@ -1364,12 +1441,15 @@ where
                 if arbiter_leased_batch && lane > 0 && lane <= reserved_super {
                     continue;
                 }
-                assign(lane, &mut pos);
+                assign(lane, &mut pos, &mut initial_nonempty);
             }
         }
         if pos == 0 {
             slot.lane_ranges[0].store(pack_range(0, n as u32), Ordering::Relaxed);
+            initial_nonempty = 1;
         }
+        slot.active_nonempty_lanes
+            .store(initial_nonempty, Ordering::Relaxed);
     }
 
     if slot.has_panic.swap(false, Ordering::AcqRel) {
@@ -1396,13 +1476,14 @@ where
     // SAFETY: slot state is `SLOT_RESERVED` with `in_flight == 0`, so we have exclusive access.
     unsafe {
         *slot.payload.get() = JobPayload {
-            func: Some(trampoline::<F>),
+            func: Some(range_trampoline::<F>),
             arg: (&f as *const F).cast(),
             total_items: n,
             dynamic_tasks: false,
             grain,
             max_lanes,
             use_scratch_lanes: allow_budgeted_nesting,
+            stop_on_cancel,
             child_lane_budget,
             allowed_domain,
             allowed_numa,
@@ -1487,7 +1568,7 @@ where
         let mut drive_spins = 0u32;
 
         loop {
-            if opts.cancel.is_cancelled() {
+            if stop_on_cancel && opts.cancel.is_cancelled() {
                 slot.was_cancelled.store(true, Ordering::Release);
                 slot.stop.store(true, Ordering::Release);
                 break;
@@ -1529,7 +1610,7 @@ where
                 break;
             }
 
-            if opts.cancel.is_cancelled() {
+            if stop_on_cancel && opts.cancel.is_cancelled() {
                 slot.was_cancelled.store(true, Ordering::Release);
                 slot.stop.store(true, Ordering::Release);
                 break;
@@ -1582,7 +1663,7 @@ where
 
     let (slot_cancelled, panic_err) = guard.release_and_collect();
     drop(guard);
-    let cancelled = slot_cancelled || opts.cancel.is_cancelled();
+    let cancelled = stop_on_cancel && (slot_cancelled || opts.cancel.is_cancelled());
 
     if let Some(payload) = panic_err {
         resume_unwind(payload);
@@ -2299,5 +2380,72 @@ mod tests {
             "LocalDomain must strictly reject warm remote-domain workers, saw lane {}",
             max_local_after_warm.load(Ordering::Acquire)
         );
+    }
+
+    #[test]
+    fn job_slot_cache_line_separation_and_o1_exhaustion_invariants() {
+        use super::{CachePadded, JobSlot};
+
+        // 1. Verify read-only `payload` is separated onto its own 128-byte cache line from
+        //    mutable `exhausted`, `stop`, `driver_waiting`, `active_nonempty_lanes`, and `has_panic`,
+        //    and that `scratch_lanes` entries are cache-line padded.
+        let off_control = std::mem::offset_of!(JobSlot, control);
+        let off_nonempty = std::mem::offset_of!(JobSlot, active_nonempty_lanes);
+        let off_exhausted = std::mem::offset_of!(JobSlot, exhausted);
+        let off_stop = std::mem::offset_of!(JobSlot, stop);
+        let off_driver_wait = std::mem::offset_of!(JobSlot, driver_waiting);
+        let off_payload = std::mem::offset_of!(JobSlot, payload);
+        let off_panic = std::mem::offset_of!(JobSlot, has_panic);
+
+        assert!(off_nonempty.abs_diff(off_control) >= 128);
+        assert!(off_exhausted.abs_diff(off_nonempty) >= 128);
+        assert!(off_stop.abs_diff(off_exhausted) >= 128);
+        assert!(off_driver_wait.abs_diff(off_stop) >= 128);
+        assert!(off_payload.abs_diff(off_driver_wait) >= 128);
+        assert!(off_panic > off_payload && (off_panic - off_payload) >= 128);
+        assert!(std::mem::size_of::<CachePadded<AtomicBool>>() >= 128);
+
+        // 2. Stress O(1) `active_nonempty_lanes` exhaustion across skewed multi-domain steals
+        //    with varying item counts and grains; every item executes strictly once and every
+        //    slot drains back to `active_nonempty_lanes == 0`.
+        let policy = test_policy(8, 2).with_fast_domains(vec![4, 4], vec![0, 1]);
+        let scheduler = WorkScheduler::with_policy(policy);
+
+        for round in 0..200usize {
+            let n = 17 + (round * 13) % 192;
+            let grain = 1 + (round % 5);
+            let hits: Vec<AtomicUsize> = (0..n).map(|_| AtomicUsize::new(0)).collect();
+
+            scheduler
+                .par_for_each_with_options(
+                    n,
+                    DispatchOptions::batch(500).with_grain(grain),
+                    |i, _| {
+                        hits[i].fetch_add(1, Ordering::Relaxed);
+                        if i == 0 && round % 20 == 0 {
+                            thread::sleep(Duration::from_micros(200));
+                        }
+                    },
+                )
+                .unwrap();
+
+            for (i, hit) in hits.iter().enumerate() {
+                assert_eq!(
+                    hit.load(Ordering::Acquire),
+                    1,
+                    "round {round} (n={n}, grain={grain}): index {i} executed {} times",
+                    hit.load(Ordering::Acquire)
+                );
+            }
+        }
+
+        for slot in scheduler
+            .core
+            .interactive_slots
+            .iter()
+            .chain(scheduler.core.batch_slots.iter())
+        {
+            assert_eq!(slot.active_nonempty_lanes.load(Ordering::Acquire), 0);
+        }
     }
 }

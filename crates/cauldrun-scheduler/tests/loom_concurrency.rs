@@ -525,3 +525,289 @@ fn loom_arbiter_sliding_ttl_expiry_cas_never_clobbers_renewal() {
         );
     });
 }
+
+/// Model-check the `O(1)` `active_nonempty_lanes` exhaustion barrier + half-range split protocol
+/// from `scheduler/deque.rs` (zero `SeqCst` fences, pure `AcqRel`/`Acquire`/`Release`).
+///
+/// Proves every item `0..N` executes **exactly once** with zero premature exhaustion and zero hangs
+/// across all interleavings.
+#[test]
+fn loom_o1_active_nonempty_lanes_exhaustion_and_half_range_split() {
+    let mut builder = loom::model::Builder::new();
+    builder.preemption_bound = Some(3);
+    builder.check(|| {
+        const N: usize = 4;
+
+        struct O1DequeSlot {
+            ranges: [AtomicU64; 2],
+            active_nonempty_lanes: AtomicUsize,
+            exhausted: AtomicBool,
+            seen: [AtomicUsize; N],
+        }
+
+        let slot = Arc::new(O1DequeSlot {
+            ranges: [
+                AtomicU64::new(pack_range(0, N as u32)),
+                AtomicU64::new(pack_range(0, 0)),
+            ],
+            active_nonempty_lanes: AtomicUsize::new(1),
+            exhausted: AtomicBool::new(false),
+            seen: std::array::from_fn(|_| AtomicUsize::new(0)),
+        });
+
+        let run_lane = |slot: Arc<O1DequeSlot>, lane: usize| {
+            let victim = 1 - lane;
+
+            loop {
+                if slot.exhausted.load(Ordering::Acquire) {
+                    break;
+                }
+
+                // 1. Pop from own home range first.
+                let mut claimed: Option<usize> = None;
+                loop {
+                    let packed = slot.ranges[lane].load(Ordering::Acquire);
+                    let (cur, end) = unpack_range(packed);
+                    if cur >= end {
+                        break;
+                    }
+                    let next = cur + 1;
+                    if slot.ranges[lane]
+                        .compare_exchange(
+                            packed,
+                            pack_range(next, end),
+                            Ordering::AcqRel,
+                            Ordering::Acquire,
+                        )
+                        .is_ok()
+                    {
+                        if next >= end
+                            && slot.active_nonempty_lanes.fetch_sub(1, Ordering::AcqRel) == 1
+                        {
+                            slot.exhausted.store(true, Ordering::Release);
+                        }
+                        claimed = Some(cur as usize);
+                        break;
+                    }
+                }
+
+                // 2. O(1) fast check before half-range steal from peer.
+                if claimed.is_none() {
+                    if slot.active_nonempty_lanes.load(Ordering::Acquire) == 0 {
+                        slot.exhausted.store(true, Ordering::Release);
+                        break;
+                    }
+
+                    loop {
+                        let packed = slot.ranges[victim].load(Ordering::Acquire);
+                        let (cur, end) = unpack_range(packed);
+                        if cur >= end {
+                            break;
+                        }
+
+                        let rem = end - cur;
+                        if rem >= 2 {
+                            let steal = rem / 2;
+                            let keep = rem - steal;
+                            let mid = cur + keep;
+                            let take_end = mid + 1;
+                            let deposits = take_end < end;
+
+                            if deposits {
+                                slot.active_nonempty_lanes.fetch_add(1, Ordering::AcqRel);
+                            }
+
+                            let ok = slot.ranges[victim]
+                                .compare_exchange(
+                                    packed,
+                                    pack_range(cur, mid),
+                                    Ordering::AcqRel,
+                                    Ordering::Acquire,
+                                )
+                                .is_ok();
+
+                            if ok {
+                                if deposits {
+                                    slot.ranges[lane]
+                                        .store(pack_range(take_end, end), Ordering::Release);
+                                }
+                                claimed = Some(mid as usize);
+                                break;
+                            } else if deposits
+                                && slot.active_nonempty_lanes.fetch_sub(1, Ordering::AcqRel) == 1
+                            {
+                                slot.exhausted.store(true, Ordering::Release);
+                            }
+                            continue;
+                        }
+
+                        let next = cur + 1;
+                        if slot.ranges[victim]
+                            .compare_exchange(
+                                packed,
+                                pack_range(next, end),
+                                Ordering::AcqRel,
+                                Ordering::Acquire,
+                            )
+                            .is_ok()
+                        {
+                            if next >= end
+                                && slot.active_nonempty_lanes.fetch_sub(1, Ordering::AcqRel) == 1
+                            {
+                                slot.exhausted.store(true, Ordering::Release);
+                            }
+                            claimed = Some(cur as usize);
+                            break;
+                        }
+                    }
+                }
+
+                if let Some(item) = claimed {
+                    slot.seen[item].fetch_add(1, Ordering::Relaxed);
+                    continue;
+                }
+
+                // 3. O(1) exhaustion confirmation (no SeqCst fence, no full-range rescan).
+                if slot.active_nonempty_lanes.load(Ordering::Acquire) == 0 {
+                    slot.exhausted.store(true, Ordering::Release);
+                    break;
+                }
+
+                thread::yield_now();
+            }
+        };
+
+        let s1 = Arc::clone(&slot);
+        let t1 = thread::spawn(move || run_lane(s1, 1));
+        run_lane(Arc::clone(&slot), 0);
+        t1.join().unwrap();
+
+        assert_eq!(slot.active_nonempty_lanes.load(Ordering::Acquire), 0);
+        for idx in 0..N {
+            assert_eq!(
+                slot.seen[idx].load(Ordering::SeqCst),
+                1,
+                "item {idx} must be executed exactly once under O(1) exhaustion"
+            );
+        }
+    });
+}
+
+/// Model-check the single-`AtomicU64` packed `Sme2Governor` `(batch_waiters | ui_waiters | avail)`
+/// protocol using `AcqRel` on `release_raw` (zero lost wakeups, strict `max_permits` bound).
+#[test]
+fn loom_packed_u64_sme2_governor_reservation_and_wakeup() {
+    const AVAIL_MASK: u64 = (1u64 << 20) - 1;
+    const AVAIL_ONE: u64 = 1u64;
+    const UI_WAIT_MASK: u64 = ((1u64 << 22) - 1) << 20;
+    const BATCH_WAIT_ONE: u64 = 1u64 << 42;
+    const BATCH_WAIT_MASK: u64 = ((1u64 << 22) - 1) << 42;
+    const ANY_WAITERS_MASK: u64 = UI_WAIT_MASK | BATCH_WAIT_MASK;
+
+    let mut builder = loom::model::Builder::new();
+    builder.preemption_bound = Some(3);
+    builder.check(|| {
+        struct PackedGov {
+            state: AtomicU64,
+            lease_active: AtomicBool,
+            active_holders: AtomicUsize,
+            wait_mu: Mutex<()>,
+            batch_cv: Condvar,
+        }
+
+        impl PackedGov {
+            fn try_acquire(&self, is_interactive: bool) -> bool {
+                let reserved = if !is_interactive && self.lease_active.load(Ordering::Acquire) {
+                    1usize
+                } else {
+                    0usize
+                };
+
+                let mut cur = self.state.load(Ordering::Acquire);
+                loop {
+                    let avail = (cur & AVAIL_MASK) as usize;
+                    if avail <= reserved {
+                        return false;
+                    }
+                    match self.state.compare_exchange(
+                        cur,
+                        cur - AVAIL_ONE,
+                        Ordering::AcqRel,
+                        Ordering::Relaxed,
+                    ) {
+                        Ok(_) => {
+                            let held = self.active_holders.fetch_add(1, Ordering::SeqCst) + 1;
+                            assert!(held <= 2, "must never exceed max_permits=2");
+                            return true;
+                        }
+                        Err(next) => cur = next,
+                    }
+                }
+            }
+
+            fn release(&self) {
+                self.active_holders.fetch_sub(1, Ordering::SeqCst);
+                let prev = self.state.fetch_add(AVAIL_ONE, Ordering::AcqRel);
+
+                if (prev & ANY_WAITERS_MASK) != 0 {
+                    let _g = self.wait_mu.lock().unwrap();
+                    let cur = self.state.load(Ordering::Acquire);
+                    if (cur & BATCH_WAIT_MASK) != 0 {
+                        let reserved = usize::from(self.lease_active.load(Ordering::Acquire));
+                        if ((cur & AVAIL_MASK) as usize) > reserved {
+                            self.batch_cv.notify_one();
+                        }
+                    }
+                }
+            }
+
+            fn clear_lease_and_notify(&self) {
+                self.lease_active.store(false, Ordering::Release);
+                fence(Ordering::SeqCst);
+                if (self.state.load(Ordering::SeqCst) & ANY_WAITERS_MASK) != 0 {
+                    let _g = self.wait_mu.lock().unwrap();
+                    self.batch_cv.notify_all();
+                }
+            }
+        }
+
+        let gov = Arc::new(PackedGov {
+            state: AtomicU64::new(2),
+            lease_active: AtomicBool::new(true),
+            active_holders: AtomicUsize::new(0),
+            wait_mu: Mutex::new(()),
+            batch_cv: Condvar::new(),
+        });
+
+        assert!(gov.try_acquire(false));
+
+        let g_batch = Arc::clone(&gov);
+        let t_batch = thread::spawn(move || {
+            if !g_batch.try_acquire(false) {
+                g_batch.state.fetch_add(BATCH_WAIT_ONE, Ordering::SeqCst);
+                fence(Ordering::SeqCst);
+                let mut guard = g_batch.wait_mu.lock().unwrap();
+                while !g_batch.try_acquire(false) {
+                    guard = g_batch.batch_cv.wait(guard).unwrap();
+                }
+                drop(guard);
+                g_batch.state.fetch_sub(BATCH_WAIT_ONE, Ordering::SeqCst);
+            }
+            g_batch.release();
+        });
+
+        let g_ui = Arc::clone(&gov);
+        let t_ui = thread::spawn(move || {
+            assert!(g_ui.try_acquire(true));
+            g_ui.release();
+            g_ui.clear_lease_and_notify();
+        });
+
+        t_ui.join().unwrap();
+        gov.release();
+        t_batch.join().unwrap();
+
+        assert_eq!(gov.state.load(Ordering::SeqCst), 2);
+        assert_eq!(gov.active_holders.load(Ordering::SeqCst), 0);
+    });
+}

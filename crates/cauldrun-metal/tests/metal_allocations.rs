@@ -1,0 +1,179 @@
+//! Verify zero Rust heap allocations inside steady-state Apple Silicon Metal compute hot paths:
+//! `dispatch_empty_noop`, `execute_batch`, `execute_batch_timed` (with and without intra-encoder
+//! memory barriers), `dispatch_batch_async` + `wait`, `MetalComputeGraph` ICB replay
+//! (`launch_timed` and `launch_async`), and warm `SharedMetalArena` buffer leases.
+use cauldrun_metal::{
+    MetalBufferBinding, MetalComputeGraph, MetalContext, MetalDispatchSpec, MtlSize,
+    SharedMetalArena,
+};
+use std::alloc::{GlobalAlloc, Layout, System};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst};
+
+struct Counter;
+static TRACK: AtomicBool = AtomicBool::new(false);
+static ALLOCATIONS: AtomicUsize = AtomicUsize::new(0);
+static FIRST_SIZE: AtomicUsize = AtomicUsize::new(0);
+static FIRST_ALIGN: AtomicUsize = AtomicUsize::new(0);
+
+#[global_allocator]
+static ALLOCATOR: Counter = Counter;
+
+unsafe impl GlobalAlloc for Counter {
+    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+        if TRACK.load(SeqCst) && ALLOCATIONS.fetch_add(1, SeqCst) == 0 {
+            FIRST_SIZE.store(layout.size(), SeqCst);
+            FIRST_ALIGN.store(layout.align(), SeqCst);
+        }
+        unsafe { System.alloc(layout) }
+    }
+
+    unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
+        if TRACK.load(SeqCst) {
+            ALLOCATIONS.fetch_add(1, SeqCst);
+        }
+        unsafe { System.alloc_zeroed(layout) }
+    }
+
+    unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, size: usize) -> *mut u8 {
+        if TRACK.load(SeqCst) {
+            ALLOCATIONS.fetch_add(1, SeqCst);
+        }
+        unsafe { System.realloc(ptr, layout, size) }
+    }
+
+    unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+        unsafe { System.dealloc(ptr, layout) }
+    }
+}
+
+#[test]
+fn metal_steady_state_dispatch_graph_and_arena_are_zero_allocation() {
+    let Some(ctx) = MetalContext::global() else {
+        return;
+    };
+
+    let msl = r#"
+#include <metal_stdlib>
+kernel void alloc_audit_bump(
+    device float* x [[buffer(0)]],
+    uint gid [[thread_position_in_grid]])
+{
+    if (gid < 64u) {
+        x[gid] += 1.0f;
+    }
+}
+"#;
+
+    let pipe = ctx
+        .get_or_compile_pipeline("metal_alloc_audit", msl, "alloc_audit_bump")
+        .expect("compile alloc_audit_bump");
+
+    let arena = SharedMetalArena::new(ctx);
+    let mut buf = arena.lease::<f32>(64).expect("lease buf");
+    buf.as_mut_slice::<f32>(64).fill(0.0);
+    let bindings = [MetalBufferBinding::new(0, &buf)];
+
+    let pass_plain = [MetalDispatchSpec {
+        pipeline: &pipe,
+        buffers: &bindings,
+        bytes: &[],
+        threadgroup_mem: &[],
+        dispatch_by_threadgroups: false,
+        grid: MtlSize::new_1d(64),
+        threadgroup: MtlSize::new_1d(32),
+        memory_barrier: false,
+    }];
+
+    let passes_with_barrier = [
+        MetalDispatchSpec {
+            pipeline: &pipe,
+            buffers: &bindings,
+            bytes: &[],
+            threadgroup_mem: &[],
+            dispatch_by_threadgroups: false,
+            grid: MtlSize::new_1d(64),
+            threadgroup: MtlSize::new_1d(32),
+            memory_barrier: false,
+        },
+        MetalDispatchSpec {
+            pipeline: &pipe,
+            buffers: &bindings,
+            bytes: &[],
+            threadgroup_mem: &[],
+            dispatch_by_threadgroups: false,
+            grid: MtlSize::new_1d(64),
+            threadgroup: MtlSize::new_1d(32),
+            memory_barrier: true,
+        },
+    ];
+
+    // SAFETY: `pipe` and `buf` outlive `graph` and `alloc_audit_bump` operates strictly on `0..64`.
+    let graph = unsafe { MetalComputeGraph::new(ctx, &passes_with_barrier) }
+        .expect("build MetalComputeGraph");
+
+    // Pre-warm all `OnceLock` selector/capability caches, Metal runtime pools, and arena slab.
+    let warm_lease = arena.lease::<f32>(1024).expect("warm arena lease");
+    drop(warm_lease);
+    ctx.dispatch_empty_noop().expect("warm noop");
+    // SAFETY: Valid single-buffer passes with exclusive GPU access until completion.
+    unsafe {
+        ctx.execute_batch(&pass_plain).expect("warm plain batch");
+        let _ = ctx
+            .execute_batch_timed(&passes_with_barrier)
+            .expect("warm barrier batch");
+        let flight = ctx
+            .dispatch_batch_async(&passes_with_barrier)
+            .expect("warm async batch");
+        let _ = flight.is_complete();
+        let _ = flight.wait().expect("warm async wait");
+    }
+    let _ = graph.launch_timed().expect("warm graph timed");
+    let g_flight = graph.launch_async().expect("warm graph async");
+    let _ = g_flight.wait().expect("warm graph async wait");
+
+    let before = buf.as_slice::<f32>(64)[0];
+
+    ALLOCATIONS.store(0, SeqCst);
+    FIRST_SIZE.store(0, SeqCst);
+    FIRST_ALIGN.store(0, SeqCst);
+    TRACK.store(true, SeqCst);
+
+    for _ in 0..8 {
+        ctx.dispatch_empty_noop().expect("steady noop");
+
+        // SAFETY: Valid single-buffer passes with exclusive GPU access until completion.
+        unsafe {
+            ctx.execute_batch(&pass_plain).expect("steady plain batch");
+            let _ = ctx
+                .execute_batch_timed(&passes_with_barrier)
+                .expect("steady barrier batch");
+            let flight = ctx
+                .dispatch_batch_async(&passes_with_barrier)
+                .expect("steady async batch");
+            let _ = flight.is_complete();
+            let _ = flight.wait().expect("steady async wait");
+        }
+
+        let _ = graph.launch_timed().expect("steady graph timed");
+        let gf = graph.launch_async().expect("steady graph async");
+        let _ = gf.wait().expect("steady graph async wait");
+
+        let lease = arena.lease::<f32>(1024).expect("steady arena lease");
+        drop(lease);
+    }
+
+    TRACK.store(false, SeqCst);
+
+    assert_eq!(
+        ALLOCATIONS.load(SeqCst),
+        0,
+        "unexpected Metal hot-path Rust heap allocation: first_size={}, first_align={}",
+        FIRST_SIZE.load(SeqCst),
+        FIRST_ALIGN.load(SeqCst)
+    );
+
+    // Each of the 8 rounds executes 1 + 2 + 2 + 2 + 2 = 9 kernel passes -> +72.0 per element.
+    let expected = before + 72.0;
+    let vals = buf.as_slice::<f32>(64);
+    assert!(vals.iter().all(|&v| (v - expected).abs() < 1e-4));
+}

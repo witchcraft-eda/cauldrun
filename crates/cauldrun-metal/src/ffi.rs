@@ -138,6 +138,9 @@ mod apple {
         barrier: Sel,
         disp_threads: Sel,
         disp_groups: Sel,
+        responds_to_selector: Sel,
+        new_buffer_with_length_options: Sel,
+        contents: Sel,
     }
 
     // SAFETY: Objective-C `SEL` pointers are immutable process-wide interned pointers.
@@ -175,12 +178,16 @@ mod apple {
                     barrier: sel(b"memoryBarrierWithScope:\0"),
                     disp_threads: sel(b"dispatchThreads:threadsPerThreadgroup:\0"),
                     disp_groups: sel(b"dispatchThreadgroups:threadsPerThreadgroup:\0"),
+                    responds_to_selector: sel(b"respondsToSelector:\0"),
+                    new_buffer_with_length_options: sel(b"newBufferWithLength:options:\0"),
+                    contents: sel(b"contents\0"),
                 }
             }
         })
     }
 
     static SUPPORTS_GPU_TIMESTAMPS: OnceLock<bool> = OnceLock::new();
+    static SUPPORTS_MEMORY_BARRIER: OnceLock<bool> = OnceLock::new();
 
     #[inline]
     unsafe fn sel(name: &[u8]) -> Sel {
@@ -251,7 +258,7 @@ mod apple {
         // SAFETY: `-[NSObject respondsToSelector:]` takes `(Id, Sel, Sel) -> BOOL (i8)`.
         let f: unsafe extern "C" fn(Id, Sel, Sel) -> i8 =
             unsafe { std::mem::transmute(objc_msgSend as *const ()) };
-        unsafe { f(obj, sel(b"respondsToSelector:\0"), target) != 0 }
+        unsafe { f(obj, hot_sel().responds_to_selector, target) != 0 }
     }
 
     #[inline]
@@ -504,7 +511,6 @@ mod apple {
             });
         }
 
-        let has_memory_barrier = unsafe { responds_to_selector(enc, sel_barrier) };
         let mut last_pso: Id = std::ptr::null_mut();
 
         for pass in passes {
@@ -513,8 +519,14 @@ mod apple {
             // SAFETY: Caller guarantees valid pipeline, buffer/bytes/threadgroup bindings,
             // and non-zero dispatch dimensions.
             unsafe {
-                if pass.memory_barrier && has_memory_barrier {
-                    fn_barrier(enc, sel_barrier, MTL_BARRIER_SCOPE_BUFFERS);
+                if pass.memory_barrier {
+                    let has_memory_barrier = *SUPPORTS_MEMORY_BARRIER.get_or_init(|| {
+                        // SAFETY: Probes optional `memoryBarrierWithScope:` selector once per process.
+                        responds_to_selector(enc, sel_barrier)
+                    });
+                    if has_memory_barrier {
+                        fn_barrier(enc, sel_barrier, MTL_BARRIER_SCOPE_BUFFERS);
+                    }
                 }
 
                 if pso_raw != last_pso {
@@ -595,12 +607,13 @@ mod apple {
         #[inline]
         pub(crate) fn is_complete(&self) -> bool {
             // SAFETY: `self.cmd` is a `+1` retained committed `MTLCommandBuffer`.
-            let status = unsafe { msg_usize(self.cmd, sel(b"status\0")) };
+            let status = unsafe { msg_usize(self.cmd, hot_sel().status) };
             status >= MTL_COMMAND_BUFFER_STATUS_COMPLETED
         }
 
         pub(crate) fn wait(mut self) -> Result<RawTiming, MetalError> {
             let _pool = AutoreleasePool::push();
+            let s = hot_sel();
             self.waited = true;
 
             // SAFETY: Blocks cooperatively until the retained committed command buffer completes.
@@ -613,9 +626,9 @@ mod apple {
                 .min(u64::MAX as u128) as u64;
 
             // SAFETY: Queries completion status and optional error/timestamps on completed cmd.
-            let status = unsafe { msg_usize(self.cmd, sel(b"status\0")) };
+            let status = unsafe { msg_usize(self.cmd, s.status) };
             if status == MTL_COMMAND_BUFFER_STATUS_ERROR {
-                let message = unsafe { nserror_description(msg_id(self.cmd, sel(b"error\0"))) };
+                let message = unsafe { nserror_description(msg_id(self.cmd, s.error)) };
                 return Err(MetalError::ExecutionFailed { message });
             }
 
@@ -860,13 +873,14 @@ mod apple {
                 });
             }
 
+            let s = hot_sel();
             // SAFETY: `-[MTLDevice newBufferWithLength:options:]` signature is `(Id, Sel, usize, usize) -> Id`.
             let new_buf: unsafe extern "C" fn(Id, Sel, usize, usize) -> Id =
                 unsafe { std::mem::transmute(objc_msgSend as *const ()) };
             let raw = unsafe {
                 new_buf(
                     self.device,
-                    sel(b"newBufferWithLength:options:\0"),
+                    s.new_buffer_with_length_options,
                     aligned_bytes,
                     MTL_RESOURCE_STORAGE_MODE_SHARED,
                 )
@@ -878,7 +892,7 @@ mod apple {
             }
 
             // SAFETY: `-[MTLBuffer contents]` returns the shared CPU pointer for `StorageModeShared`.
-            let ptr = unsafe { msg_ptr(raw, sel(b"contents\0")) }.cast::<u8>();
+            let ptr = unsafe { msg_ptr(raw, s.contents) }.cast::<u8>();
             if ptr.is_null() || !(ptr as usize).is_multiple_of(cauldrun_core::LANE_ALIGN) {
                 unsafe { objc_release(raw) };
                 return Err(MetalError::AllocationFailed {
@@ -1431,11 +1445,11 @@ mod apple {
 
         pub(crate) fn dispatch_empty_noop(&self) -> Result<RawTiming, MetalError> {
             let _pool = AutoreleasePool::push();
+            let s = hot_sel();
             let t0 = Instant::now();
 
             // SAFETY: `commandBufferWithUnretainedReferences` returns an autoreleased `MTLCommandBuffer`.
-            let cmd =
-                unsafe { msg_id(self.queue, sel(b"commandBufferWithUnretainedReferences\0")) };
+            let cmd = unsafe { msg_id(self.queue, s.cmd_buf_unretained) };
             if cmd.is_null() {
                 return Err(MetalError::ExecutionFailed {
                     message: "failed to allocate MTLCommandBuffer".into(),
@@ -1444,14 +1458,14 @@ mod apple {
 
             // SAFETY: Commits empty command buffer and blocks until GPU completion.
             let status = unsafe {
-                msg_void(cmd, sel(b"commit\0"));
+                msg_void(cmd, s.commit);
                 wait_command_buffer_cooperative(cmd);
-                msg_usize(cmd, sel(b"status\0"))
+                msg_usize(cmd, s.status)
             };
             let wall_elapsed_us = t0.elapsed().as_micros().min(u64::MAX as u128) as u64;
 
             if status == MTL_COMMAND_BUFFER_STATUS_ERROR {
-                let message = unsafe { nserror_description(msg_id(cmd, sel(b"error\0"))) };
+                let message = unsafe { nserror_description(msg_id(cmd, s.error)) };
                 return Err(MetalError::ExecutionFailed { message });
             }
 
@@ -1475,11 +1489,11 @@ mod apple {
             passes: &[MetalDispatchSpec<'_>],
         ) -> Result<RawTiming, MetalError> {
             let _pool = AutoreleasePool::push();
+            let s = hot_sel();
             let t0 = Instant::now();
 
             // SAFETY: Allocates an autoreleased command buffer within `_pool`.
-            let cmd =
-                unsafe { msg_id(self.queue, sel(b"commandBufferWithUnretainedReferences\0")) };
+            let cmd = unsafe { msg_id(self.queue, s.cmd_buf_unretained) };
             if cmd.is_null() {
                 return Err(MetalError::ExecutionFailed {
                     message: "failed to allocate MTLCommandBuffer".into(),
@@ -1491,14 +1505,14 @@ mod apple {
 
             // SAFETY: Commits command buffer and waits until GPU completes.
             let status = unsafe {
-                msg_void(cmd, sel(b"commit\0"));
+                msg_void(cmd, s.commit);
                 wait_command_buffer_cooperative(cmd);
-                msg_usize(cmd, sel(b"status\0"))
+                msg_usize(cmd, s.status)
             };
             let wall_elapsed_us = t0.elapsed().as_micros().min(u64::MAX as u128) as u64;
 
             if status == MTL_COMMAND_BUFFER_STATUS_ERROR {
-                let message = unsafe { nserror_description(msg_id(cmd, sel(b"error\0"))) };
+                let message = unsafe { nserror_description(msg_id(cmd, s.error)) };
                 return Err(MetalError::ExecutionFailed { message });
             }
 
@@ -1639,13 +1653,14 @@ mod apple {
                 let fn_dispatch: unsafe extern "C" fn(Id, Sel, MtlSize, MtlSize) =
                     std::mem::transmute(objc_msgSend as *const ());
 
+                let s = hot_sel();
                 let sel_cmd_at = sel(b"indirectComputeCommandAtIndex:\0");
                 if !responds_to_selector(icb.as_raw(), sel_cmd_at) {
                     return None;
                 }
-                let sel_set_pso = sel(b"setComputePipelineState:\0");
+                let sel_set_pso = s.set_pso;
                 let sel_set_kbuf = sel(b"setKernelBuffer:offset:atIndex:\0");
-                let sel_set_tgmem = sel(b"setThreadgroupMemoryLength:atIndex:\0");
+                let sel_set_tgmem = s.set_tgmem;
                 let sel_set_barrier = sel(b"setBarrier\0");
                 let sel_disp_groups =
                     sel(b"concurrentDispatchThreadgroups:threadsPerThreadgroup:\0");
@@ -1864,11 +1879,12 @@ mod apple {
             passes: &[MetalDispatchSpec<'_>],
         ) -> Result<RawFlight, MetalError> {
             let _pool = AutoreleasePool::push();
+            let s = hot_sel();
             let submitted_at = Instant::now();
 
             // SAFETY: `-[MTLCommandQueue commandBuffer]` returns an autoreleased `MTLCommandBuffer`
             // with retained references to bound buffers and pipelines.
-            let cmd = unsafe { msg_id(self.queue, sel(b"commandBuffer\0")) };
+            let cmd = unsafe { msg_id(self.queue, s.cmd_buf_retained) };
             if cmd.is_null() {
                 return Err(MetalError::ExecutionFailed {
                     message: "failed to allocate MTLCommandBuffer".into(),
@@ -1881,8 +1897,8 @@ mod apple {
             }
 
             // SAFETY: Retain `+1` before committing so `cmd` outlives `_pool`.
-            let retained = unsafe { msg_id(cmd, sel(b"retain\0")) };
-            unsafe { msg_void(retained, sel(b"commit\0")) };
+            let retained = unsafe { msg_id(cmd, s.retain) };
+            unsafe { msg_void(retained, s.commit) };
 
             Ok(RawFlight {
                 cmd: retained,

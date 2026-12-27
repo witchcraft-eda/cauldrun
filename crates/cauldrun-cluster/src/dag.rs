@@ -17,9 +17,10 @@ use crate::policy::{ArtifactPolicy, RetentionPolicy};
 use crate::pull::{ClusterRoutingOptions, PullCoordinator};
 use crate::{BlobDigest, ChunkSpec, ClusterCancelToken, ClusterError, ClusterJob};
 use cauldrun_core::hash::Sha256;
+use cauldrun_scheduler::WorkScheduler;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::{Arc, RwLock};
-use std::thread;
 use std::time::Instant;
 
 const RECEIPT_MAGIC: &[u8; 4] = b"CWRC";
@@ -566,56 +567,51 @@ impl DagExecutor {
             let cas_ref = self.cas.as_ref();
             let cache_ref = self.cache.as_ref();
             let runner_ref = &runner;
+            let prepared_ref = &prepared;
 
-            let wave_results: Vec<Result<DagNodeReceipt, ClusterError>> = thread::scope(|scope| {
-                let mut handles = Vec::with_capacity(prepared.len());
+            // Dispatch wave nodes through the persistent `WorkScheduler` pool instead of spawning
+            // unbounded per-node OS threads (zero unbounded OS threads even for 256+ node waves).
+            let wave_receipts = WorkScheduler::global()
+                .ambient_fast()
+                .grain(1)
+                .try_map_index(prepared_ref.len(), |idx, _| {
+                    let (node, ref resolved_inputs, policy_digest, action_key) = prepared_ref[idx];
 
-                for (node, resolved_inputs, policy_digest, action_key) in prepared {
-                    handles.push(scope.spawn(move || {
-                        if cancel.is_cancelled() {
-                            return Err(ClusterError::Cancelled);
-                        }
+                    if cancel.is_cancelled() {
+                        return Err(ClusterError::Cancelled);
+                    }
 
-                        if let Some(mut hit) = cache_ref.get_verified(&action_key, cas_ref) {
-                            hit.node_id = node.id.clone();
-                            return Ok(hit);
-                        }
+                    if let Some(mut hit) = cache_ref.get_verified(&action_key, cas_ref) {
+                        hit.node_id = node.id.clone();
+                        return Ok(hit);
+                    }
 
-                        let t0 = Instant::now();
-                        let out = runner_ref(node, &resolved_inputs, cas_ref)?;
-                        let elapsed_us = t0.elapsed().as_micros().min(u64::MAX as u128) as u64;
+                    let t0 = Instant::now();
+                    let out = catch_unwind(AssertUnwindSafe(|| {
+                        runner_ref(node, resolved_inputs, cas_ref)
+                    }))
+                    .map_err(|_| ClusterError::Protocol {
+                        message: "DAG local wave worker panicked".into(),
+                    })??;
+                    let elapsed_us = t0.elapsed().as_micros().min(u64::MAX as u128) as u64;
 
-                        let receipt = DagNodeReceipt {
-                            node_id: node.id.clone(),
-                            action_key,
-                            tool_digest: node.tool_digest,
-                            resolved_inputs,
-                            output_blobs: out.output_blobs,
-                            metadata: out.metadata,
-                            target_triple: node.target_triple.clone(),
-                            policy_digest,
-                            cache_hit: false,
-                            elapsed_us,
-                        };
-                        cache_ref.put(receipt.clone(), cas_ref)?;
-                        Ok(receipt)
-                    }));
-                }
+                    let receipt = DagNodeReceipt {
+                        node_id: node.id.clone(),
+                        action_key,
+                        tool_digest: node.tool_digest,
+                        resolved_inputs: resolved_inputs.clone(),
+                        output_blobs: out.output_blobs,
+                        metadata: out.metadata,
+                        target_triple: node.target_triple.clone(),
+                        policy_digest,
+                        cache_hit: false,
+                        elapsed_us,
+                    };
+                    cache_ref.put(receipt.clone(), cas_ref)?;
+                    Ok(receipt)
+                })?;
 
-                handles
-                    .into_iter()
-                    .map(|h| {
-                        h.join().unwrap_or_else(|_| {
-                            Err(ClusterError::Protocol {
-                                message: "DAG local wave worker thread panicked".into(),
-                            })
-                        })
-                    })
-                    .collect()
-            });
-
-            for res in wave_results {
-                let receipt = res?;
+            for receipt in wave_receipts {
                 if receipt.cache_hit {
                     cache_hits += 1;
                 } else {

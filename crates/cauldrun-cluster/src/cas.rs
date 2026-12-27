@@ -275,7 +275,7 @@ pub struct LocalCas {
     ephemeral: Arc<BlobStore>,
     target_index: RwLock<HashMap<BlobDigest, BlobDigest>>,
     pins: RwLock<BTreeMap<String, BTreeSet<BlobDigest>>>,
-    lru_ticks: RwLock<HashMap<BlobDigest, u64>>,
+    lru_ticks: RwLock<HashMap<BlobDigest, AtomicU64>>,
     access_clock: AtomicU64,
     max_cas_bytes: RwLock<Option<u64>>,
 }
@@ -446,7 +446,10 @@ impl LocalCas {
         let all_blobs = self.persistent.list_digests_with_sizes();
         let lru_snapshot: HashMap<BlobDigest, u64> = {
             let guard = self.lru_ticks.read().unwrap_or_else(|e| e.into_inner());
-            guard.clone()
+            guard
+                .iter()
+                .map(|(&digest, tick)| (digest, tick.load(Ordering::Relaxed)))
+                .collect()
         };
 
         let mut total_bytes = 0u64;
@@ -541,13 +544,16 @@ impl LocalCas {
         digest: &BlobDigest,
         writer: &mut W,
     ) -> Result<Option<u64>, ClusterError> {
-        self.touch_lru(*digest);
-
         if let Some(n) = self.ephemeral.get_writer(digest, writer)? {
+            self.touch_lru(*digest);
             return Ok(Some(n));
         }
 
-        self.persistent.get_writer(digest, writer)
+        let res = self.persistent.get_writer(digest, writer)?;
+        if res.is_some() {
+            self.touch_lru(*digest);
+        }
+        Ok(res)
     }
 
     /// Begin or resume a chunked [`ResumableUpload`] session identified by `upload_id`.
@@ -609,11 +615,16 @@ impl LocalCas {
 
     /// Retrieve a blob from either the RAM-only ephemeral tier or the persistent disk tier.
     pub fn get_plain(&self, digest: &BlobDigest) -> Option<Arc<[u8]>> {
-        self.touch_lru(*digest);
-
-        self.ephemeral
+        let found = self
+            .ephemeral
             .get(digest)
-            .or_else(|| self.persistent.get(digest))
+            .or_else(|| self.persistent.get(digest));
+
+        if found.is_some() {
+            self.touch_lru(*digest);
+        }
+
+        found
     }
 
     /// Client-side encrypt `plaintext` into an [`EncryptedEnvelope`] for `authorized_zones`, store
@@ -1008,9 +1019,28 @@ impl LocalCas {
     }
 
     fn touch_lru(&self, digest: BlobDigest) {
-        let tick = self.access_clock.fetch_add(1, Ordering::Relaxed);
+        // Fast path: update existing entry atomically under a shared `.read()` lock so concurrent
+        // readers scale linearly without serializing on an exclusive write lock.
+        {
+            let guard = self.lru_ticks.read().unwrap_or_else(|e| e.into_inner());
+            if let Some(slot) = guard.get(&digest) {
+                let cur_clock = self.access_clock.load(Ordering::Relaxed);
+                if slot.load(Ordering::Relaxed) < cur_clock {
+                    let tick = self.access_clock.fetch_add(1, Ordering::Relaxed) + 1;
+                    slot.fetch_max(tick, Ordering::Relaxed);
+                }
+                return;
+            }
+        }
+
+        let tick = self.access_clock.fetch_add(1, Ordering::Relaxed) + 1;
         let mut guard = self.lru_ticks.write().unwrap_or_else(|e| e.into_inner());
-        guard.insert(digest, tick);
+        guard
+            .entry(digest)
+            .and_modify(|slot| {
+                slot.fetch_max(tick, Ordering::Relaxed);
+            })
+            .or_insert_with(|| AtomicU64::new(tick));
     }
 }
 
@@ -1040,6 +1070,10 @@ impl BlobStoreBackend for LocalCas {
     fn delete(&self, digest: &BlobDigest) -> Result<bool, ClusterError> {
         let a = self.ephemeral.remove(digest);
         let b = self.persistent.remove(digest);
+        if a || b {
+            let mut lru = self.lru_ticks.write().unwrap_or_else(|e| e.into_inner());
+            lru.remove(digest);
+        }
         Ok(a || b)
     }
 
@@ -1194,5 +1228,63 @@ mod tests {
             .get_decrypted(&env_digest, "personal", &kek)
             .expect("decrypt");
         assert_eq!(dec.as_slice(), b"foundry-pdk-secret-params");
+    }
+
+    #[test]
+    fn local_cas_16_thread_concurrent_readers_update_atomic_lru_and_preserve_hot_blobs() {
+        let cas = Arc::new(LocalCas::in_memory());
+        let mut digests = Vec::with_capacity(32);
+
+        for i in 0..32u64 {
+            let payload = vec![i as u8; 1024];
+            let d = cas.put_with_retention(payload, RetentionPolicy::DiskCache { max_ttl: None });
+            digests.push(d);
+        }
+
+        // 16 concurrent reader threads read all 32 blobs + non-existent misses without
+        // write-lock serialization on `lru_ticks`.
+        let missing_digest = BlobDigest::compute(b"never-stored-blob");
+        let digests_ref = &digests;
+        std::thread::scope(|scope| {
+            for tid in 0..16usize {
+                let cas = Arc::clone(&cas);
+                scope.spawn(move || {
+                    for iter in 0..500usize {
+                        let idx = (tid * 7 + iter) % digests_ref.len();
+                        let got = cas.get_plain(&digests_ref[idx]).expect("blob present");
+                        assert_eq!(got.len(), 1024);
+                        assert_eq!(got[0], idx as u8);
+
+                        if iter % 50 == 0 {
+                            assert!(cas.get_plain(&missing_digest).is_none());
+                        }
+                    }
+                });
+            }
+        });
+
+        // Cache misses must never pollute `lru_ticks`.
+        assert!(!cas.lru_ticks.read().unwrap().contains_key(&missing_digest));
+
+        // Touch the first 8 blobs last so they become strictly the most-recently-used entries,
+        // then run quota GC allowing only 8 KiB (8 blobs) -> exactly those 8 hot blobs survive!
+        for &d in &digests[..8] {
+            let _ = cas.get_plain(&d).expect("hot blob present");
+        }
+
+        cas.set_max_cas_bytes(Some(8 * 1024));
+        let gc = cas.gc_unreferenced().expect("gc_unreferenced");
+        assert_eq!(gc.blobs_reclaimed, 24);
+        assert_eq!(gc.remaining_bytes, 8 * 1024);
+
+        for &d in &digests[..8] {
+            assert!(
+                cas.contains(&d),
+                "most-recently-read blob must survive LRU GC"
+            );
+        }
+        for &d in &digests[8..] {
+            assert!(!cas.contains(&d), "cold blob must be evicted by LRU GC");
+        }
     }
 }

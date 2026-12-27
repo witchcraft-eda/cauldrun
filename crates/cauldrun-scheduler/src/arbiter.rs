@@ -241,12 +241,52 @@ enum ShmArbiterBinding {
     Local(Arc<ShmArbiter>),
 }
 
+/// Snapshot of [`HardwareArbiter`] `JobPriority::Batch` lane limits captured once per dispatch.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BatchDispatchLimits {
+    /// Whether an [`InteractiveLease`] is currently active (locally or on [`ShmArbiter`]).
+    pub lease_active: bool,
+    /// Number of `Super`-tier fast lanes reserved exclusively for `JobPriority::Interactive`.
+    pub reserved_super_lanes: usize,
+    /// Maximum `FastPool` lanes permitted for batch work (including the driver).
+    pub fast_lane_cap: usize,
+    /// Effective `FastPool`-only lane cap when constrained by an interactive lease or thermals.
+    pub effective_fast_lane_cap: Option<usize>,
+    /// Effective combined (`FastPool + Efficiency`) lane cap when constrained by lease or thermals.
+    pub effective_total_lane_cap: Option<usize>,
+}
+
+impl BatchDispatchLimits {
+    /// Select the effective lane cap matching `fast_cores_only`.
+    #[inline]
+    pub const fn effective_lane_cap(self, fast_cores_only: bool) -> Option<usize> {
+        if fast_cores_only {
+            self.effective_fast_lane_cap
+        } else {
+            self.effective_total_lane_cap
+        }
+    }
+}
+
+#[inline]
+fn compute_reserved_super_lanes(policy: &SchedulerPolicy) -> usize {
+    if policy.fast_lanes <= 1 {
+        return 0;
+    }
+
+    policy
+        .super_lanes
+        .max(1)
+        .min(policy.fast_lanes.saturating_sub(1))
+}
+
 /// Process-wide (or test-isolated) hardware arbiter unifying CPU `Super`/`Perf`/`Eff`
 /// lane reservation, `Sme2Governor` interactive permit reservation, and `<= 2.0 ms`
 /// time-sliced `Metal` GPU compute scheduling.
 #[derive(Debug)]
 pub struct HardwareArbiter {
     policy: SchedulerPolicy,
+    reserved_super_cap: usize,
     governor: GovernorBinding,
     shm: ShmArbiterBinding,
     metal_slice_budget_us: AtomicU64,
@@ -254,6 +294,8 @@ pub struct HardwareArbiter {
     /// Lock-free fast-path maximum expiry timestamp (nanoseconds since `MONO_EPOCH`).
     /// When `now_monotonic_ns() < max_lease_expiry_ns`, at least one [`InteractiveLease`] is live.
     max_lease_expiry_ns: CachePadded<AtomicU64>,
+    /// Cached `Super`-tier reserved lane count maintained atomically across lease transitions.
+    reserved_super_lanes: CachePadded<AtomicUsize>,
     active_lease_count: CachePadded<AtomicUsize>,
     leases: Mutex<BTreeMap<String, LeaseEntry>>,
     lease_pulses: CachePadded<AtomicU64>,
@@ -363,13 +405,17 @@ impl HardwareArbiter {
         shm: ShmArbiterBinding,
         thermal_throttling_enabled: bool,
     ) -> Self {
+        let reserved_super_cap = compute_reserved_super_lanes(&policy);
+
         Self {
             policy,
+            reserved_super_cap,
             governor,
             shm,
             metal_slice_budget_us: AtomicU64::new(DEFAULT_METAL_SLICE_BUDGET_US),
             metal_slice_pace_us: AtomicU64::new(DEFAULT_METAL_SLICE_PACE_US),
             max_lease_expiry_ns: CachePadded::new(AtomicU64::new(0)),
+            reserved_super_lanes: CachePadded::new(AtomicUsize::new(0)),
             active_lease_count: CachePadded::new(AtomicUsize::new(0)),
             leases: Mutex::new(BTreeMap::new()),
             lease_pulses: CachePadded::new(AtomicU64::new(0)),
@@ -589,6 +635,14 @@ impl HardwareArbiter {
         let max_exp = guard.values().map(|v| v.expires_ns).max().unwrap_or(0);
         let count = guard.len();
         self.max_lease_expiry_ns.swap(max_exp, Ordering::AcqRel);
+        self.reserved_super_lanes.store(
+            if count > 0 {
+                self.reserved_super_cap
+            } else {
+                0
+            },
+            Ordering::Release,
+        );
         self.active_lease_count.store(count, Ordering::Release);
         self.lease_pulses.fetch_add(1, Ordering::Relaxed);
         if let Some(shm) = self.shm_arbiter() {
@@ -622,6 +676,14 @@ impl HardwareArbiter {
         let max_exp = guard.values().map(|v| v.expires_ns).max().unwrap_or(0);
         let count = guard.len();
         self.max_lease_expiry_ns.swap(max_exp, Ordering::AcqRel);
+        self.reserved_super_lanes.store(
+            if count > 0 {
+                self.reserved_super_cap
+            } else {
+                0
+            },
+            Ordering::Release,
+        );
         self.active_lease_count.store(count, Ordering::Release);
         drop(guard);
 
@@ -660,8 +722,17 @@ impl HardwareArbiter {
             .compare_exchange(expired_max_ns, 0, Ordering::AcqRel, Ordering::Relaxed)
             .is_ok();
 
-        if cleared && notify_governor {
-            self.notify_governor_waiters();
+        if cleared {
+            if let Ok(guard) = self.leases.try_lock() {
+                if self.max_lease_expiry_ns.load(Ordering::Acquire) == 0 {
+                    self.reserved_super_lanes.store(0, Ordering::Release);
+                }
+                drop(guard);
+            }
+
+            if notify_governor {
+                self.notify_governor_waiters();
+            }
         }
 
         cleared
@@ -776,6 +847,14 @@ impl HardwareArbiter {
         let max_exp = guard.values().map(|v| v.expires_ns).max().unwrap_or(0);
         let count = guard.len();
         self.max_lease_expiry_ns.swap(max_exp, Ordering::AcqRel);
+        self.reserved_super_lanes.store(
+            if count > 0 {
+                self.reserved_super_cap
+            } else {
+                0
+            },
+            Ordering::Release,
+        );
         self.active_lease_count.store(count, Ordering::Release);
         guard
             .iter()
@@ -791,19 +870,113 @@ impl HardwareArbiter {
     /// given `policy` (`0` when no [`InteractiveLease`] is active).
     #[inline]
     pub fn reserved_super_lanes_for(&self, policy: &SchedulerPolicy) -> usize {
-        if !self.is_interactive_lease_active() || policy.fast_lanes <= 1 {
+        if policy.fast_lanes == self.policy.fast_lanes
+            && policy.super_lanes == self.policy.super_lanes
+        {
+            return self.reserved_super_lanes();
+        }
+
+        if !self.is_interactive_lease_active() {
             return 0;
         }
-        let wanted = policy.super_lanes.max(1);
-        // Always leave at least 1 Performance/fast lane for batch progress so background work
-        // continues smoothly on non-Super cores without deadlocking.
-        wanted.min(policy.fast_lanes.saturating_sub(1))
+
+        compute_reserved_super_lanes(policy)
     }
 
     /// Number of `Super`-tier fast lanes reserved for `Interactive` under this arbiter's policy.
+    ///
+    /// Reads the cached [`AtomicUsize`] reservation count directly on the unleased fast path
+    /// without invoking monotonic clock syscalls.
     #[inline]
     pub fn reserved_super_lanes(&self) -> usize {
-        self.reserved_super_lanes_for(&self.policy)
+        if self.reserved_super_cap == 0 {
+            return 0;
+        }
+
+        let cached = self.reserved_super_lanes.load(Ordering::Acquire);
+        if cached == 0 {
+            return if self
+                .shm_arbiter()
+                .is_some_and(ShmArbiter::is_interactive_active)
+            {
+                self.reserved_super_cap
+            } else {
+                0
+            };
+        }
+
+        let max_exp = self.max_lease_expiry_ns.load(Ordering::Acquire);
+        if max_exp != 0 {
+            if now_monotonic_ns() < max_exp {
+                return cached;
+            }
+            let _ = self.clear_expired_fast_path(max_exp, true);
+        }
+
+        if self
+            .shm_arbiter()
+            .is_some_and(ShmArbiter::is_interactive_active)
+        {
+            self.reserved_super_cap
+        } else {
+            0
+        }
+    }
+
+    /// Capture a single consistent [`BatchDispatchLimits`] snapshot (interactive lease state,
+    /// `Super`-core reservation, fast-lane cap, and thermal lane caps) for one `Batch` dispatch.
+    #[inline]
+    pub fn batch_dispatch_limits(&self, policy: &SchedulerPolicy) -> BatchDispatchLimits {
+        let lease_active = self.is_interactive_lease_active();
+        let reserved_super_lanes = if lease_active {
+            compute_reserved_super_lanes(policy)
+        } else {
+            0
+        };
+        let fast_lane_cap = policy
+            .fast_lanes
+            .saturating_sub(reserved_super_lanes)
+            .max(1);
+        let thermal = self.thermal_state();
+
+        if !lease_active && matches!(thermal, ThermalState::Nominal | ThermalState::Fair) {
+            return BatchDispatchLimits {
+                lease_active,
+                reserved_super_lanes,
+                fast_lane_cap,
+                effective_fast_lane_cap: None,
+                effective_total_lane_cap: None,
+            };
+        }
+
+        let mut batch_fast = fast_lane_cap;
+        let mut eff = if policy.use_ecores_for_coarse_batch {
+            policy.efficiency_lanes
+        } else {
+            0
+        };
+
+        match thermal {
+            ThermalState::Serious => {
+                batch_fast = ((batch_fast * 3) / 4).max(1);
+                if eff > 0 {
+                    eff = (eff / 2).max(1);
+                }
+            }
+            ThermalState::Critical => {
+                batch_fast = (batch_fast / 2).max(1);
+                eff = 0;
+            }
+            ThermalState::Nominal | ThermalState::Fair => {}
+        }
+
+        BatchDispatchLimits {
+            lease_active,
+            reserved_super_lanes,
+            fast_lane_cap,
+            effective_fast_lane_cap: Some(batch_fast),
+            effective_total_lane_cap: Some(batch_fast.saturating_add(eff).max(1)),
+        }
     }
 
     /// Maximum `FastPool` lanes permitted for `JobPriority::Batch` under `policy`.
@@ -836,44 +1009,8 @@ impl HardwareArbiter {
             return None;
         }
 
-        let lease_active = self.is_interactive_lease_active();
-        let thermal = self.thermal_state();
-
-        if !lease_active && matches!(thermal, ThermalState::Nominal | ThermalState::Fair) {
-            return None;
-        }
-
-        let mut batch_fast = if lease_active {
-            self.batch_fast_lane_cap_for(policy)
-        } else {
-            policy.fast_lanes.max(1)
-        };
-
-        let mut eff = if policy.use_ecores_for_coarse_batch {
-            policy.efficiency_lanes
-        } else {
-            0
-        };
-
-        match thermal {
-            ThermalState::Serious => {
-                batch_fast = ((batch_fast * 3) / 4).max(1);
-                if eff > 0 {
-                    eff = (eff / 2).max(1);
-                }
-            }
-            ThermalState::Critical => {
-                batch_fast = (batch_fast / 2).max(1);
-                eff = 0;
-            }
-            ThermalState::Nominal | ThermalState::Fair => {}
-        }
-
-        if fast_cores_only {
-            Some(batch_fast)
-        } else {
-            Some(batch_fast.saturating_add(eff).max(1))
-        }
+        self.batch_dispatch_limits(policy)
+            .effective_lane_cap(fast_cores_only)
     }
 
     /// Non-notifying variant of [`Self::sme2_reserved_for_limit`] safe to call while holding
@@ -1325,5 +1462,52 @@ mod tests {
                 .recv_timeout(Duration::from_secs(1))
                 .expect("batch waiter should wake once expired lease clears");
         });
+    }
+
+    #[test]
+    fn cached_reserved_super_lanes_and_batch_dispatch_limits_track_leases_and_thermals() {
+        let policy = m6_policy();
+        let arbiter = HardwareArbiter::with_policy(policy.clone());
+
+        assert_eq!(arbiter.reserved_super_lanes.load(Ordering::Acquire), 0);
+        let unleased = arbiter.batch_dispatch_limits(&policy);
+        assert!(!unleased.lease_active);
+        assert_eq!(unleased.reserved_super_lanes, 0);
+        assert_eq!(unleased.fast_lane_cap, 6);
+        assert_eq!(unleased.effective_lane_cap(true), None);
+        assert_eq!(unleased.effective_lane_cap(false), None);
+
+        {
+            let _guard = arbiter.acquire_interactive_lease("ui-cache", Duration::from_millis(200));
+
+            assert_eq!(arbiter.reserved_super_lanes.load(Ordering::Acquire), 2);
+            assert_eq!(arbiter.reserved_super_lanes(), 2);
+
+            let leased = arbiter.batch_dispatch_limits(&policy);
+            assert!(leased.lease_active);
+            assert_eq!(leased.reserved_super_lanes, 2);
+            assert_eq!(leased.fast_lane_cap, 4);
+            assert_eq!(leased.effective_lane_cap(true), Some(4));
+            assert_eq!(leased.effective_lane_cap(false), Some(10));
+
+            arbiter.set_thermal_override(Some(ThermalState::Critical));
+            let leased_crit = arbiter.batch_dispatch_limits(&policy);
+            assert!(leased_crit.lease_active);
+            assert_eq!(leased_crit.reserved_super_lanes, 2);
+            assert_eq!(leased_crit.fast_lane_cap, 4);
+            assert_eq!(leased_crit.effective_lane_cap(true), Some(2));
+            assert_eq!(leased_crit.effective_lane_cap(false), Some(2));
+            arbiter.set_thermal_override(None);
+        }
+
+        assert_eq!(arbiter.reserved_super_lanes.load(Ordering::Acquire), 0);
+        assert_eq!(arbiter.reserved_super_lanes(), 0);
+
+        // Verify natural TTL expiry also clears the cached `reserved_super_lanes` atomic.
+        arbiter.pulse_interactive_lease("ttl-cache", Duration::from_millis(20));
+        assert_eq!(arbiter.reserved_super_lanes.load(Ordering::Acquire), 2);
+        std::thread::sleep(Duration::from_millis(35));
+        assert_eq!(arbiter.reserved_super_lanes(), 0);
+        assert_eq!(arbiter.reserved_super_lanes.load(Ordering::Acquire), 0);
     }
 }

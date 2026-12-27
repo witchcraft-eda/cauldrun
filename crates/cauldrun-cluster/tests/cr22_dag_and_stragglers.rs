@@ -403,3 +403,175 @@ fn adaptive_straggler_speculation_cuts_tail_latency_and_migrates_checkpoints_on_
     w2.shutdown();
     coord.shutdown();
 }
+
+#[test]
+fn dag_executor_256_node_local_wave_runs_on_bounded_scheduler_threads() {
+    use std::collections::HashSet;
+    use std::sync::Mutex;
+
+    // Warm the global WorkScheduler once so steady-state wave execution spawns zero OS threads.
+    let sched = cauldrun_scheduler::WorkScheduler::global();
+    let max_expected_threads = sched.total_lanes();
+
+    let cas = Arc::new(LocalCas::in_memory());
+    let cache = Arc::new(TaskReceiptCache::new());
+    let exec = DagExecutor::new(cas.clone(), cache);
+
+    let tool = BlobDigest::compute(b"bounded-dag-tool-v1");
+    let shared_in = cas.put_with_retention(
+        b"shared-netlist-input".to_vec(),
+        RetentionPolicy::DiskCache { max_ttl: None },
+    );
+
+    let nodes: Vec<DagNode> = (0..256u32)
+        .map(|i| {
+            DagNode::new(format!("corner_{i:03}"), tool)
+                .with_inputs(vec![shared_in])
+                .with_params(i.to_le_bytes().to_vec())
+        })
+        .collect();
+    let dag = DagSpec::new(nodes);
+
+    let seen_threads: Mutex<HashSet<thread::ThreadId>> = Mutex::new(HashSet::new());
+    let executed = AtomicUsize::new(0);
+
+    let rep1 = exec
+        .execute_local(&dag, &ClusterCancelToken::none(), |node, inputs, store| {
+            seen_threads.lock().unwrap().insert(thread::current().id());
+            executed.fetch_add(1, Ordering::Relaxed);
+
+            let mut out = Vec::with_capacity(64);
+            out.extend_from_slice(node.id.as_bytes());
+            out.extend_from_slice(&node.params);
+            for d in inputs {
+                let b = store.get(d)?.expect("shared input present");
+                out.extend_from_slice(&b);
+            }
+            let digest = BlobDigest::compute(&out);
+            store.put_verified(digest, out)?;
+            Ok(DagNodeOutput {
+                output_blobs: vec![digest],
+                metadata: Vec::new(),
+            })
+        })
+        .expect("256-node local DAG succeeds");
+
+    assert_eq!(rep1.executed_nodes, 256);
+    assert_eq!(rep1.cache_hits, 0);
+    assert_eq!(executed.load(Ordering::Acquire), 256);
+
+    let thread_count = seen_threads.lock().unwrap().len();
+    assert!(
+        thread_count <= max_expected_threads,
+        "256-node local DAG wave used {thread_count} distinct threads, exceeding bounded WorkScheduler lanes ({max_expected_threads})"
+    );
+
+    // A second uncached 256-node wave must reuse the exact same persistent worker threads
+    // (total distinct ThreadIds across 512 uncached nodes remains `<= max_expected_threads`).
+    let nodes_wave2: Vec<DagNode> = (256..512u32)
+        .map(|i| {
+            DagNode::new(format!("corner_{i:03}"), tool)
+                .with_inputs(vec![shared_in])
+                .with_params(i.to_le_bytes().to_vec())
+        })
+        .collect();
+    let dag2 = DagSpec::new(nodes_wave2);
+    let rep_wave2 = exec
+        .execute_local(&dag2, &ClusterCancelToken::none(), |node, inputs, store| {
+            seen_threads.lock().unwrap().insert(thread::current().id());
+            let mut out = Vec::with_capacity(64);
+            out.extend_from_slice(node.id.as_bytes());
+            out.extend_from_slice(&node.params);
+            for d in inputs {
+                let b = store.get(d)?.expect("shared input present");
+                out.extend_from_slice(&b);
+            }
+            let digest = BlobDigest::compute(&out);
+            store.put_verified(digest, out)?;
+            Ok(DagNodeOutput {
+                output_blobs: vec![digest],
+                metadata: Vec::new(),
+            })
+        })
+        .expect("second 256-node local DAG succeeds");
+    assert_eq!(rep_wave2.executed_nodes, 256);
+    assert!(
+        seen_threads.lock().unwrap().len() <= max_expected_threads,
+        "512 local DAG nodes across two waves must reuse persistent bounded threads (saw {}, max {max_expected_threads})",
+        seen_threads.lock().unwrap().len()
+    );
+
+    // Warm re-run must hit 256/256 cache skips with zero re-execution.
+    let rep2 = exec
+        .execute_local(&dag, &ClusterCancelToken::none(), |_, _, _| {
+            panic!("warm 256-node DAG should be 100% cached")
+        })
+        .expect("warm 256-node DAG");
+    assert_eq!(rep2.executed_nodes, 0);
+    assert_eq!(rep2.cache_hits, 256);
+}
+
+#[test]
+fn pull_coordinator_pipelines_put_blob_uploads_across_frame_and_byte_windows() {
+    let root = TrustRoot::derive(b"cr22-pipeline-blobs-root");
+    let coord = PullCoordinator::bind(loopback(), root.clone()).expect("bind coordinator");
+
+    let worker = PullWorker::connect(
+        coord.local_addr(),
+        root.issue_worker_cert(AttestedClaims::personal("pipe-worker"))
+            .unwrap(),
+        WorkerCapabilities::detect_local("pipe-worker"),
+        Arc::new(BlobStore::in_memory()),
+        PoliteWorkstationConfig::default(),
+        |ctx, _payload| {
+            let mut checksum = 0u64;
+            for d in ctx.blob_digests() {
+                let bytes = ctx.blob(d).ok_or("missing pipelined blob")?;
+                checksum = checksum
+                    .wrapping_add(bytes.len() as u64)
+                    .wrapping_add(u64::from(bytes[0]));
+            }
+            Ok(checksum.to_le_bytes().to_vec())
+        },
+    )
+    .expect("connect pull worker");
+    assert!(coord.wait_for_workers(1, Duration::from_secs(2)));
+
+    // Attach 40 distinct blobs (~200 KiB each = ~8 MiB total) to exceed BOTH the 16-frame
+    // pipeline cap AND the 4 MiB in-flight byte window in a single `ensure_blobs_synced_locked`.
+    let mut job = ClusterJob::new(77, Vec::new());
+    let mut digests = Vec::with_capacity(40);
+    let mut expected_checksum = 0u64;
+
+    for idx in 0..40u8 {
+        let len = 200 * 1024 + (idx as usize) * 17;
+        let mut data = vec![idx.wrapping_add(1); len];
+        data[len - 1] = idx.wrapping_mul(3);
+        let d = job.add_blob(data);
+        digests.push(d);
+        expected_checksum = expected_checksum
+            .wrapping_add(len as u64)
+            .wrapping_add(u64::from(idx.wrapping_add(1)));
+    }
+    job.chunks
+        .push(ChunkSpec::with_blobs(0, digests, Vec::new()));
+
+    let rep1 = coord
+        .submit_job_with_policy(&job, &[], &ClusterCancelToken::none())
+        .expect("pipelined PutBlob job succeeds");
+    assert_eq!(rep1.blobs_uploaded, 40);
+    assert_eq!(
+        u64::from_le_bytes(rep1.results[0].payload.as_slice().try_into().unwrap()),
+        expected_checksum
+    );
+
+    // Second submission reuses all 40 synced blobs with zero uploads.
+    let rep2 = coord
+        .submit_job_with_policy(&job, &[], &ClusterCancelToken::none())
+        .expect("cached re-run succeeds");
+    assert_eq!(rep2.blobs_uploaded, 0);
+    assert_eq!(rep2.results[0].payload, rep1.results[0].payload);
+
+    worker.shutdown();
+    coord.shutdown();
+}

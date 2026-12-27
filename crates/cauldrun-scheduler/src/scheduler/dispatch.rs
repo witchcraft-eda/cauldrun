@@ -11,10 +11,11 @@ use super::autotune::{
     pop_autotune_scope, push_autotune_scope,
 };
 use super::context::{
-    CancelToken, Cancelled, DispatchOptions, JobPriority, TaskContext, current_ambient_cancel,
-    is_in_parallel_scope, with_ambient_context, with_driver_arena, with_fission_budget,
-    with_scoped_abort,
+    CachePadded, CancelToken, Cancelled, DispatchOptions, JobPriority, TaskContext,
+    current_ambient_cancel, is_in_parallel_scope, with_ambient_context, with_driver_arena,
+    with_fission_budget, with_scoped_abort, with_scoped_abort_chunk,
 };
+use super::deque::par_for_each_range_core;
 use super::worker::current_thread_lane_for;
 use super::{SyncMutPtr, WorkScheduler};
 use cauldrun_core::{MemStack, StackReq};
@@ -525,65 +526,65 @@ impl<'s, C> Dispatch<'s, C> {
         let first_err_idx = AtomicUsize::new(usize::MAX);
         let has_err = AtomicBool::new(false);
         let first_err: Mutex<Option<(usize, E)>> = Mutex::new(None);
-        let priority = opts.priority;
         let inner_opts = DispatchOptions {
-            cancel: CancelToken::None,
+            cancel: effective_cancel.clone(),
             ..opts
         };
 
-        let _ = with_ambient_context(priority, CancelToken::None, || {
-            self.scheduler
-                .par_for_each_with_options(n, inner_opts, |i, ctx| {
-                    if i >= first_err_idx.load(Ordering::Acquire) {
-                        return;
-                    }
+        // Pass `effective_cancel` into the `JobSlot` payload with `stop_on_cancel = false` so
+        // ambient priority/cancel TLS is installed once per worker drain instead of per index.
+        let _ = par_for_each_range_core(
+            &self.scheduler.core,
+            Some(self.scheduler),
+            n,
+            inner_opts,
+            false,
+            false,
+            |start, end, ctx| {
+                if start >= first_err_idx.load(Ordering::Acquire) {
+                    return;
+                }
 
-                    if C::MAPS_CANCEL && effective_cancel.is_cancelled() {
-                        first_err_idx.fetch_min(i, Ordering::AcqRel);
-                        let mut guard = first_err
-                            .lock()
-                            .unwrap_or_else(|poisoned| poisoned.into_inner());
-                        if guard.as_ref().is_none_or(|(prev, _)| i < *prev) {
-                            *guard = Some((
-                                i,
-                                self.cancel_policy
-                                    .make_cancel_err()
-                                    .expect("MAPS_CANCEL implies make_cancel_err returns Some"),
-                            ));
-                            has_err.store(true, Ordering::Release);
+                with_scoped_abort_chunk(&first_err_idx, |abort_idx| {
+                    for i in start..end {
+                        if i >= first_err_idx.load(Ordering::Acquire) {
+                            break;
                         }
-                        return;
-                    }
 
-                    let mut sub_ctx = TaskContext {
-                        stack: ctx.stack,
-                        lane_id: ctx.lane_id,
-                        is_fast_core: ctx.is_fast_core,
-                        cancel: &effective_cancel,
-                    };
-
-                    let res = with_scoped_abort(&first_err_idx, i, || {
-                        if matches!(effective_cancel, CancelToken::None) {
-                            f(i, &mut sub_ctx)
-                        } else {
-                            with_ambient_context(priority, effective_cancel.clone(), || {
-                                f(i, &mut sub_ctx)
-                            })
+                        if C::MAPS_CANCEL && ctx.cancel_token().is_cancelled() {
+                            first_err_idx.fetch_min(i, Ordering::AcqRel);
+                            let mut guard = first_err
+                                .lock()
+                                .unwrap_or_else(|poisoned| poisoned.into_inner());
+                            if guard.as_ref().is_none_or(|(prev, _)| i < *prev) {
+                                *guard = Some((
+                                    i,
+                                    self.cancel_policy
+                                        .make_cancel_err()
+                                        .expect("MAPS_CANCEL implies make_cancel_err returns Some"),
+                                ));
+                                has_err.store(true, Ordering::Release);
+                            }
+                            break;
                         }
-                    });
 
-                    if let Err(err) = res {
-                        first_err_idx.fetch_min(i, Ordering::AcqRel);
-                        let mut guard = first_err
-                            .lock()
-                            .unwrap_or_else(|poisoned| poisoned.into_inner());
-                        if guard.as_ref().is_none_or(|(prev, _)| i < *prev) {
-                            *guard = Some((i, err));
-                            has_err.store(true, Ordering::Release);
+                        abort_idx.set(i);
+
+                        if let Err(err) = f(i, ctx) {
+                            first_err_idx.fetch_min(i, Ordering::AcqRel);
+                            let mut guard = first_err
+                                .lock()
+                                .unwrap_or_else(|poisoned| poisoned.into_inner());
+                            if guard.as_ref().is_none_or(|(prev, _)| i < *prev) {
+                                *guard = Some((i, err));
+                                has_err.store(true, Ordering::Release);
+                            }
+                            break;
                         }
                     }
-                })
-        });
+                });
+            },
+        );
 
         if has_err.load(Ordering::Acquire) {
             let err = first_err
@@ -1899,48 +1900,146 @@ impl<'s, Init, C> LaneDispatch<'s, Init, C> {
             return res;
         }
 
+        let timer = AutoTuneTimer::start(self.dispatch.scheduler, self.dispatch.auto_tune_site, n);
         let lane_slots = self.dispatch.scheduler.total_lanes().max(1);
-        let states: Vec<Mutex<Option<S>>> = (0..lane_slots).map(|_| Mutex::new(None)).collect();
+        let states: Vec<CachePadded<Mutex<Option<S>>>> = (0..lane_slots)
+            .map(|_| CachePadded::new(Mutex::new(None)))
+            .collect();
         let init_lane = &self.init_lane;
+        let first_err_idx = AtomicUsize::new(usize::MAX);
+        let has_err = AtomicBool::new(false);
+        let first_err: Mutex<Option<(usize, E)>> = Mutex::new(None);
+        let inner_opts = DispatchOptions {
+            cancel: effective_cancel.clone(),
+            ..opts
+        };
 
-        self.dispatch.try_for_each_index(n, |i, ctx| {
-            let preferred = ctx.lane_id.min(states.len() - 1);
+        let _ = par_for_each_range_core(
+            &self.dispatch.scheduler.core,
+            Some(self.dispatch.scheduler),
+            n,
+            inner_opts,
+            false,
+            false,
+            |start, end, ctx| {
+                if start >= first_err_idx.load(Ordering::Acquire) {
+                    return;
+                }
 
-            let mut guard = match states[preferred].try_lock() {
-                Ok(g) => g,
-                Err(std::sync::TryLockError::Poisoned(p)) => p.into_inner(),
-                Err(std::sync::TryLockError::WouldBlock) => {
-                    let mut acquired = None;
-                    for offset in 1..states.len() {
-                        let idx = (preferred + offset) % states.len();
-                        match states[idx].try_lock() {
-                            Ok(g) => {
-                                acquired = Some(g);
-                                break;
+                let record_err = |idx: usize, err: E| {
+                    first_err_idx.fetch_min(idx, Ordering::AcqRel);
+                    let mut guard = first_err
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    if guard.as_ref().is_none_or(|(prev, _)| idx < *prev) {
+                        *guard = Some((idx, err));
+                        has_err.store(true, Ordering::Release);
+                    }
+                };
+
+                if C::MAPS_CANCEL && ctx.cancel_token().is_cancelled() {
+                    record_err(
+                        start,
+                        self.dispatch
+                            .cancel_policy
+                            .make_cancel_err()
+                            .expect("MAPS_CANCEL implies make_cancel_err returns Some"),
+                    );
+                    return;
+                }
+
+                // Acquire this worker's cache-padded lane mutex ONCE for the entire claimed range
+                // chunk `[start..end)` instead of locking/unlocking per element index.
+                let preferred = ctx.lane_id.min(states.len() - 1);
+                let mut lane_guard = match states[preferred].try_lock() {
+                    Ok(g) => g,
+                    Err(std::sync::TryLockError::Poisoned(p)) => p.into_inner(),
+                    Err(std::sync::TryLockError::WouldBlock) => {
+                        let mut acquired = None;
+                        for offset in 1..states.len() {
+                            let idx = (preferred + offset) % states.len();
+                            match states[idx].try_lock() {
+                                Ok(g) => {
+                                    acquired = Some(g);
+                                    break;
+                                }
+                                Err(std::sync::TryLockError::Poisoned(p)) => {
+                                    acquired = Some(p.into_inner());
+                                    break;
+                                }
+                                Err(std::sync::TryLockError::WouldBlock) => {}
                             }
-                            Err(std::sync::TryLockError::Poisoned(p)) => {
-                                acquired = Some(p.into_inner());
-                                break;
-                            }
-                            Err(std::sync::TryLockError::WouldBlock) => {}
+                        }
+
+                        acquired.unwrap_or_else(|| {
+                            states[preferred]
+                                .lock()
+                                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                        })
+                    }
+                };
+
+                if lane_guard.is_none() {
+                    match init_lane() {
+                        Ok(val) => *lane_guard = Some(val),
+                        Err(err) => {
+                            record_err(start, err);
+                            return;
                         }
                     }
-
-                    acquired.unwrap_or_else(|| {
-                        states[preferred]
-                            .lock()
-                            .unwrap_or_else(|poisoned| poisoned.into_inner())
-                    })
                 }
-            };
 
-            if guard.is_none() {
-                *guard = Some(init_lane()?);
+                let state = lane_guard.as_mut().expect("lane state initialized");
+
+                with_scoped_abort_chunk(&first_err_idx, |abort_idx| {
+                    for i in start..end {
+                        if i >= first_err_idx.load(Ordering::Acquire) {
+                            break;
+                        }
+
+                        if C::MAPS_CANCEL && ctx.cancel_token().is_cancelled() {
+                            record_err(
+                                i,
+                                self.dispatch
+                                    .cancel_policy
+                                    .make_cancel_err()
+                                    .expect("MAPS_CANCEL implies make_cancel_err returns Some"),
+                            );
+                            break;
+                        }
+
+                        abort_idx.set(i);
+
+                        if let Err(err) = f(i, state, ctx) {
+                            record_err(i, err);
+                            break;
+                        }
+                    }
+                });
+            },
+        );
+
+        if has_err.load(Ordering::Acquire) {
+            let err = first_err
+                .into_inner()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .map(|(_, e)| e);
+
+            if let Some(e) = err {
+                if C::MAPS_CANCEL && effective_cancel.is_cancelled() {
+                    self.dispatch
+                        .scheduler
+                        .core
+                        .stats
+                        .cancelled_jobs
+                        .fetch_add(1, Ordering::Relaxed);
+                }
+                return Err(e);
             }
+        }
 
-            let state = guard.as_mut().expect("lane state initialized");
-            f(i, state, ctx)
-        })
+        timer.finish_ok();
+        Ok(())
     }
 
     /// Fallible parallel loop over disjoint mutable elements of `slice` with reusable per-lane state `S`.
@@ -2336,5 +2435,77 @@ mod tests {
         sched.par_first_touch_fill(&mut buf, 42.5);
 
         assert!(buf.iter().all(|&v| v == 42.5));
+    }
+
+    #[test]
+    fn lane_dispatch_locks_once_per_claimed_chunk_and_hoists_cancel_tls() {
+        use super::CachePadded;
+        use std::sync::Mutex;
+
+        assert!(std::mem::size_of::<CachePadded<Mutex<Option<usize>>>>() >= 128);
+
+        let sched = WorkScheduler::with_policy(test_policy(4, 0));
+        let n = 256usize;
+        let grain = 16usize;
+
+        // Track `(state_addr, thread_id)` observed at every index; within any grain-aligned
+        // chunk `[c*grain .. (c+1)*grain)`, locking once per claimed range chunk guarantees
+        // every index in that chunk runs on the exact same lane state & thread contiguously.
+        let state_addrs: Vec<AtomicUsize> = (0..n).map(|_| AtomicUsize::new(0)).collect();
+        let flag = Arc::new(AtomicBool::new(false));
+        let tok = CancelToken::flag(Arc::clone(&flag));
+
+        sched
+            .interactive()
+            .grain(grain)
+            .cancel(tok.clone())
+            .with_lane_state(|| Ok::<Box<usize>, &'static str>(Box::new(0)))
+            .try_for_each_index(n, |i, state, ctx| {
+                assert!(!ctx.is_cancelled());
+                assert!(!is_ambient_cancelled());
+                **state += 1;
+                state_addrs[i].store(std::ptr::from_ref(&**state).addr(), Ordering::Relaxed);
+                Ok(())
+            })
+            .unwrap();
+
+        for chunk in state_addrs.chunks(grain) {
+            let first = chunk[0].load(Ordering::Acquire);
+            assert_ne!(first, 0);
+            for slot in chunk {
+                assert_eq!(
+                    slot.load(Ordering::Acquire),
+                    first,
+                    "all items in one grain={grain} chunk must share the single chunk-locked lane state"
+                );
+            }
+        }
+
+        // Verify `try_for_each_index` with hoisted ambient `CancelToken` propagates mid-flight
+        // cancellation to both `ctx.is_cancelled()` and `is_ambient_cancelled()` and maps cleanly.
+        let saw_ambient_cancel = AtomicBool::new(false);
+        let cancel_err: Result<(), &'static str> = sched
+            .interactive()
+            .grain(4)
+            .cancel(tok)
+            .on_cancel(|| "mapped-cancel")
+            .try_for_each_index(64, |i, ctx| {
+                if i == 2 {
+                    flag.store(true, Ordering::Release);
+                }
+                if is_ambient_cancelled() {
+                    saw_ambient_cancel.store(true, Ordering::Release);
+                }
+                if ctx.is_cancelled() {
+                    return Err("item-saw-cancel");
+                }
+                thread::sleep(Duration::from_micros(200));
+                Ok(())
+            });
+        assert!(cancel_err.is_err());
+        assert!(
+            saw_ambient_cancel.load(Ordering::Acquire),
+            "hoisted CancelToken must be visible through ambient TLS inside worker drains"
+        );
     }
 }

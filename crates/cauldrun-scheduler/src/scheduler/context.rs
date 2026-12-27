@@ -522,7 +522,7 @@ pub(super) fn ensure_arena_capacity(arena: &mut MemBuffer, req: StackReq) {
 
 struct ScopedAbortFrame {
     first_err_idx: *const AtomicUsize,
-    item_idx: usize,
+    item_idx: Cell<usize>,
     parent: *const ScopedAbortFrame,
 }
 
@@ -541,10 +541,11 @@ pub(super) fn is_scoped_abort_active() -> bool {
     let mut cur = ACTIVE_SCOPED_ABORT.get();
     while !cur.is_null() {
         // SAFETY: `ACTIVE_SCOPED_ABORT` only links immutable stack frames created by
-        // `with_scoped_abort`, each unlinked via RAII before its stack frame exits.
+        // `with_scoped_abort` / `with_scoped_abort_chunk`, each unlinked via RAII before its
+        // stack frame exits.
         let frame = unsafe { &*cur };
         let err_idx = unsafe { &*frame.first_err_idx }.load(Ordering::Acquire);
-        if frame.item_idx >= err_idx {
+        if frame.item_idx.get() >= err_idx {
             return true;
         }
         cur = frame.parent;
@@ -560,10 +561,23 @@ pub(super) fn with_scoped_abort<R>(
     item_idx: usize,
     f: impl FnOnce() -> R,
 ) -> R {
+    with_scoped_abort_chunk(first_err_idx, |cursor| {
+        cursor.set(item_idx);
+        f()
+    })
+}
+
+/// Install a zero-allocation stack abort frame once per claimed range chunk, allowing the inner
+/// item loop to advance the active index with a single stack `Cell::set` (zero TLS traffic).
+#[inline]
+pub(super) fn with_scoped_abort_chunk<R>(
+    first_err_idx: &AtomicUsize,
+    f: impl FnOnce(&Cell<usize>) -> R,
+) -> R {
     let parent = ACTIVE_SCOPED_ABORT.get();
     let frame = ScopedAbortFrame {
         first_err_idx: first_err_idx as *const AtomicUsize,
-        item_idx,
+        item_idx: Cell::new(0),
         parent,
     };
 
@@ -576,7 +590,7 @@ pub(super) fn with_scoped_abort<R>(
 
     let _restore = Restore(parent);
     ACTIVE_SCOPED_ABORT.set(&frame);
-    f()
+    f(&frame.item_idx)
 }
 
 pub(super) fn prewarm_driver_arena_tls(base_bytes: usize, align: usize) {

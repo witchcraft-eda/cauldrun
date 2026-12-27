@@ -32,7 +32,9 @@ use crate::policy::SchedulerPolicy;
 use crate::sme2::Sme2Governor;
 use cauldrun_core::{Executor, LANE_ALIGN, MemStack, ParallelBackend, StackReq};
 use context::{SchedulerStats, prewarm_driver_arena_tls, touch_ambient_tls};
-use deque::{JobSlot, SLOTS_PER_LANE, SchedulerPartitionTable, par_for_each_core};
+use deque::{
+    JobSlot, SLOTS_PER_LANE, SchedulerPartitionTable, par_for_each_core, par_for_each_range_core,
+};
 use std::cell::UnsafeCell;
 use std::mem::{ManuallyDrop, MaybeUninit};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
@@ -451,10 +453,11 @@ impl WorkScheduler {
         let mut base = self.fast_lanes();
 
         if current_ambient_priority() == Some(JobPriority::Batch) {
-            let arbiter = self.core.arbiter();
-            if arbiter.is_interactive_lease_active() {
-                base = base.min(arbiter.batch_fast_lane_cap_for(&self.core.policy));
-            }
+            base = base.min(
+                self.core
+                    .arbiter()
+                    .batch_fast_lane_cap_for(&self.core.policy),
+            );
         }
 
         if let Some(cap) = current_lane_cap() {
@@ -849,7 +852,7 @@ impl WorkScheduler {
             (0..n).map(|_| SlotCell(UnsafeCell::new(None))).collect();
 
         let inner_opts = DispatchOptions {
-            cancel: CancelToken::None,
+            cancel: effective_cancel,
             max_lanes: if pre_cancelled {
                 Some(1)
             } else {
@@ -857,36 +860,46 @@ impl WorkScheduler {
             },
             ..opts
         };
-        let priority = opts.priority;
-        let _ = with_ambient_context(priority, CancelToken::None, || {
-            self.par_for_each_with_options(n, inner_opts, |i, ctx| {
-                if i >= first_err_idx.load(Ordering::Acquire) {
+
+        let _ = par_for_each_range_core(
+            &self.core,
+            Some(self),
+            n,
+            inner_opts,
+            false,
+            false,
+            |start, end, ctx| {
+                if start >= first_err_idx.load(Ordering::Acquire) {
                     return;
                 }
-                let mut sub_ctx = TaskContext {
-                    stack: ctx.stack,
-                    lane_id: ctx.lane_id,
-                    is_fast_core: ctx.is_fast_core,
-                    cancel: &effective_cancel,
-                };
-                let res = context::with_scoped_abort(&first_err_idx, i, || {
-                    if matches!(effective_cancel, CancelToken::None) {
-                        f(i, &mut sub_ctx)
-                    } else {
-                        with_ambient_context(priority, effective_cancel.clone(), || {
-                            f(i, &mut sub_ctx)
-                        })
+
+                context::with_scoped_abort_chunk(&first_err_idx, |abort_idx| {
+                    for (offset, slot) in slots[start..end].iter().enumerate() {
+                        let i = start + offset;
+                        if i >= first_err_idx.load(Ordering::Acquire) {
+                            break;
+                        }
+
+                        abort_idx.set(i);
+                        let res = f(i, ctx);
+                        let is_err = res.is_err();
+
+                        if is_err {
+                            first_err_idx.fetch_min(i, Ordering::AcqRel);
+                        }
+
+                        // SAFETY: each index `i` in `0..n` is claimed at most once across all workers.
+                        unsafe {
+                            *slot.0.get() = Some(res);
+                        }
+
+                        if is_err {
+                            break;
+                        }
                     }
                 });
-                if res.is_err() {
-                    first_err_idx.fetch_min(i, Ordering::AcqRel);
-                }
-                // SAFETY: each index `i` in `0..n` is claimed at most once across all workers.
-                unsafe {
-                    *slots[i].0.get() = Some(res);
-                }
-            })
-        });
+            },
+        );
 
         let mut out = Vec::with_capacity(n);
         let mut first_err: Option<E> = None;
@@ -963,41 +976,126 @@ impl WorkScheduler {
             })
         } else {
             let lane_slots = self.total_lanes().max(1);
-            let states: Vec<Mutex<Option<S>>> = (0..lane_slots).map(|_| Mutex::new(None)).collect();
-            self.par_try_map_indexed(n, opts, |i, ctx| {
-                let preferred = ctx.lane_id.min(states.len() - 1);
-                let mut guard = match states[preferred].try_lock() {
-                    Ok(g) => g,
-                    Err(std::sync::TryLockError::Poisoned(p)) => p.into_inner(),
-                    Err(std::sync::TryLockError::WouldBlock) => {
-                        let mut acquired = None;
-                        for offset in 1..states.len() {
-                            let idx = (preferred + offset) % states.len();
-                            match states[idx].try_lock() {
-                                Ok(g) => {
-                                    acquired = Some(g);
-                                    break;
+            let states: Vec<CachePadded<Mutex<Option<S>>>> = (0..lane_slots)
+                .map(|_| CachePadded::new(Mutex::new(None)))
+                .collect();
+            let first_err_idx = AtomicUsize::new(usize::MAX);
+
+            struct SlotCell<T>(UnsafeCell<Option<T>>);
+            // SAFETY: Each slot `i` in `0..n` is written at most once by the unique worker claiming
+            // index `i`, and only read after `par_for_each_range_core` joins all workers.
+            unsafe impl<T: Send> Sync for SlotCell<T> {}
+
+            let slots: Vec<SlotCell<Result<R, E>>> =
+                (0..n).map(|_| SlotCell(UnsafeCell::new(None))).collect();
+
+            let inner_opts = DispatchOptions {
+                cancel: effective_cancel,
+                ..opts
+            };
+
+            let _ = par_for_each_range_core(
+                &self.core,
+                Some(self),
+                n,
+                inner_opts,
+                false,
+                false,
+                |start, end, ctx| {
+                    if start >= first_err_idx.load(Ordering::Acquire) {
+                        return;
+                    }
+
+                    // Acquire this lane's cache-padded mutex ONCE per claimed range chunk `[start..end)`.
+                    let preferred = ctx.lane_id.min(states.len() - 1);
+                    let mut guard = match states[preferred].try_lock() {
+                        Ok(g) => g,
+                        Err(std::sync::TryLockError::Poisoned(p)) => p.into_inner(),
+                        Err(std::sync::TryLockError::WouldBlock) => {
+                            let mut acquired = None;
+                            for offset in 1..states.len() {
+                                let idx = (preferred + offset) % states.len();
+                                match states[idx].try_lock() {
+                                    Ok(g) => {
+                                        acquired = Some(g);
+                                        break;
+                                    }
+                                    Err(std::sync::TryLockError::Poisoned(p)) => {
+                                        acquired = Some(p.into_inner());
+                                        break;
+                                    }
+                                    Err(std::sync::TryLockError::WouldBlock) => {}
                                 }
-                                Err(std::sync::TryLockError::Poisoned(p)) => {
-                                    acquired = Some(p.into_inner());
-                                    break;
+                            }
+                            acquired.unwrap_or_else(|| {
+                                states[preferred]
+                                    .lock()
+                                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                            })
+                        }
+                    };
+
+                    if guard.is_none() {
+                        match init_lane() {
+                            Ok(val) => *guard = Some(val),
+                            Err(err) => {
+                                first_err_idx.fetch_min(start, Ordering::AcqRel);
+                                // SAFETY: unique worker claimed `start`.
+                                unsafe {
+                                    *slots[start].0.get() = Some(Err(err));
                                 }
-                                Err(std::sync::TryLockError::WouldBlock) => {}
+                                return;
                             }
                         }
-                        acquired.unwrap_or_else(|| {
-                            states[preferred]
-                                .lock()
-                                .unwrap_or_else(|poisoned| poisoned.into_inner())
-                        })
                     }
-                };
-                if guard.is_none() {
-                    *guard = Some(init_lane()?);
+
+                    let state = guard.as_mut().expect("lane state initialized");
+
+                    context::with_scoped_abort_chunk(&first_err_idx, |abort_idx| {
+                        for (offset, slot) in slots[start..end].iter().enumerate() {
+                            let i = start + offset;
+                            if i >= first_err_idx.load(Ordering::Acquire) {
+                                break;
+                            }
+
+                            abort_idx.set(i);
+                            let res = f(i, state, ctx);
+                            let is_err = res.is_err();
+
+                            if is_err {
+                                first_err_idx.fetch_min(i, Ordering::AcqRel);
+                            }
+
+                            // SAFETY: each index `i` in `0..n` is claimed at most once.
+                            unsafe {
+                                *slot.0.get() = Some(res);
+                            }
+
+                            if is_err {
+                                break;
+                            }
+                        }
+                    });
+                },
+            );
+
+            let mut out = Vec::with_capacity(n);
+            let mut first_err: Option<E> = None;
+            for slot in slots {
+                if let Some(res) = slot.0.into_inner() {
+                    match res {
+                        Ok(v) if first_err.is_none() => out.push(v),
+                        Ok(_) => {}
+                        Err(e) if first_err.is_none() => first_err = Some(e),
+                        Err(_) => {}
+                    }
                 }
-                let state = guard.as_mut().expect("lane state initialized");
-                f(i, state, ctx)
-            })
+            }
+            if let Some(e) = first_err {
+                return Err(e);
+            }
+            debug_assert_eq!(out.len(), n);
+            Ok(out)
         }
     }
 
