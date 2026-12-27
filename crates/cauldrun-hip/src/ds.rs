@@ -20,6 +20,8 @@
 /// - Real: `ds_from_f32`, `ds_quick_two_sum`, `ds_two_sum`, `ds_two_prod`, `ds_add`, `ds_sub`,
 ///   `ds_mul`, `ds_div`, `ds_sqrt`, `ds_fma`, `ds_ldexp`, `ds_exp`, `ds_log`, `ds_sin`, `ds_cos`,
 ///   `ds_sincos`
+/// - RDNA 4 `VOPD` 2-way ILP real/complex pairs: `ds_add2`, `ds_sub2`, `ds_mul2`, `ds_fma2`,
+///   `dsc_mul2`
 /// - Complex (`struct ds_complex { float2 re; float2 im; }`): `dsc_make`, `dsc_from_f32`,
 ///   `dsc_add`, `dsc_sub`, `dsc_mul`, `dsc_div`, `dsc_conj`, `dsc_abs`, `dsc_fma`, `dsc_exp_i`
 pub const DS_FLOAT2_HIP_HEADER: &str = r#"
@@ -348,6 +350,203 @@ __device__ __forceinline__ ds_complex dsc_exp_i(float2 theta) {
     float2 s, c;
     ds_sincos(theta, &s, &c);
     return dsc_make(c, s);
+}
+
+// ---- RDNA 4 (gfx12xx) VOPD Dual-Issue 2-Way ILP Double-Single Primitives ----
+// Interleaves two independent ~48-bit double-single operations per wave32 lane with straight-line
+// branchless EFTs using strict IEEE-754 `__fadd_rn` / `__fmul_rn` / `__fmaf_rn` intrinsics so
+// LLVM's AMDGPU VOPD pass pairs independent FP32 instructions into hardware `v_dual_*_f32`.
+
+__device__ __forceinline__ float2 ds_sanitize_finite_bl(float lead, float2 val) {
+    unsigned int lb = __float_as_uint(lead);
+    unsigned int vb = __float_as_uint(val.x);
+    unsigned int lead_fin = ((lb & 0x7f800000u) != 0x7f800000u) ? 0xffffffffu : 0u;
+    unsigned int val_fin = ((vb & 0x7f800000u) != 0x7f800000u) ? 0xffffffffu : 0u;
+    unsigned int hi_b = (vb & lead_fin) | (lb & ~lead_fin);
+    unsigned int lo_b = __float_as_uint(val.y) & (lead_fin & val_fin);
+    return ds_make(__uint_as_float(hi_b), __uint_as_float(lo_b));
+}
+
+__device__ __forceinline__ void ds_add2_raw(
+    float2 a0,
+    float2 b0,
+    float2 a1,
+    float2 b1,
+    float2* out0,
+    float2* out1,
+    float* lead0,
+    float* lead1)
+{
+    // Interleaved Knuth TwoSum(a.x, b.x) for lanes 0 and 1.
+    float s0x = __fadd_rn(a0.x, b0.x);
+    float s1x = __fadd_rn(a1.x, b1.x);
+    float bb0 = __fadd_rn(s0x, -a0.x);
+    float bb1 = __fadd_rn(s1x, -a1.x);
+    float d0a = __fadd_rn(s0x, -bb0);
+    float d1a = __fadd_rn(s1x, -bb1);
+    float e0a = __fadd_rn(a0.x, -d0a);
+    float e1a = __fadd_rn(a1.x, -d1a);
+    float e0b = __fadd_rn(b0.x, -bb0);
+    float e1b = __fadd_rn(b1.x, -bb1);
+    float s0y = __fadd_rn(e0a, e0b);
+    float s1y = __fadd_rn(e1a, e1b);
+
+    // Interleaved Knuth TwoSum(a.y, b.y) for lanes 0 and 1.
+    float t0x = __fadd_rn(a0.y, b0.y);
+    float t1x = __fadd_rn(a1.y, b1.y);
+    float tb0 = __fadd_rn(t0x, -a0.y);
+    float tb1 = __fadd_rn(t1x, -a1.y);
+    float td0 = __fadd_rn(t0x, -tb0);
+    float td1 = __fadd_rn(t1x, -tb1);
+    float te0a = __fadd_rn(a0.y, -td0);
+    float te1a = __fadd_rn(a1.y, -td1);
+    float te0b = __fadd_rn(b0.y, -tb0);
+    float te1b = __fadd_rn(b1.y, -tb1);
+    float t0y = __fadd_rn(te0a, te0b);
+    float t1y = __fadd_rn(te1a, te1b);
+
+    // Interleaved renormalization (QuickTwoSum x2).
+    float c0 = __fadd_rn(s0y, t0x);
+    float c1 = __fadd_rn(s1y, t1x);
+    float v0x = __fadd_rn(s0x, c0);
+    float v1x = __fadd_rn(s1x, c1);
+    float v0q = __fadd_rn(v0x, -s0x);
+    float v1q = __fadd_rn(v1x, -s1x);
+    float v0y = __fadd_rn(c0, -v0q);
+    float v1y = __fadd_rn(c1, -v1q);
+
+    float w0 = __fadd_rn(t0y, v0y);
+    float w1 = __fadd_rn(t1y, v1y);
+    float r0x = __fadd_rn(v0x, w0);
+    float r1x = __fadd_rn(v1x, w1);
+    float r0q = __fadd_rn(r0x, -v0x);
+    float r1q = __fadd_rn(r1x, -v1x);
+    float r0y = __fadd_rn(w0, -r0q);
+    float r1y = __fadd_rn(w1, -r1q);
+
+    *lead0 = s0x;
+    *lead1 = s1x;
+    *out0 = ds_make(r0x, r0y);
+    *out1 = ds_make(r1x, r1y);
+}
+
+__device__ __forceinline__ void ds_mul2_raw(
+    float2 a0,
+    float2 b0,
+    float2 a1,
+    float2 b1,
+    float2* out0,
+    float2* out1,
+    float* lead0,
+    float* lead1)
+{
+    // Interleaved Dekker TwoProd(a.x, b.x) + cross-term FMAs + QuickTwoSum.
+    float p0x = __fmul_rn(a0.x, b0.x);
+    float p1x = __fmul_rn(a1.x, b1.x);
+    float p0y = __fmaf_rn(a0.x, b0.x, -p0x);
+    float p1y = __fmaf_rn(a1.x, b1.x, -p1x);
+    float c0 = __fmaf_rn(a0.y, b0.x, p0y);
+    float c1 = __fmaf_rn(a1.y, b1.x, p1y);
+    c0 = __fmaf_rn(a0.x, b0.y, c0);
+    c1 = __fmaf_rn(a1.x, b1.y, c1);
+    float r0x = __fadd_rn(p0x, c0);
+    float r1x = __fadd_rn(p1x, c1);
+    float q0 = __fadd_rn(r0x, -p0x);
+    float q1 = __fadd_rn(r1x, -p1x);
+    float r0y = __fadd_rn(c0, -q0);
+    float r1y = __fadd_rn(c1, -q1);
+
+    *lead0 = p0x;
+    *lead1 = p1x;
+    *out0 = ds_make(r0x, r0y);
+    *out1 = ds_make(r1x, r1y);
+}
+
+__device__ __forceinline__ void ds_add2(
+    float2 a0,
+    float2 b0,
+    float2 a1,
+    float2 b1,
+    float2* out0,
+    float2* out1)
+{
+    float2 r0, r1;
+    float l0, l1;
+    ds_add2_raw(a0, b0, a1, b1, &r0, &r1, &l0, &l1);
+    *out0 = ds_sanitize_finite_bl(l0, r0);
+    *out1 = ds_sanitize_finite_bl(l1, r1);
+}
+
+__device__ __forceinline__ void ds_sub2(
+    float2 a0,
+    float2 b0,
+    float2 a1,
+    float2 b1,
+    float2* out0,
+    float2* out1)
+{
+    ds_add2(a0, ds_neg(b0), a1, ds_neg(b1), out0, out1);
+}
+
+__device__ __forceinline__ void ds_mul2(
+    float2 a0,
+    float2 b0,
+    float2 a1,
+    float2 b1,
+    float2* out0,
+    float2* out1)
+{
+    float2 r0, r1;
+    float l0, l1;
+    ds_mul2_raw(a0, b0, a1, b1, &r0, &r1, &l0, &l1);
+    *out0 = ds_sanitize_finite_bl(l0, r0);
+    *out1 = ds_sanitize_finite_bl(l1, r1);
+}
+
+__device__ __forceinline__ void ds_fma2(
+    float2 a0,
+    float2 b0,
+    float2 c0,
+    float2 a1,
+    float2 b1,
+    float2 c1,
+    float2* out0,
+    float2* out1)
+{
+    float2 p0, p1, r0, r1;
+    float lp0, lp1, ls0, ls1;
+    ds_mul2_raw(a0, b0, a1, b1, &p0, &p1, &lp0, &lp1);
+    ds_add2_raw(p0, c0, p1, c1, &r0, &r1, &ls0, &ls1);
+    float f0 = __fadd_rn(lp0, c0.x);
+    float f1 = __fadd_rn(lp1, c1.x);
+    *out0 = ds_sanitize_finite_bl(f0, r0);
+    *out1 = ds_sanitize_finite_bl(f1, r1);
+}
+
+__device__ __forceinline__ void dsc_mul2(
+    ds_complex a0,
+    ds_complex b0,
+    ds_complex a1,
+    ds_complex b1,
+    ds_complex* out0,
+    ds_complex* out1)
+{
+    float2 rr0, rr1, ii0, ii1, ri0, ri1, ir0, ir1;
+    float lrr0, lrr1, lii0, lii1, lri0, lri1, lir0, lir1;
+    ds_mul2_raw(a0.re, b0.re, a1.re, b1.re, &rr0, &rr1, &lrr0, &lrr1);
+    ds_mul2_raw(a0.im, b0.im, a1.im, b1.im, &ii0, &ii1, &lii0, &lii1);
+    ds_mul2_raw(a0.re, b0.im, a1.re, b1.im, &ri0, &ri1, &lri0, &lri1);
+    ds_mul2_raw(a0.im, b0.re, a1.im, b1.re, &ir0, &ir1, &lir0, &lir1);
+    float2 re0, re1, im0, im1;
+    float lre0, lre1, lim0, lim1;
+    ds_add2_raw(rr0, ds_neg(ii0), rr1, ds_neg(ii1), &re0, &re1, &lre0, &lre1);
+    ds_add2_raw(ri0, ir0, ri1, ir1, &im0, &im1, &lim0, &lim1);
+    float fre0 = __fadd_rn(lrr0, -lii0);
+    float fre1 = __fadd_rn(lrr1, -lii1);
+    float fim0 = __fadd_rn(lri0, lir0);
+    float fim1 = __fadd_rn(lri1, lir1);
+    *out0 = dsc_make(ds_sanitize_finite_bl(fre0, re0), ds_sanitize_finite_bl(fim0, im0));
+    *out1 = dsc_make(ds_sanitize_finite_bl(fre1, re1), ds_sanitize_finite_bl(fim1, im1));
 }
 "#;
 

@@ -2,16 +2,42 @@
 //! ([`HipGraphExec`]) eliminating per-kernel CPU dispatch overhead across iterative GPU loops.
 #![deny(unsafe_op_in_unsafe_fn)]
 
-use crate::{HipError, HipFlight};
+use crate::{Dim3, HipError, HipFlight, HipKernelArgs};
 
 #[cfg(all(any(target_os = "windows", target_os = "linux"), not(miri)))]
 mod imp {
     use super::*;
-    use crate::ffi::{RawGraph, RawGraphExec, RawStream};
+    use crate::ffi::{CapturedKernelMeta, RawGraph, RawGraphExec, RawStream};
+    use std::cell::RefCell;
     use std::fmt;
+
+    thread_local! {
+        static CAPTURE_KERNELS: RefCell<Option<(usize, Vec<CapturedKernelMeta>)>> =
+            const { RefCell::new(None) };
+    }
+
+    #[inline]
+    pub(crate) fn is_capture_recording_for(stream_addr: usize) -> bool {
+        CAPTURE_KERNELS.with(|slot| {
+            slot.borrow()
+                .as_ref()
+                .is_some_and(|(addr, _)| *addr == stream_addr)
+        })
+    }
+
+    pub(crate) fn record_captured_kernel_launch(stream_addr: usize, meta: CapturedKernelMeta) {
+        CAPTURE_KERNELS.with(|slot| {
+            if let Some((addr, ref mut vec)) = *slot.borrow_mut()
+                && addr == stream_addr
+            {
+                vec.push(meta);
+            }
+        });
+    }
 
     struct CaptureGuard<'a> {
         stream: &'a RawStream,
+        prev_recorder: Option<(usize, Vec<CapturedKernelMeta>)>,
         active: bool,
     }
 
@@ -20,6 +46,10 @@ mod imp {
             if self.active {
                 self.stream.abort_capture();
             }
+            let prev = self.prev_recorder.take();
+            CAPTURE_KERNELS.with(|slot| {
+                *slot.borrow_mut() = prev;
+            });
         }
     }
 
@@ -29,13 +59,22 @@ mod imp {
     {
         let stream = flight.raw_stream();
         stream.begin_capture()?;
+        let stream_addr = stream.raw as usize;
+        let prev_recorder =
+            CAPTURE_KERNELS.with(|slot| slot.borrow_mut().replace((stream_addr, Vec::new())));
         let mut guard = CaptureGuard {
             stream,
+            prev_recorder,
             active: true,
         };
         f(flight)?;
         guard.active = false;
-        let raw = stream.end_capture()?;
+        let prev = guard.prev_recorder.take();
+        let captured_kernels = CAPTURE_KERNELS
+            .with(|slot| std::mem::replace(&mut *slot.borrow_mut(), prev))
+            .map(|(_, vec)| vec)
+            .unwrap_or_default();
+        let raw = stream.end_capture(captured_kernels)?;
         Ok(HipGraph { raw })
     }
 
@@ -59,6 +98,13 @@ mod imp {
         #[inline]
         pub fn node_count(&self) -> usize {
             self.raw.node_count()
+        }
+
+        /// Number of GPU kernel nodes captured in this graph (selectable by zero-based index for
+        /// [`HipGraphExec::update_kernel_node_params`]).
+        #[inline]
+        pub fn kernel_node_count(&self) -> usize {
+            self.raw.kernel_node_count()
         }
 
         /// Instantiate this captured graph into a replayable executable [`HipGraphExec`].
@@ -102,6 +148,81 @@ mod imp {
             self.raw.node_count()
         }
 
+        /// Number of GPU kernel nodes in the instantiated graph.
+        #[inline]
+        pub fn kernel_node_count(&self) -> usize {
+            self.raw.kernel_node_count()
+        }
+
+        /// Return `true` when in-place kernel parameter mutation
+        /// (`hipGraphExecKernelNodeSetParams`) is supported by the loaded HIP runtime.
+        #[inline]
+        pub fn supports_kernel_param_update(&self) -> bool {
+            self.raw.supports_kernel_param_update()
+        }
+
+        /// Mutate the kernel argument list of kernel node `kernel_node_index` (zero-based capture
+        /// order) in place via `hipGraphExecKernelNodeSetParams`, without re-instantiating the
+        /// graph and with zero Rust heap allocations (typically `< 2 µs`).
+        ///
+        /// Preserves the node's captured `grid`, `block`, and dynamic `shared_mem_bytes` geometry.
+        /// Updated device addresses and scalar arguments take effect on subsequent [`Self::launch`]
+        /// calls; callers remain responsible for keeping any referenced buffers alive and
+        /// race-free when invoking `unsafe fn launch`.
+        ///
+        /// # Errors
+        ///
+        /// Returns [`HipError::Unavailable`] if `hipGraphExecKernelNodeSetParams` is unavailable,
+        /// [`HipError::InvalidArgument`] if `kernel_node_index` is out of bounds or `args` does
+        /// not match the captured kernel's parameter count/word widths, or
+        /// [`HipError::ExecutionFailed`] if the HIP runtime rejects the update.
+        pub fn update_kernel_node_params(
+            &mut self,
+            kernel_node_index: usize,
+            args: &HipKernelArgs,
+        ) -> Result<(), HipError> {
+            args.with_param_ptrs(|param_ptrs| {
+                self.raw.update_kernel_node_params(
+                    kernel_node_index,
+                    None,
+                    None,
+                    None,
+                    args.arg_word_lens(),
+                    param_ptrs,
+                )
+            })
+        }
+
+        /// Mutate the launch geometry (`grid`, `block`, `shared_mem_bytes`) and kernel argument
+        /// list (`args`) of kernel node `kernel_node_index` in place via
+        /// `hipGraphExecKernelNodeSetParams`, without re-instantiating the graph.
+        ///
+        /// # Errors
+        ///
+        /// Returns [`HipError::Unavailable`] if `hipGraphExecKernelNodeSetParams` is unavailable,
+        /// [`HipError::InvalidArgument`] if `kernel_node_index`, geometry, LDS size, or `args`
+        /// fails validation, or [`HipError::ExecutionFailed`] if the HIP runtime rejects the
+        /// update.
+        pub fn update_kernel_node_launch_params(
+            &mut self,
+            kernel_node_index: usize,
+            grid: Dim3,
+            block: Dim3,
+            shared_mem_bytes: u32,
+            args: &HipKernelArgs,
+        ) -> Result<(), HipError> {
+            args.with_param_ptrs(|param_ptrs| {
+                self.raw.update_kernel_node_params(
+                    kernel_node_index,
+                    Some([grid.x, grid.y, grid.z]),
+                    Some([block.x, block.y, block.z]),
+                    Some(shared_mem_bytes),
+                    args.arg_word_lens(),
+                    param_ptrs,
+                )
+            })
+        }
+
         /// Pre-upload this executable graph to the GPU via `hipGraphUpload` on `flight` so the
         /// first [`Self::launch`] avoids lazy upload latency.
         ///
@@ -124,8 +245,9 @@ mod imp {
         /// [`HipError::ExecutionFailed`] if `hipGraphLaunch` fails.
         ///
         /// # Safety
-        /// Every device buffer, pinned host buffer, and compiled pipeline referenced when the
-        /// source [`HipGraph`] was captured must remain alive and free of data races until
+        /// Every device buffer, mapped/pinned host buffer, and compiled pipeline referenced when
+        /// the source [`HipGraph`] was captured (or subsequently bound via
+        /// [`Self::update_kernel_node_params`]) must remain alive and free of data races until
         /// `flight` completes.
         pub unsafe fn launch(&self, flight: &HipFlight) -> Result<(), HipError> {
             // SAFETY: Caller guarantees lifetime and race-freedom of all captured buffers and
@@ -198,6 +320,12 @@ mod imp {
             0
         }
 
+        /// Number of captured kernel nodes (`0` on stub targets).
+        #[inline]
+        pub fn kernel_node_count(&self) -> usize {
+            0
+        }
+
         /// Unavailable on targets without HIP.
         ///
         /// # Errors
@@ -223,6 +351,47 @@ mod imp {
         #[inline]
         pub fn node_count(&self) -> usize {
             0
+        }
+
+        /// Number of instantiated kernel nodes (`0` on stub targets).
+        #[inline]
+        pub fn kernel_node_count(&self) -> usize {
+            0
+        }
+
+        /// Return `false` on stub targets.
+        #[inline]
+        pub fn supports_kernel_param_update(&self) -> bool {
+            false
+        }
+
+        /// Unavailable on targets without HIP.
+        ///
+        /// # Errors
+        ///
+        /// Always returns [`HipError::Unavailable`].
+        pub fn update_kernel_node_params(
+            &mut self,
+            _kernel_node_index: usize,
+            _args: &HipKernelArgs,
+        ) -> Result<(), HipError> {
+            Err(HipError::Unavailable)
+        }
+
+        /// Unavailable on targets without HIP.
+        ///
+        /// # Errors
+        ///
+        /// Always returns [`HipError::Unavailable`].
+        pub fn update_kernel_node_launch_params(
+            &mut self,
+            _kernel_node_index: usize,
+            _grid: Dim3,
+            _block: Dim3,
+            _shared_mem_bytes: u32,
+            _args: &HipKernelArgs,
+        ) -> Result<(), HipError> {
+            Err(HipError::Unavailable)
         }
 
         /// Unavailable on targets without HIP.
@@ -260,6 +429,6 @@ mod imp {
     }
 }
 
-#[cfg(all(any(target_os = "windows", target_os = "linux"), not(miri)))]
-pub(crate) use imp::capture_on_flight;
 pub use imp::{HipGraph, HipGraphExec};
+#[cfg(all(any(target_os = "windows", target_os = "linux"), not(miri)))]
+pub(crate) use imp::{capture_on_flight, is_capture_recording_for, record_captured_kernel_launch};

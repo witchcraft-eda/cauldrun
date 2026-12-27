@@ -62,6 +62,7 @@ fn shm_ring_bulk_arena_and_shm_arbiter_steady_state_hot_loops_are_zero_allocatio
     let peer_arb = ShmArbiter::open_existing(&arb_name).expect("open ShmArbiter");
 
     // Warm up each primitive once before enabling allocation tracking.
+    let _ = cauldrun_scheduler::HardwareTopology::detect().l3_cache_bytes();
     let _ = tx_ring.try_send(0, &payload).expect("warm send");
     let _ = rx_ring.try_recv(&mut recv_buf).expect("warm recv");
     let warm_seq = tx_bulk.publish(4096).expect("warm bulk publish");
@@ -85,6 +86,13 @@ fn shm_ring_bulk_arena_and_shm_arbiter_steady_state_hot_loops_are_zero_allocatio
         assert_eq!(recv_buf.len(), len);
         assert_eq!(recv_buf[0], 0x5A);
     }
+
+    // Verify `l3_cache_bytes()` and `uses_huge_pages()` / `uses_nontemporal_stores()` are zero-alloc.
+    let _ = std::hint::black_box((
+        cauldrun_scheduler::HardwareTopology::detect().l3_cache_bytes(),
+        tx_ring.uses_nontemporal_stores(),
+        tx_bulk.uses_huge_pages(),
+    ));
 
     // 2. ShmBulkArena zero-copy publish -> poll -> slice -> acknowledge hot loop.
     for i in 0..128usize {

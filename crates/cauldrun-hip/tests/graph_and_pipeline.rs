@@ -4,8 +4,9 @@
 #![deny(unsafe_op_in_unsafe_fn)]
 
 use cauldrun_hip::{
-    DS_FLOAT2_HIP_HEADER, Dim3, HipArena, HipCompileOptions, HipContext, HipError, HipKernelArgs,
-    HipTripleBufferedPipeline, ds_to_f64, f64_to_ds, hip_disabled_by_env,
+    DS_FLOAT2_HIP_HEADER, Dim3, HIP_PINNED_PAGE_ALIGN, HipArena, HipCompileOptions, HipContext,
+    HipError, HipKernelArgs, HipPinnedPool, HipTripleBufferedPipeline, PinnedHostBuffer, ds_to_f64,
+    f64_to_ds, hip_disabled_by_env,
 };
 use std::panic::{AssertUnwindSafe, catch_unwind};
 
@@ -529,4 +530,353 @@ fn hip_arena_slab_pooling_eliminates_steady_state_hip_malloc_stalls() {
     );
     assert_eq!(after.device_reuses, 200);
     assert_eq!(after.pinned_reuses, 200);
+}
+
+#[test]
+fn hip_graph_exec_in_place_kernel_param_update_swaps_buffers_and_scalars_without_reinstantiation() {
+    let Some(ctx) = HipContext::global() else {
+        assert!(hip_disabled_by_env() || HipContext::devices().is_empty());
+        return;
+    };
+
+    assert!(
+        ctx.supports_graph_kernel_param_update(),
+        "ROCm 7.2 runtime should export hipGraphExecKernelNodeSetParams"
+    );
+
+    let src = r#"
+extern "C" __global__ void graph_param_scale_add(
+    const float* __restrict__ src,
+    float* __restrict__ dst,
+    unsigned int n,
+    float scale,
+    float bias)
+{
+    unsigned int gid = blockIdx.x * blockDim.x + threadIdx.x;
+    if (gid < n) {
+        dst[gid] = fmaf(src[gid], scale, bias);
+    }
+}
+"#;
+    let pipe = ctx
+        .get_or_compile_pipeline(
+            "cauldrun_hip_graph_param_scale_add",
+            src,
+            "graph_param_scale_add",
+        )
+        .expect("compile graph_param_scale_add");
+
+    let n = 4096usize;
+    let n_u32 = n as u32;
+    let grid = Dim3::grid_1d_for(n_u32, 256);
+    let block = Dim3::new_1d(256);
+
+    let h_in_a: Vec<f32> = (0..n).map(|i| (i as f32) * 0.25 + 1.0).collect();
+    let h_in_b: Vec<f32> = (0..n).map(|i| (i as f32) * -0.5 + 10.0).collect();
+    let d_in_a = ctx.upload_device(&h_in_a).expect("upload a");
+    let d_in_b = ctx.upload_device(&h_in_b).expect("upload b");
+    let d_mid_a = ctx.alloc_device::<f32>(n).expect("alloc mid_a");
+    let d_mid_b = ctx.alloc_device::<f32>(n).expect("alloc mid_b");
+    let d_out_a = ctx.alloc_device::<f32>(n).expect("alloc out_a");
+    let d_out_b = ctx.alloc_device::<f32>(n).expect("alloc out_b");
+
+    let mut args0 = HipKernelArgs::with_capacity(5);
+    args0
+        .push_buffer(&d_in_a)
+        .push_buffer(&d_mid_a)
+        .push_pod(&n_u32)
+        .push_pod(&2.0f32)
+        .push_pod(&1.5f32);
+
+    let mut args1 = HipKernelArgs::with_capacity(5);
+    args1
+        .push_buffer(&d_mid_a)
+        .push_buffer(&d_out_a)
+        .push_pod(&n_u32)
+        .push_pod(&3.0f32)
+        .push_pod(&-0.5f32);
+
+    let graph = ctx
+        .capture_graph(|cap| {
+            // SAFETY: Buffers remain live across capture and replays below.
+            unsafe {
+                cap.launch(&pipe, grid, block, 0, &args0)?;
+                cap.launch(&pipe, grid, block, 0, &args1)?;
+            }
+            Ok(())
+        })
+        .expect("capture 2-node graph");
+
+    assert_eq!(graph.kernel_node_count(), 2);
+    let mut exec = graph.instantiate().expect("instantiate 2-node graph");
+    // Drop the source `HipGraph` immediately to verify `HipGraphExec` keeps node handles alive!
+    drop(graph);
+
+    assert_eq!(exec.kernel_node_count(), 2);
+    assert!(exec.supports_kernel_param_update());
+
+    let flight = ctx.create_flight().expect("create flight");
+    exec.upload(&flight).expect("upload exec");
+    flight.synchronize().expect("sync upload");
+
+    // 1. Run with original captured parameters -> writes `d_out_a`.
+    // SAFETY: All referenced buffers remain live through `launch_and_sync`.
+    let _ = unsafe { exec.launch_and_sync(&flight) }.expect("launch initial");
+    let mut got_a = vec![0.0f32; n];
+    d_out_a.copy_to_host(&mut got_a).expect("read out_a");
+    for i in [0, 7, 513, n - 1] {
+        let want = (h_in_a[i] * 2.0 + 1.5) * 3.0 - 0.5;
+        assert!((got_a[i] - want).abs() <= 1e-4 * want.abs().max(1.0));
+    }
+
+    // 2. Swap BOTH device pointers AND scalars on both nodes in-place without re-instantiating!
+    let mut new_args0 = HipKernelArgs::with_capacity(5);
+    new_args0
+        .push_buffer(&d_in_b)
+        .push_buffer(&d_mid_b)
+        .push_pod(&n_u32)
+        .push_pod(&-1.25f32)
+        .push_pod(&4.0f32);
+
+    let mut new_args1 = HipKernelArgs::with_capacity(5);
+    new_args1
+        .push_buffer(&d_mid_b)
+        .push_buffer(&d_out_b)
+        .push_pod(&n_u32)
+        .push_pod(&0.5f32)
+        .push_pod(&7.25f32);
+
+    exec.update_kernel_node_params(0, &new_args0)
+        .expect("update node 0 params");
+    exec.update_kernel_node_params(1, &new_args1)
+        .expect("update node 1 params");
+
+    // SAFETY: Updated buffers (`d_in_b`, `d_mid_b`, `d_out_b`) stay alive through `launch_and_sync`.
+    let _ = unsafe { exec.launch_and_sync(&flight) }.expect("launch mutated");
+    let mut got_b = vec![0.0f32; n];
+    d_out_b.copy_to_host(&mut got_b).expect("read out_b");
+    for i in [0, 7, 513, n - 1] {
+        let want = (h_in_b[i] * -1.25 + 4.0) * 0.5 + 7.25;
+        assert!(
+            (got_b[i] - want).abs() <= 1e-4 * want.abs().max(1.0),
+            "mutated graph mismatch at {i}: got={} want={want}",
+            got_b[i]
+        );
+    }
+
+    // 3. Reject out-of-bounds node index and wrong argument count cleanly.
+    assert!(matches!(
+        exec.update_kernel_node_params(2, &new_args0),
+        Err(HipError::InvalidArgument { .. })
+    ));
+    let mut short_args = HipKernelArgs::with_capacity(2);
+    short_args.push_buffer(&d_in_b).push_buffer(&d_mid_b);
+    assert!(matches!(
+        exec.update_kernel_node_params(0, &short_args),
+        Err(HipError::InvalidArgument { .. })
+    ));
+}
+
+#[test]
+fn mapped_zero_copy_pinned_host_buffer_receives_gpu_writes_without_d2h_dma() {
+    let Some(ctx) = HipContext::global() else {
+        assert!(hip_disabled_by_env() || HipContext::devices().is_empty());
+        return;
+    };
+
+    if !ctx.info().can_map_host_memory {
+        return;
+    }
+
+    // Verify regular pinned buffer is NOT mapped and rejected by `push_mapped_pinned`.
+    let unmapped = ctx.alloc_pinned::<u64>(64).expect("unmapped pinned");
+    assert!(!unmapped.is_mapped());
+    assert!(unmapped.device_ptr().is_none());
+    assert!(unmapped.device_addr().is_none());
+    let mut bad_args = HipKernelArgs::new();
+    assert!(matches!(
+        bad_args.push_mapped_pinned(&unmapped),
+        Err(HipError::InvalidArgument { .. })
+    ));
+
+    // Allocate 512 B convergence bitmask (64 x u64) and 8 B scalar norm (f64) as mapped zero-copy.
+    let mapped_mask = PinnedHostBuffer::new_mapped(ctx, 512).expect("mapped 512 B mask");
+    let mapped_norm = PinnedHostBuffer::new_mapped(ctx, 8).expect("mapped 8 B norm");
+    assert!(mapped_mask.is_mapped());
+    assert!(mapped_mask.device_ptr().is_some());
+    assert!(mapped_mask.device_addr().is_some());
+    assert!(mapped_norm.is_mapped());
+    assert!(mapped_norm.device_ptr().is_some());
+
+    let src = r#"
+extern "C" __global__ void write_mapped_status(
+    unsigned long long* __restrict__ bitmask,
+    double* __restrict__ norm_out,
+    unsigned int iter_id)
+{
+    unsigned int tid = blockIdx.x * blockDim.x + threadIdx.x;
+    if (tid < 64) {
+        bitmask[tid] = (1ULL << (tid & 63)) ^ (0xA5A50000ULL + (unsigned long long)iter_id);
+    }
+    if (tid == 0) {
+        norm_out[0] = 1.25 * (double)(iter_id + 1) + 0.000125;
+    }
+}
+"#;
+    let pipe = ctx
+        .get_or_compile_pipeline(
+            "cauldrun_hip_write_mapped_status",
+            src,
+            "write_mapped_status",
+        )
+        .expect("compile write_mapped_status");
+
+    let flight = ctx.create_flight().expect("create flight");
+    let mut args = HipKernelArgs::with_capacity(3);
+    for iter in 0..10u32 {
+        args.clear();
+        args.push_mapped_pinned(&mapped_mask)
+            .expect("push mapped mask")
+            .push_mapped_pinned(&mapped_norm)
+            .expect("push mapped norm")
+            .push_pod(&iter);
+
+        // SAFETY: Both mapped buffers stay alive and unread on host until `flight.synchronize()`.
+        unsafe {
+            flight
+                .launch(&pipe, Dim3::new_1d(1), Dim3::new_1d(64), 0, &args)
+                .expect("launch write_mapped_status");
+        }
+        flight.synchronize().expect("sync mapped write");
+
+        // Observe GPU writes directly in host RAM with ZERO `download_async` / `hipMemcpy` call!
+        let mask = mapped_mask.as_slice::<u64>(64);
+        for (lane, &word) in mask.iter().enumerate() {
+            let want = (1u64 << (lane & 63)) ^ (0xA5A5_0000u64 + u64::from(iter));
+            assert_eq!(
+                word, want,
+                "mapped bitmask mismatch iter={iter} lane={lane}"
+            );
+        }
+        let norm = mapped_norm.as_slice::<f64>(1)[0];
+        let want_norm = 1.25 * f64::from(iter + 1) + 0.000_125;
+        assert!(
+            (norm - want_norm).abs() < 1e-12,
+            "mapped scalar norm mismatch iter={iter}: got={norm} want={want_norm}"
+        );
+    }
+}
+
+#[test]
+fn hip_pinned_pool_4k_slabs_and_sdma_chunked_pipeline_work_live() {
+    let Some(ctx) = HipContext::global() else {
+        assert!(HipPinnedPool::global().is_none());
+        return;
+    };
+
+    // 1. 4 KiB-aligned `HipPinnedPool` prewarm, reuse, mapped pool, and LRU eviction.
+    let pool = HipPinnedPool::with_max_idle_bytes(ctx, 256 * 1024);
+    pool.prewarm_bytes(&[1024, 32 * 1024])
+        .expect("prewarm standard pinned pool");
+    if ctx.info().can_map_host_memory {
+        pool.prewarm_mapped_bytes(&[512])
+            .expect("prewarm mapped pinned pool");
+    }
+
+    let warm = pool.stats();
+    assert_eq!(warm.allocations, 2);
+    for iter in 0..100usize {
+        let req = 512 + (iter * 19) % 3000;
+        let lease = pool.lease_bytes(req).expect("pool lease");
+        assert_eq!(lease.logical_bytes(), req);
+        assert!(lease.byte_len().is_multiple_of(HIP_PINNED_PAGE_ALIGN));
+        assert!((lease.as_ptr() as usize).is_multiple_of(HIP_PINNED_PAGE_ALIGN));
+    }
+    if ctx.info().can_map_host_memory {
+        for _ in 0..50 {
+            let mlease = pool.lease_mapped_bytes(512).expect("mapped pool lease");
+            assert!(mlease.is_mapped());
+            assert!(mlease.device_ptr().is_some());
+            assert!(mlease.byte_len().is_multiple_of(HIP_PINNED_PAGE_ALIGN));
+        }
+    }
+    let after = pool.stats();
+    assert_eq!(after.allocations, warm.allocations);
+    assert_eq!(after.reuses, 100);
+    if ctx.info().can_map_host_memory {
+        assert_eq!(after.mapped_allocations, warm.mapped_allocations);
+        assert_eq!(after.mapped_reuses, 50);
+    }
+    pool.trim_idle();
+    assert_eq!(pool.stats().pooled_bytes, 0);
+
+    // 2. Verify SDMA chunked `HipTripleBufferedPipeline` (`4 MiB` chunks across `12 MiB` batch).
+    let src = r#"
+extern "C" __global__ void chunk_verify_kernel(
+    const unsigned int* __restrict__ inp,
+    unsigned int* __restrict__ out,
+    unsigned int n)
+{
+    unsigned int gid = blockIdx.x * blockDim.x + threadIdx.x;
+    if (gid < n) {
+        out[gid] = inp[gid] ^ 0x5A5A5A5Au;
+    }
+}
+"#;
+    let pipe = ctx
+        .get_or_compile_pipeline("cauldrun_hip_chunk_verify", src, "chunk_verify_kernel")
+        .expect("compile chunk_verify_kernel");
+
+    let elems = 3 * 1024 * 1024; // 12 MiB -> 3 x 4 MiB SDMA chunks
+    let bytes = elems * std::mem::size_of::<u32>();
+    let n_u32 = elems as u32;
+    let grid = Dim3::grid_1d_for(n_u32, 256);
+    let block = Dim3::new_1d(256);
+
+    let mut pipeline =
+        HipTripleBufferedPipeline::for_elements_with_timing::<u32, u32>(ctx, elems, elems, false)
+            .expect("create 12 MiB pipeline")
+            .with_sdma_chunk_bytes(4 * 1024 * 1024);
+    assert_eq!(pipeline.sdma_chunk_bytes(), 4 * 1024 * 1024);
+
+    let sample_indices = [
+        0usize,
+        1,
+        1024 * 1024 - 1,
+        1024 * 1024,
+        2 * 1024 * 1024 - 1,
+        2 * 1024 * 1024,
+        elems - 1,
+    ];
+    let tel = pipeline
+        .run_batches(
+            4,
+            |b, pin_in| {
+                let s = pin_in.as_mut_slice::<u32>(elems);
+                for &idx in &sample_indices {
+                    s[idx] = (idx as u32).wrapping_add((b as u32) * 17);
+                }
+                Ok(bytes)
+            },
+            |_, comp, dev_in, dev_out| {
+                let mut args = HipKernelArgs::with_capacity(3);
+                args.push_buffer(dev_in)
+                    .push_buffer(dev_out)
+                    .push_pod(&n_u32);
+                // SAFETY: Pipeline buffers stay alive through `d2h_done.synchronize()`.
+                unsafe { comp.launch(&pipe, grid, block, 0, &args)? };
+                Ok(bytes)
+            },
+            |b, pin_out, out_bytes| {
+                assert_eq!(out_bytes, bytes);
+                let s = pin_out.as_slice::<u32>(elems);
+                for &idx in &sample_indices {
+                    let want = ((idx as u32).wrapping_add((b as u32) * 17)) ^ 0x5A5A_5A5A;
+                    assert_eq!(s[idx], want, "SDMA chunk boundary mismatch b={b} idx={idx}");
+                }
+                Ok(())
+            },
+        )
+        .expect("chunked run_batches");
+    assert_eq!(tel.batches, 4);
 }

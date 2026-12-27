@@ -95,13 +95,38 @@ impl HipCompileOptions {
         self
     }
 
-    /// Materialize the exact `hiprtc` option list for target architecture `base_arch`.
+    /// Return the default RDNA 4 (`gfx12*`) `hiprtc` wave32 + `VOPD` dual-issue optimization flags.
+    ///
+    /// Uses `-mno-wavefrontsize64` (Clang/HIPRTC spelling disabling wave64 for RDNA 4 wave32)
+    /// together with `-mllvm -amdgpu-enable-vopd=true`.
+    #[inline]
+    pub const fn rdna4_vopd_flags() -> &'static [&'static str] {
+        &["-mno-wavefrontsize64", "-mllvm", "-amdgpu-enable-vopd=true"]
+    }
+
+    /// Return `true` if `base_arch` targets an RDNA 4 (`gfx12*`) GPU.
+    #[inline]
+    pub(crate) fn is_rdna4_arch(base_arch: &str) -> bool {
+        base_arch
+            .trim()
+            .as_bytes()
+            .get(..5)
+            .is_some_and(|p| p.eq_ignore_ascii_case(b"gfx12"))
+    }
+
+    /// Materialize the exact `hiprtc` option list for target architecture `base_arch`,
+    /// automatically enabling RDNA 4 wave32 + `VOPD` flags on `gfx12*` when `include_rdna4_opt`
+    /// is `true`.
     #[cfg_attr(
-        not(all(any(target_os = "windows", target_os = "linux"), not(miri))),
+        not(any(all(any(target_os = "windows", target_os = "linux"), not(miri)), test)),
         allow(dead_code)
     )]
-    pub(crate) fn to_hiprtc_flags(&self, base_arch: &str) -> Vec<String> {
-        let mut flags = Vec::with_capacity(4 + self.extra_flags.len());
+    pub(crate) fn to_hiprtc_flags_with_rdna4(
+        &self,
+        base_arch: &str,
+        include_rdna4_opt: bool,
+    ) -> Vec<String> {
+        let mut flags = Vec::with_capacity(8 + self.extra_flags.len());
         if !base_arch.is_empty() {
             flags.push(format!("--offload-arch={base_arch}"));
         }
@@ -109,8 +134,61 @@ impl HipCompileOptions {
         if !self.fast_math {
             flags.push("-ffp-contract=off".to_string());
         }
+        if include_rdna4_opt && Self::is_rdna4_arch(base_arch) {
+            let has_wave_flag = self
+                .extra_flags
+                .iter()
+                .any(|f| f.contains("wavefrontsize64"));
+            let has_vopd_flag = self
+                .extra_flags
+                .iter()
+                .any(|f| f.contains("amdgpu-enable-vopd"));
+            if !has_wave_flag {
+                flags.push("-mno-wavefrontsize64".to_string());
+            }
+            if !has_vopd_flag {
+                flags.push("-mllvm".to_string());
+                flags.push("-amdgpu-enable-vopd=true".to_string());
+            }
+        }
         flags.extend(self.extra_flags.iter().cloned());
         flags
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rdna4_vopd_flags_apply_only_to_gfx12_and_respect_overrides() {
+        let opts = HipCompileOptions::strict_ieee();
+        let gfx12 = opts.to_hiprtc_flags_with_rdna4("gfx1201", true);
+        assert!(gfx12.iter().any(|f| f == "--offload-arch=gfx1201"));
+        assert!(gfx12.iter().any(|f| f == "-ffp-contract=off"));
+        assert!(gfx12.iter().any(|f| f == "-mno-wavefrontsize64"));
+        assert!(
+            gfx12
+                .windows(2)
+                .any(|w| w[0] == "-mllvm" && w[1] == "-amdgpu-enable-vopd=true")
+        );
+
+        let gfx12_disabled = opts.to_hiprtc_flags_with_rdna4("gfx1201", false);
+        assert!(!gfx12_disabled.iter().any(|f| f == "-mno-wavefrontsize64"));
+        assert!(
+            !gfx12_disabled
+                .iter()
+                .any(|f| f == "-amdgpu-enable-vopd=true")
+        );
+
+        let cdna = opts.to_hiprtc_flags_with_rdna4("gfx942", true);
+        assert!(!cdna.iter().any(|f| f == "-mno-wavefrontsize64"));
+        assert!(!cdna.iter().any(|f| f == "-amdgpu-enable-vopd=true"));
+
+        let custom = opts.with_flag("-mwavefrontsize64");
+        let gfx12_custom = custom.to_hiprtc_flags_with_rdna4("gfx1201", true);
+        assert!(!gfx12_custom.iter().any(|f| f == "-mno-wavefrontsize64"));
+        assert!(gfx12_custom.iter().any(|f| f == "-mwavefrontsize64"));
     }
 }
 

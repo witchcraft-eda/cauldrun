@@ -18,8 +18,12 @@ mod imp {
     use cauldrun_core::accelerator::hip_disabled_by_env;
     use std::collections::HashMap;
     use std::path::PathBuf;
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
     use std::sync::{Mutex, OnceLock, RwLock};
+
+    const RDNA4_VOPD_UNKNOWN: u8 = 0;
+    const RDNA4_VOPD_SUPPORTED: u8 = 1;
+    const RDNA4_VOPD_UNSUPPORTED: u8 = 2;
 
     type PipelineKey = (String, String); // (hsaco_sha256, fn_name)
 
@@ -42,6 +46,7 @@ mod imp {
         cache_dir: Option<PathBuf>,
         pipelines: RwLock<HashMap<PipelineKey, Arc<HipPipeline>>>,
         sync_flights: Mutex<Vec<HipFlight>>,
+        rdna4_vopd_state: AtomicU8,
         memory_hits: AtomicUsize,
         disk_hits: AtomicUsize,
         compilations: AtomicUsize,
@@ -133,6 +138,11 @@ mod imp {
         fn from_parts(syms: Arc<HipSymbols>, info: HipDeviceInfo) -> Result<Self, HipError> {
             syms.ensure_device(info.device_id)?;
             let hiprtc_version = syms.hiprtc_version();
+            let rdna4_state = if info.is_rdna4() {
+                RDNA4_VOPD_UNKNOWN
+            } else {
+                RDNA4_VOPD_UNSUPPORTED
+            };
             Ok(Self {
                 syms,
                 info,
@@ -140,6 +150,7 @@ mod imp {
                 cache_dir: default_cache_dir(),
                 pipelines: RwLock::new(HashMap::new()),
                 sync_flights: Mutex::new(Vec::new()),
+                rdna4_vopd_state: AtomicU8::new(rdna4_state),
                 memory_hits: AtomicUsize::new(0),
                 disk_hits: AtomicUsize::new(0),
                 compilations: AtomicUsize::new(0),
@@ -301,6 +312,46 @@ mod imp {
             self.alloc_pinned_bytes(bytes)
         }
 
+        /// Allocate a zero-copy GPU-mapped [`PinnedHostBuffer`] (`hipHostMallocMapped` +
+        /// `hipHostGetDevicePointer`) with at least `min_bytes` capacity.
+        ///
+        /// # Errors
+        ///
+        /// Returns [`HipError::Unavailable`] if the device or runtime does not support mapped host
+        /// memory, [`HipError::InvalidArgument`] on overflow, [`HipError::AllocationFailed`] if
+        /// `hipHostMalloc` fails, or [`HipError::ExecutionFailed`] if `hipHostGetDevicePointer`
+        /// fails.
+        pub fn alloc_mapped_pinned_bytes(
+            &self,
+            min_bytes: usize,
+        ) -> Result<PinnedHostBuffer, HipError> {
+            if !self.info.can_map_host_memory {
+                return Err(HipError::Unavailable);
+            }
+            let aligned = allocation_size(min_bytes)?;
+            let raw = RawPinnedBuffer::alloc_mapped(&self.syms, self.info.device_id, aligned)?;
+            Ok(PinnedHostBuffer::from_raw(raw, min_bytes))
+        }
+
+        /// Allocate a zero-copy GPU-mapped [`PinnedHostBuffer`] sized for at least `len` elements
+        /// of `T`.
+        ///
+        /// # Errors
+        ///
+        /// Returns [`HipError::InvalidArgument`] on overflow, or propagates errors from
+        /// [`Self::alloc_mapped_pinned_bytes`].
+        pub fn alloc_mapped_pinned<T: Copy>(
+            &self,
+            len: usize,
+        ) -> Result<PinnedHostBuffer, HipError> {
+            let bytes = len.checked_mul(std::mem::size_of::<T>()).ok_or_else(|| {
+                HipError::InvalidArgument {
+                    message: "HipContext::alloc_mapped_pinned element count overflow".into(),
+                }
+            })?;
+            self.alloc_mapped_pinned_bytes(bytes)
+        }
+
         /// Create a new asynchronous [`HipFlight`] (dedicated non-blocking `hipStream_t` + timing
         /// `hipEvent_t` pair) bound to this device.
         ///
@@ -325,6 +376,21 @@ mod imp {
         #[inline]
         pub fn supports_graphs(&self) -> bool {
             self.syms.supports_graphs()
+        }
+
+        /// Return `true` when in-place [`crate::HipGraphExec::update_kernel_node_params`]
+        /// (`hipGraphExecKernelNodeSetParams`) is supported by the loaded HIP runtime.
+        #[inline]
+        pub fn supports_graph_kernel_param_update(&self) -> bool {
+            self.syms.supports_graph_kernel_param_update()
+        }
+
+        /// Return `true` when RDNA 4 (`gfx12*`) `hiprtc` wave32 + `VOPD` compiler flags are
+        /// active for this context.
+        #[inline]
+        pub fn rdna4_vopd_flags_enabled(&self) -> bool {
+            self.info.is_rdna4()
+                && self.rdna4_vopd_state.load(Ordering::Relaxed) != RDNA4_VOPD_UNSUPPORTED
         }
 
         /// Capture asynchronous operations enqueued by `f` onto a dedicated non-blocking capture
@@ -403,8 +469,10 @@ mod imp {
             fn_names: &[&str],
             options: &HipCompileOptions,
         ) -> Result<Vec<Arc<HipPipeline>>, HipError> {
-            let flags = options.to_hiprtc_flags(self.info.base_arch());
-            let sha = hsaco_cache_key(
+            let rdna4_state = self.rdna4_vopd_state.load(Ordering::Relaxed);
+            let try_rdna4 = self.info.is_rdna4() && rdna4_state != RDNA4_VOPD_UNSUPPORTED;
+            let mut flags = options.to_hiprtc_flags_with_rdna4(self.info.base_arch(), try_rdna4);
+            let mut sha = hsaco_cache_key(
                 self.info.base_arch(),
                 self.hiprtc_version,
                 &flags,
@@ -435,10 +503,47 @@ mod imp {
                 && let Ok(loaded) =
                     RawModule::load_hsaco(&self.syms, self.info.device_id, label, &cached_hsaco)
             {
+                if try_rdna4 && rdna4_state == RDNA4_VOPD_UNKNOWN {
+                    self.rdna4_vopd_state
+                        .store(RDNA4_VOPD_SUPPORTED, Ordering::Relaxed);
+                }
                 self.disk_hits.fetch_add(1, Ordering::Relaxed);
                 loaded
             } else {
-                let hsaco = self.syms.compile_hiprtc(label, hip_source, &flags)?;
+                let hsaco = match self.syms.compile_hiprtc(label, hip_source, &flags) {
+                    Ok(code) => {
+                        if try_rdna4 && rdna4_state == RDNA4_VOPD_UNKNOWN {
+                            self.rdna4_vopd_state
+                                .store(RDNA4_VOPD_SUPPORTED, Ordering::Relaxed);
+                        }
+                        code
+                    }
+                    Err(err) if try_rdna4 => {
+                        // Gracefully omit optional RDNA 4 flags if an older driver/hiprtc rejects them.
+                        let fallback_flags =
+                            options.to_hiprtc_flags_with_rdna4(self.info.base_arch(), false);
+                        if fallback_flags != flags {
+                            match self.syms.compile_hiprtc(label, hip_source, &fallback_flags) {
+                                Ok(code) => {
+                                    self.rdna4_vopd_state
+                                        .store(RDNA4_VOPD_UNSUPPORTED, Ordering::Relaxed);
+                                    flags = fallback_flags;
+                                    sha = hsaco_cache_key(
+                                        self.info.base_arch(),
+                                        self.hiprtc_version,
+                                        &flags,
+                                        hip_source,
+                                    );
+                                    code
+                                }
+                                Err(_) => return Err(err),
+                            }
+                        } else {
+                            return Err(err);
+                        }
+                    }
+                    Err(err) => return Err(err),
+                };
                 if let Some(ref dir) = self.cache_dir {
                     write_cached_hsaco(dir, &sha, &hsaco);
                 }
@@ -732,6 +837,30 @@ mod imp {
         /// # Errors
         ///
         /// Always returns [`HipError::Unavailable`].
+        pub fn alloc_mapped_pinned_bytes(
+            &self,
+            _min_bytes: usize,
+        ) -> Result<PinnedHostBuffer, HipError> {
+            Err(HipError::Unavailable)
+        }
+
+        /// Unavailable on targets without HIP.
+        ///
+        /// # Errors
+        ///
+        /// Always returns [`HipError::Unavailable`].
+        pub fn alloc_mapped_pinned<T: Copy>(
+            &self,
+            _len: usize,
+        ) -> Result<PinnedHostBuffer, HipError> {
+            Err(HipError::Unavailable)
+        }
+
+        /// Unavailable on targets without HIP.
+        ///
+        /// # Errors
+        ///
+        /// Always returns [`HipError::Unavailable`].
         pub fn create_flight(&self) -> Result<HipFlight, HipError> {
             Err(HipError::Unavailable)
         }
@@ -748,6 +877,18 @@ mod imp {
         /// Return `false` on targets without HIP.
         #[inline]
         pub fn supports_graphs(&self) -> bool {
+            false
+        }
+
+        /// Return `false` on targets without HIP.
+        #[inline]
+        pub fn supports_graph_kernel_param_update(&self) -> bool {
+            false
+        }
+
+        /// Return `false` on targets without HIP.
+        #[inline]
+        pub fn rdna4_vopd_flags_enabled(&self) -> bool {
             false
         }
 

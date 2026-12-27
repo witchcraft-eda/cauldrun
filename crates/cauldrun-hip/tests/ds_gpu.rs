@@ -410,3 +410,258 @@ fn ds_mul_handles_infinity_and_overflow_without_nan() {
     assert!(out[6][0].is_nan() && out[6][1] == 0.0);
     assert!(out[7][0].is_nan() && out[7][1] == 0.0);
 }
+
+#[test]
+fn ds_float2_vopd_2way_ilp_helpers_match_f64_within_1e13_and_handle_inf() {
+    let Some(ctx) = HipContext::global() else {
+        return;
+    };
+
+    let mut src = String::with_capacity(DS_FLOAT2_HIP_HEADER.len() + 3000);
+    src.push_str(DS_FLOAT2_HIP_HEADER);
+    src.push_str(
+        r#"
+extern "C" __global__ void ds_vopd_add2_test(
+    const float2* __restrict__ a,
+    const float2* __restrict__ b,
+    const float2* __restrict__ c,
+    float2* __restrict__ out,
+    unsigned int pairs)
+{
+    (void)c;
+    unsigned int pid = blockIdx.x * blockDim.x + threadIdx.x;
+    if (pid >= pairs) return;
+    unsigned int i0 = 2u * pid;
+    float2 r0, r1;
+    ds_add2(a[i0], b[i0], a[i0 + 1u], b[i0 + 1u], &r0, &r1);
+    out[i0] = r0;
+    out[i0 + 1u] = r1;
+}
+
+extern "C" __global__ void ds_vopd_sub2_test(
+    const float2* __restrict__ a,
+    const float2* __restrict__ b,
+    const float2* __restrict__ c,
+    float2* __restrict__ out,
+    unsigned int pairs)
+{
+    (void)c;
+    unsigned int pid = blockIdx.x * blockDim.x + threadIdx.x;
+    if (pid >= pairs) return;
+    unsigned int i0 = 2u * pid;
+    float2 r0, r1;
+    ds_sub2(a[i0], b[i0], a[i0 + 1u], b[i0 + 1u], &r0, &r1);
+    out[i0] = r0;
+    out[i0 + 1u] = r1;
+}
+
+extern "C" __global__ void ds_vopd_mul2_test(
+    const float2* __restrict__ a,
+    const float2* __restrict__ b,
+    const float2* __restrict__ c,
+    float2* __restrict__ out,
+    unsigned int pairs)
+{
+    (void)c;
+    unsigned int pid = blockIdx.x * blockDim.x + threadIdx.x;
+    if (pid >= pairs) return;
+    unsigned int i0 = 2u * pid;
+    float2 r0, r1;
+    ds_mul2(a[i0], b[i0], a[i0 + 1u], b[i0 + 1u], &r0, &r1);
+    out[i0] = r0;
+    out[i0 + 1u] = r1;
+}
+
+extern "C" __global__ void ds_vopd_fma2_test(
+    const float2* __restrict__ a,
+    const float2* __restrict__ b,
+    const float2* __restrict__ c,
+    float2* __restrict__ out,
+    unsigned int pairs)
+{
+    unsigned int pid = blockIdx.x * blockDim.x + threadIdx.x;
+    if (pid >= pairs) return;
+    unsigned int i0 = 2u * pid;
+    float2 r0, r1;
+    ds_fma2(a[i0], b[i0], c[i0], a[i0 + 1u], b[i0 + 1u], c[i0 + 1u], &r0, &r1);
+    out[i0] = r0;
+    out[i0 + 1u] = r1;
+}
+
+extern "C" __global__ void dsc_vopd_mul2_test(
+    const float4* __restrict__ a,
+    const float4* __restrict__ b,
+    float4* __restrict__ out,
+    unsigned int pairs)
+{
+    unsigned int pid = blockIdx.x * blockDim.x + threadIdx.x;
+    if (pid >= pairs) return;
+    unsigned int i0 = 2u * pid;
+    unsigned int i1 = i0 + 1u;
+    float4 fa0 = a[i0], fb0 = b[i0];
+    float4 fa1 = a[i1], fb1 = b[i1];
+    ds_complex za0 = dsc_make(ds_make(fa0.x, fa0.y), ds_make(fa0.z, fa0.w));
+    ds_complex zb0 = dsc_make(ds_make(fb0.x, fb0.y), ds_make(fb0.z, fb0.w));
+    ds_complex za1 = dsc_make(ds_make(fa1.x, fa1.y), ds_make(fa1.z, fa1.w));
+    ds_complex zb1 = dsc_make(ds_make(fb1.x, fb1.y), ds_make(fb1.z, fb1.w));
+    ds_complex r0, r1;
+    dsc_mul2(za0, zb0, za1, zb1, &r0, &r1);
+    float4 o0; o0.x = r0.re.x; o0.y = r0.re.y; o0.z = r0.im.x; o0.w = r0.im.y;
+    float4 o1; o1.x = r1.re.x; o1.y = r1.re.y; o1.z = r1.im.x; o1.w = r1.im.y;
+    out[i0] = o0;
+    out[i1] = o1;
+}
+"#,
+    );
+
+    let pipes = ctx
+        .compile_module_kernels(
+            "cauldrun_hip_ds_vopd_test",
+            &src,
+            &[
+                "ds_vopd_add2_test",
+                "ds_vopd_sub2_test",
+                "ds_vopd_mul2_test",
+                "ds_vopd_fma2_test",
+                "dsc_vopd_mul2_test",
+            ],
+            &HipCompileOptions::strict_ieee(),
+        )
+        .expect("compile VOPD 2-way ILP ds_float2 test kernels");
+    if ctx.info().is_rdna4() {
+        assert!(
+            ctx.rdna4_vopd_flags_enabled(),
+            "RDNA 4 hiprtc should accept -mno-wavefrontsize64 and -mllvm -amdgpu-enable-vopd=true"
+        );
+    }
+    let cpipe = &pipes[4];
+
+    let pairs = 256usize;
+    let n = pairs * 2;
+    let mut h_a = vec![[0.0f32; 2]; n];
+    let mut h_b = vec![[0.0f32; 2]; n];
+    let mut h_c = vec![[0.0f32; 2]; n];
+    for i in 0..n {
+        let t = (i as f64) / ((n - 1) as f64);
+        h_a[i] = f64_to_ds(-15.5 + 52.7 * t);
+        h_b[i] = f64_to_ds(0.03125 + 9.87654321 * (1.0 - t));
+        h_c[i] = f64_to_ds(-4.125 + 11.75 * t);
+    }
+
+    let d_a = ctx.upload_device(&h_a).expect("upload a");
+    let d_b = ctx.upload_device(&h_b).expect("upload b");
+    let d_c = ctx.upload_device(&h_c).expect("upload c");
+    let d_out = ctx.alloc_device::<[f32; 2]>(n).expect("alloc out");
+    let mut h_out = vec![[0.0f32; 2]; n];
+
+    let pairs_u32 = pairs as u32;
+    for (op, name) in [
+        (0usize, "ds_add2"),
+        (1usize, "ds_sub2"),
+        (2usize, "ds_mul2"),
+        (3usize, "ds_fma2"),
+    ] {
+        let mut args = HipKernelArgs::with_capacity(5);
+        args.push_buffer(&d_a)
+            .push_buffer(&d_b)
+            .push_buffer(&d_c)
+            .push_buffer(&d_out)
+            .push_pod(&pairs_u32);
+
+        // SAFETY: All device buffers hold `n = 2 * pairs` `float2` elements.
+        unsafe { ctx.dispatch_1d(&pipes[op], &args, pairs_u32, 0, 0) }
+            .expect("dispatch ds_vopd real kernel");
+        d_out.copy_to_host(&mut h_out).expect("download out");
+
+        let mut max_rel = 0.0f64;
+        for i in 0..n {
+            let xa = ds_to_f64(h_a[i]);
+            let xb = ds_to_f64(h_b[i]);
+            let xc = ds_to_f64(h_c[i]);
+            let got = ds_to_f64(h_out[i]);
+            let want = match op {
+                0 => xa + xb,
+                1 => xa - xb,
+                2 => xa * xb,
+                _ => xa.mul_add(xb, xc),
+            };
+            let rel = (got - want).abs() / want.abs().max(1e-30);
+            max_rel = max_rel.max(rel);
+            assert!(
+                rel < 1e-13,
+                "{name}[{i}]: got={got:.15e} want={want:.15e} rel={rel:.3e}"
+            );
+        }
+        eprintln!("[ds_vopd] {name:<10}: max_rel_err={max_rel:.3e}");
+    }
+
+    // Verify `ds_mul2` handles Inf, overflow, and NaN cleanly without corrupting the sibling lane.
+    let edge_a: Vec<[f32; 2]> = vec![
+        [f32::INFINITY, 0.0],
+        f64_to_ds(3.25),
+        [1e25_f32, 0.0],
+        [f32::INFINITY, 0.0],
+    ];
+    let edge_b: Vec<[f32; 2]> = vec![[2.5, 1e-8], f64_to_ds(-7.5), [1e25_f32, 0.0], [0.0, 0.0]];
+    let de_a = ctx.upload_device(&edge_a).expect("upload edge a");
+    let de_b = ctx.upload_device(&edge_b).expect("upload edge b");
+    let de_c = ctx.alloc_device::<[f32; 2]>(4).expect("edge c");
+    let de_out = ctx.alloc_device::<[f32; 2]>(4).expect("edge out");
+    let mut edge_args = HipKernelArgs::with_capacity(5);
+    let edge_pairs = 2u32;
+    edge_args
+        .push_buffer(&de_a)
+        .push_buffer(&de_b)
+        .push_buffer(&de_c)
+        .push_buffer(&de_out)
+        .push_pod(&edge_pairs);
+    // SAFETY: Edge buffers hold 4 `float2` elements (`edge_pairs = 2`).
+    unsafe { ctx.dispatch_1d(&pipes[2], &edge_args, edge_pairs, 32, 0) }
+        .expect("dispatch edge mul2");
+    let mut edge_got = vec![[0.0f32; 2]; 4];
+    de_out.copy_to_host(&mut edge_got).expect("read edge out");
+    assert_eq!(edge_got[0], [f32::INFINITY, 0.0]);
+    assert!((ds_to_f64(edge_got[1]) - (-24.375)).abs() < 1e-13);
+    assert_eq!(edge_got[2], [f32::INFINITY, 0.0]);
+    assert!(edge_got[3][0].is_nan() && edge_got[3][1] == 0.0);
+
+    // Verify `dsc_mul2` across 128 independent complex pairs (256 complex numbers).
+    let cpairs = 128usize;
+    let cn = cpairs * 2;
+    let mut h_za = vec![[0.0f32; 4]; cn];
+    let mut h_zb = vec![[0.0f32; 4]; cn];
+    for i in 0..cn {
+        let t = (i as f64) / ((cn - 1) as f64);
+        h_za[i] = c64_to_dsc(-11.0 + 23.5 * t, 6.25 - 14.0 * t);
+        h_zb[i] = c64_to_dsc(0.45 + 5.75 * t, -3.1 + 6.4 * t);
+    }
+    let d_za = ctx.upload_device(&h_za).expect("upload za");
+    let d_zb = ctx.upload_device(&h_zb).expect("upload zb");
+    let d_zout = ctx.alloc_device::<[f32; 4]>(cn).expect("alloc zout");
+    let cpairs_u32 = cpairs as u32;
+    let mut cargs = HipKernelArgs::with_capacity(4);
+    cargs
+        .push_buffer(&d_za)
+        .push_buffer(&d_zb)
+        .push_buffer(&d_zout)
+        .push_pod(&cpairs_u32);
+    // SAFETY: Buffers hold `cn = 2 * cpairs` `float4` (`ds_complex`) elements.
+    unsafe { ctx.dispatch_1d(cpipe, &cargs, cpairs_u32, 0, 0) }.expect("dispatch dsc_vopd_mul2");
+    let mut h_zout = vec![[0.0f32; 4]; cn];
+    d_zout.copy_to_host(&mut h_zout).expect("read zout");
+
+    let mut max_rel_c = 0.0f64;
+    for i in 0..cn {
+        let (ar, ai) = dsc_to_c64(h_za[i]);
+        let (br, bi) = dsc_to_c64(h_zb[i]);
+        let (gr, gi) = dsc_to_c64(h_zout[i]);
+        let (wr, wi) = (ar * br - ai * bi, ar * bi + ai * br);
+        let rel = (gr - wr).hypot(gi - wi) / wr.hypot(wi).max(1e-30);
+        max_rel_c = max_rel_c.max(rel);
+        assert!(
+            rel < 1e-13,
+            "dsc_mul2[{i}]: got=({gr:.15e}, {gi:.15e}) want=({wr:.15e}, {wi:.15e}) rel={rel:.3e}"
+        );
+    }
+    eprintln!("[ds_vopd] dsc_mul2  : max_rel_err={max_rel_c:.3e}");
+}

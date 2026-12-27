@@ -73,6 +73,12 @@ impl SchedulerPolicy {
         }
     }
 
+    /// Return the host per-domain L3 / last-level cache capacity in bytes (`0` when absent).
+    #[inline]
+    pub fn l3_cache_bytes(&self) -> usize {
+        HardwareTopology::host_l3_cache_bytes()
+    }
+
     /// Lazily initialized host [`SchedulerPolicy`] derived from [`HardwareTopology::detect`].
     #[inline]
     pub fn default_for_host() -> &'static Self {

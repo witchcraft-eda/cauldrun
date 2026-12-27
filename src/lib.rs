@@ -191,10 +191,11 @@ pub use cauldrun_metal::{
 
 #[cfg(feature = "hip")]
 pub use cauldrun_hip::{
-    DS_FLOAT2_HIP_HEADER, Dim3, HIP_BUFFER_ALIGN, HipArchFamily, HipArena, HipArenaStats,
-    HipBuffer, HipBufferLease, HipCacheStats, HipCompileOptions, HipComputeGraph, HipContext,
-    HipDeviceInfo, HipError, HipEvent, HipFlight, HipFp64Preference, HipGraph, HipGraphExec,
-    HipKernelArgs, HipMultiGpuBalancer, HipPeerLink, HipPipeline, HipPipelineTelemetry, HipPod,
+    DS_FLOAT2_HIP_HEADER, Dim3, HIP_BUFFER_ALIGN, HIP_PINNED_PAGE_ALIGN, HipArchFamily, HipArena,
+    HipArenaStats, HipBuffer, HipBufferLease, HipCacheStats, HipCompileOptions, HipComputeGraph,
+    HipContext, HipDeviceInfo, HipError, HipEvent, HipFlight, HipFp64Preference, HipGraph,
+    HipGraphExec, HipKernelArgs, HipMultiGpuBalancer, HipPeerLink, HipPinnedPool,
+    HipPinnedPoolLease, HipPinnedPoolStats, HipPipeline, HipPipelineTelemetry, HipPod,
     HipTripleBufferedPipeline, PinnedBufferLease, PinnedHostBuffer, align_hip_bytes,
     checked_align_hip_bytes, estimate_hip_throughput_weight,
 };

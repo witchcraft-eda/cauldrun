@@ -374,6 +374,15 @@ impl WorkScheduler {
         &self.core.policy
     }
 
+    /// Return the host per-domain L3 / last-level cache capacity in bytes
+    /// (for example `96 MiB` on 3D V-Cache Zen 5 vs `32 MiB` on standard Zen 5, or `0` on
+    /// platforms without a reported L3 cache), enabling downstream solvers to auto-tune L3
+    /// blocking.
+    #[inline]
+    pub fn l3_cache_bytes(&self) -> usize {
+        crate::topology::HardwareTopology::host_l3_cache_bytes()
+    }
+
     /// Return the [`HardwareArbiter`] coordinating interactive/batch reservations for this scheduler.
     #[inline]
     pub fn arbiter(&self) -> &HardwareArbiter {

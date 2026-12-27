@@ -20,7 +20,10 @@ mod flight;
 mod graph;
 mod pipeline;
 
-pub use arena::{HipArena, HipArenaStats, HipBufferLease, PinnedBufferLease};
+pub use arena::{
+    HIP_PINNED_PAGE_ALIGN, HipArena, HipArenaStats, HipBufferLease, HipPinnedPool,
+    HipPinnedPoolLease, HipPinnedPoolStats, PinnedBufferLease,
+};
 pub use buffer::{HipBuffer, HipKernelArgs, HipPod, PinnedHostBuffer};
 pub use cauldrun_core::accelerator::hip_disabled_by_env;
 pub use compute_impl::{

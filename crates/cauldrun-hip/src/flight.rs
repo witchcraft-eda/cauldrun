@@ -205,10 +205,45 @@ mod imp {
             dst: &mut HipBuffer,
             bytes: usize,
         ) -> Result<(), HipError> {
-            if bytes > src.logical_bytes() || bytes > dst.logical_bytes() {
+            // SAFETY: Zero offsets preserve the exact caller contract.
+            unsafe { self.upload_async_offset(src, 0, dst, 0, bytes) }
+        }
+
+        /// Enqueue an asynchronous pinned-host-to-device copy (`hipMemcpyAsync`) at explicit byte
+        /// offsets `src_offset` and `dst_offset` (used for chunked SDMA streaming).
+        ///
+        /// # Errors
+        ///
+        /// Returns [`HipError::InvalidArgument`] if either slice range exceeds logical capacity or
+        /// belongs to another device, or [`HipError::ExecutionFailed`] if enqueueing fails.
+        ///
+        /// # Safety
+        /// Both `src` and `dst` must remain alive and unmutated on the host until this flight
+        /// synchronizes (or a subsequent recorded event completes).
+        pub unsafe fn upload_async_offset(
+            &self,
+            src: &PinnedHostBuffer,
+            src_offset: usize,
+            dst: &mut HipBuffer,
+            dst_offset: usize,
+            bytes: usize,
+        ) -> Result<(), HipError> {
+            let src_end =
+                src_offset
+                    .checked_add(bytes)
+                    .ok_or_else(|| HipError::InvalidArgument {
+                        message: "HipFlight::upload_async_offset source range overflow".into(),
+                    })?;
+            let dst_end =
+                dst_offset
+                    .checked_add(bytes)
+                    .ok_or_else(|| HipError::InvalidArgument {
+                        message: "HipFlight::upload_async_offset destination range overflow".into(),
+                    })?;
+            if src_end > src.logical_bytes() || dst_end > dst.logical_bytes() {
                 return Err(HipError::InvalidArgument {
                     message: format!(
-                        "HipFlight::upload_async out of bounds (bytes={bytes}, src={}, dst={})",
+                        "HipFlight::upload_async_offset out of bounds (src={src_offset}+{bytes} > {}, dst={dst_offset}+{bytes} > {})",
                         src.logical_bytes(),
                         dst.logical_bytes()
                     ),
@@ -220,10 +255,15 @@ mod imp {
                         .into(),
                 });
             }
-            // SAFETY: Bounds verified above; caller guarantees buffer lifetime until synchronize.
+            if bytes == 0 {
+                return Ok(());
+            }
+            // SAFETY: Both byte ranges were bounds-checked against `logical_bytes <= byte_len`;
+            // caller guarantees buffer lifetime until synchronize.
             unsafe {
-                self.stream
-                    .memcpy_h2d_async(dst.device_ptr(), src.as_ptr(), bytes)
+                let dst_ptr = dst.device_ptr().byte_add(dst_offset);
+                let src_ptr = src.as_ptr().add(src_offset);
+                self.stream.memcpy_h2d_async(dst_ptr, src_ptr, bytes)
             }
         }
 
@@ -243,10 +283,46 @@ mod imp {
             dst: &mut PinnedHostBuffer,
             bytes: usize,
         ) -> Result<(), HipError> {
-            if bytes > src.logical_bytes() || bytes > dst.logical_bytes() {
+            // SAFETY: Zero offsets preserve the exact caller contract.
+            unsafe { self.download_async_offset(src, 0, dst, 0, bytes) }
+        }
+
+        /// Enqueue an asynchronous device-to-pinned-host copy (`hipMemcpyAsync`) at explicit byte
+        /// offsets `src_offset` and `dst_offset` (used for chunked SDMA streaming).
+        ///
+        /// # Errors
+        ///
+        /// Returns [`HipError::InvalidArgument`] if either slice range exceeds logical capacity or
+        /// belongs to another device, or [`HipError::ExecutionFailed`] if enqueueing fails.
+        ///
+        /// # Safety
+        /// Both `src` and `dst` must remain alive and unread/unmutated on the host until this
+        /// flight synchronizes (or a subsequent recorded event completes).
+        pub unsafe fn download_async_offset(
+            &self,
+            src: &HipBuffer,
+            src_offset: usize,
+            dst: &mut PinnedHostBuffer,
+            dst_offset: usize,
+            bytes: usize,
+        ) -> Result<(), HipError> {
+            let src_end =
+                src_offset
+                    .checked_add(bytes)
+                    .ok_or_else(|| HipError::InvalidArgument {
+                        message: "HipFlight::download_async_offset source range overflow".into(),
+                    })?;
+            let dst_end =
+                dst_offset
+                    .checked_add(bytes)
+                    .ok_or_else(|| HipError::InvalidArgument {
+                        message: "HipFlight::download_async_offset destination range overflow"
+                            .into(),
+                    })?;
+            if src_end > src.logical_bytes() || dst_end > dst.logical_bytes() {
                 return Err(HipError::InvalidArgument {
                     message: format!(
-                        "HipFlight::download_async out of bounds (bytes={bytes}, src={}, dst={})",
+                        "HipFlight::download_async_offset out of bounds (src={src_offset}+{bytes} > {}, dst={dst_offset}+{bytes} > {})",
                         src.logical_bytes(),
                         dst.logical_bytes()
                     ),
@@ -258,10 +334,15 @@ mod imp {
                         .into(),
                 });
             }
-            // SAFETY: Bounds verified above; caller guarantees buffer lifetime until synchronize.
+            if bytes == 0 {
+                return Ok(());
+            }
+            // SAFETY: Both byte ranges were bounds-checked against `logical_bytes <= byte_len`;
+            // caller guarantees buffer lifetime until synchronize.
             unsafe {
-                self.stream
-                    .memcpy_d2h_async(dst.as_mut_ptr(), src.device_ptr(), bytes)
+                let dst_ptr = dst.as_mut_ptr().add(dst_offset);
+                let src_ptr = src.device_ptr().byte_add(src_offset);
+                self.stream.memcpy_d2h_async(dst_ptr, src_ptr, bytes)
             }
         }
 
@@ -411,7 +492,21 @@ mod imp {
                     shared_mem_bytes,
                     param_ptrs,
                 )
-            })
+            })?;
+            let stream_addr = self.stream.raw as usize;
+            if crate::graph::is_capture_recording_for(stream_addr) {
+                crate::graph::record_captured_kernel_launch(
+                    stream_addr,
+                    crate::ffi::CapturedKernelMeta {
+                        arg_word_lens: args.arg_word_lens().to_vec(),
+                        max_threads_per_block: pipeline.max_threads_per_block(),
+                        max_shared_mem_bytes: self.max_shared_mem_bytes,
+                        max_threads_dim: self.max_threads_dim,
+                        max_grid_size: self.max_grid_size,
+                    },
+                );
+            }
+            Ok(())
         }
 
         /// Non-blocking check whether all operations enqueued on this flight have completed.
@@ -589,10 +684,48 @@ mod imp {
         ///
         /// # Safety
         /// Buffer lifetimes must outlive the stream transfer when HIP is active.
+        pub unsafe fn upload_async_offset(
+            &self,
+            _src: &PinnedHostBuffer,
+            _src_offset: usize,
+            _dst: &mut HipBuffer,
+            _dst_offset: usize,
+            _bytes: usize,
+        ) -> Result<(), HipError> {
+            Err(HipError::Unavailable)
+        }
+
+        /// Unavailable on targets without HIP.
+        ///
+        /// # Errors
+        ///
+        /// Always returns [`HipError::Unavailable`].
+        ///
+        /// # Safety
+        /// Buffer lifetimes must outlive the stream transfer when HIP is active.
         pub unsafe fn download_async(
             &self,
             _src: &HipBuffer,
             _dst: &mut PinnedHostBuffer,
+            _bytes: usize,
+        ) -> Result<(), HipError> {
+            Err(HipError::Unavailable)
+        }
+
+        /// Unavailable on targets without HIP.
+        ///
+        /// # Errors
+        ///
+        /// Always returns [`HipError::Unavailable`].
+        ///
+        /// # Safety
+        /// Buffer lifetimes must outlive the stream transfer when HIP is active.
+        pub unsafe fn download_async_offset(
+            &self,
+            _src: &HipBuffer,
+            _src_offset: usize,
+            _dst: &mut PinnedHostBuffer,
+            _dst_offset: usize,
             _bytes: usize,
         ) -> Result<(), HipError> {
             Err(HipError::Unavailable)
@@ -759,12 +892,17 @@ pub struct HipTripleBufferedPipeline {
     d2h: HipFlight,
     input_bytes: usize,
     output_bytes: usize,
+    sdma_chunk_bytes: usize,
     timing_enabled: bool,
 }
 
 impl HipTripleBufferedPipeline {
     /// Number of ring-buffered staging slots (`3` for concurrent H2D, Compute, and D2H stages).
     pub const SLOTS: usize = 3;
+
+    /// Default SDMA PCIe chunk size (`8 MiB`) balancing command-queue pipelining and dual-engine
+    /// H2D/D2H overlap across PCIe Gen4/Gen5 x16 links.
+    pub const DEFAULT_SDMA_CHUNK_BYTES: usize = 8 * 1024 * 1024;
 
     /// Allocate a triple-buffered 3-stream pipeline with `input_bytes` input staging capacity and
     /// `output_bytes` output staging capacity per slot, with `hipEventElapsedTime` telemetry enabled.
@@ -803,10 +941,25 @@ impl HipTripleBufferedPipeline {
         let compute = ctx.create_flight()?;
         let d2h = ctx.create_flight()?;
 
+        let page_align = |bytes: usize| -> Result<usize, HipError> {
+            let min = bytes.max(1);
+            min.checked_next_multiple_of(crate::HIP_PINNED_PAGE_ALIGN)
+                .filter(|&sz| sz <= isize::MAX as usize)
+                .ok_or_else(|| HipError::InvalidArgument {
+                    message: "HipTripleBufferedPipeline 4 KiB-aligned staging size overflow".into(),
+                })
+        };
+        let pinned_in_cap = page_align(input_bytes)?;
+        let pinned_out_cap = page_align(output_bytes)?;
+
         let make_slot = || -> Result<PipelineSlot, HipError> {
+            let mut pinned_in = ctx.alloc_pinned_bytes(pinned_in_cap)?;
+            pinned_in.set_logical_bytes(input_bytes);
+            let mut pinned_out = ctx.alloc_pinned_bytes(pinned_out_cap)?;
+            pinned_out.set_logical_bytes(output_bytes);
             Ok(PipelineSlot {
-                pinned_in: ctx.alloc_pinned_bytes(input_bytes)?,
-                pinned_out: ctx.alloc_pinned_bytes(output_bytes)?,
+                pinned_in,
+                pinned_out,
                 dev_in: ctx.alloc_device_bytes(input_bytes)?,
                 dev_out: ctx.alloc_device_bytes(output_bytes)?,
                 h2d_start: if timing_enabled {
@@ -839,6 +992,7 @@ impl HipTripleBufferedPipeline {
             d2h,
             input_bytes,
             output_bytes,
+            sdma_chunk_bytes: Self::DEFAULT_SDMA_CHUNK_BYTES,
             timing_enabled,
         })
     }
@@ -888,6 +1042,28 @@ impl HipTripleBufferedPipeline {
     #[inline]
     pub const fn timing_enabled(&self) -> bool {
         self.timing_enabled
+    }
+
+    /// Configured SDMA transfer chunk size in bytes (`0` disables chunking and submits monolithic
+    /// per-batch DMAs; defaults to [`Self::DEFAULT_SDMA_CHUNK_BYTES`]).
+    #[inline]
+    pub const fn sdma_chunk_bytes(&self) -> usize {
+        self.sdma_chunk_bytes
+    }
+
+    /// Configure the SDMA transfer chunk size in bytes (`0` disables chunking; values such as
+    /// `4 MiB`–`8 MiB` keep dual SDMA engines fed across PCIe Gen5 x16 links).
+    #[must_use]
+    #[inline]
+    pub const fn with_sdma_chunk_bytes(mut self, chunk_bytes: usize) -> Self {
+        self.sdma_chunk_bytes = chunk_bytes;
+        self
+    }
+
+    /// Update the SDMA transfer chunk size in bytes in place (`0` disables chunking).
+    #[inline]
+    pub fn set_sdma_chunk_bytes(&mut self, chunk_bytes: usize) {
+        self.sdma_chunk_bytes = chunk_bytes;
     }
 
     /// Number of staging slots (`3`).
@@ -1091,15 +1267,35 @@ impl HipTripleBufferedPipeline {
                 });
             }
 
-            // Stage 1: H2D pinned DMA upload on `h2d` stream.
+            // Stage 1: H2D pinned DMA upload on `h2d` stream (chunked for dual-engine SDMA overlap).
             if let Some(ref start) = slot.h2d_start {
                 self.h2d.record_event(start)?;
             }
-            // SAFETY: `slot.pinned_in` and `slot.dev_in` are owned by `self`, remain idle until
-            // `slot.d2h_done.synchronize()` (or `CleanupGuard` on error/unwind), and bounds are verified.
-            unsafe {
-                self.h2d
-                    .upload_async(&slot.pinned_in, &mut slot.dev_in, in_bytes)?;
+            let chunk_sz = self.sdma_chunk_bytes;
+            if chunk_sz > 0 && in_bytes > chunk_sz {
+                let mut off = 0usize;
+                while off < in_bytes {
+                    let take = (in_bytes - off).min(chunk_sz);
+                    // SAFETY: `slot.pinned_in` and `slot.dev_in` are owned by `self`, remain idle
+                    // until `slot.d2h_done.synchronize()` (or `CleanupGuard`), and offsets are in bounds.
+                    unsafe {
+                        self.h2d.upload_async_offset(
+                            &slot.pinned_in,
+                            off,
+                            &mut slot.dev_in,
+                            off,
+                            take,
+                        )?;
+                    }
+                    off += take;
+                }
+            } else {
+                // SAFETY: `slot.pinned_in` and `slot.dev_in` are owned by `self`, remain idle until
+                // `slot.d2h_done.synchronize()` (or `CleanupGuard` on error/unwind), and bounds are verified.
+                unsafe {
+                    self.h2d
+                        .upload_async(&slot.pinned_in, &mut slot.dev_in, in_bytes)?;
+                }
             }
             self.h2d.record_event(&slot.h2d_done)?;
 
@@ -1125,11 +1321,30 @@ impl HipTripleBufferedPipeline {
             if let Some(ref start) = slot.d2h_start {
                 self.d2h.record_event(start)?;
             }
-            // SAFETY: `slot.dev_out` and `slot.pinned_out` are owned by `self`, remain untouched
-            // on the host until `slot.d2h_done.synchronize()`, and bounds are verified.
-            unsafe {
-                self.d2h
-                    .download_async(&slot.dev_out, &mut slot.pinned_out, out_bytes)?;
+            if chunk_sz > 0 && out_bytes > chunk_sz {
+                let mut off = 0usize;
+                while off < out_bytes {
+                    let take = (out_bytes - off).min(chunk_sz);
+                    // SAFETY: `slot.dev_out` and `slot.pinned_out` are owned by `self`, remain
+                    // untouched on the host until `slot.d2h_done.synchronize()`, and offsets are in bounds.
+                    unsafe {
+                        self.d2h.download_async_offset(
+                            &slot.dev_out,
+                            off,
+                            &mut slot.pinned_out,
+                            off,
+                            take,
+                        )?;
+                    }
+                    off += take;
+                }
+            } else {
+                // SAFETY: `slot.dev_out` and `slot.pinned_out` are owned by `self`, remain untouched
+                // on the host until `slot.d2h_done.synchronize()`, and bounds are verified.
+                unsafe {
+                    self.d2h
+                        .download_async(&slot.dev_out, &mut slot.pinned_out, out_bytes)?;
+                }
             }
             self.d2h.record_event(&slot.d2h_done)?;
 

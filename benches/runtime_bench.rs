@@ -8,7 +8,10 @@
 //!   2. Single-stream synchronous H2D->Compute->D2H vs `HipTripleBufferedPipeline` 3-stream overlap
 //!   3. Raw `hipMalloc`/`hipFree` vs `HipArena` steady-state slab lease latency
 
-use cauldrun::hip::{Dim3, HipArena, HipContext, HipKernelArgs, HipTripleBufferedPipeline};
+use cauldrun::hip::{
+    DS_FLOAT2_HIP_HEADER, Dim3, HipArena, HipCompileOptions, HipContext, HipKernelArgs,
+    HipPinnedPool, HipTripleBufferedPipeline, PinnedHostBuffer, c64_to_dsc, f64_to_ds,
+};
 use cauldrun::metal::{
     MetalBufferBinding, MetalComputeGraph, MetalContext, MetalDispatchSpec, MtlSize,
     SharedMetalArena,
@@ -532,8 +535,67 @@ fn bench_shm_and_arbiter() {
     let cont_ns_per_op = (cont_ms * 1e6) / (threads * ops_per_thread) as f64;
 
     println!(
-        "SHM IPC (256 MiB)         : BulkArena zero-copy={bulk_us:.2} us | ShmRing 64K stream={ring_ms:.2} ms ({ring_gbps:.2} GB/s)"
+        "SHM IPC (256 MiB)         : BulkArena zero-copy={bulk_us:.2} us (huge_pages={}) | ShmRing 4MiB/64K stream={ring_ms:.2} ms ({ring_gbps:.2} GB/s)",
+        bulk_tx.uses_huge_pages()
     );
+
+    // 2b. Sustained 256 MiB bulk burst into a 256 MiB ShmRing (> 96 MiB 3D V-Cache):
+    //     temporal memcpy (RFO DRAM traffic) vs AVX-512 non-temporal streaming stores (`vmovntdq`).
+    {
+        const LARGE_RING_CAP: usize = 256 * 1024 * 1024;
+        const LARGE_FRAME: usize = 64 * 1024 * 1024 - 4096; // ~64 MiB bulk frame (> L3/2 = 48 MiB)
+        const BULK_BURST_FRAMES: usize = 4; // 4 x ~64 MiB = ~256 MiB total burst > 96 MiB L3
+        let lpayload = vec![0x7Du8; LARGE_FRAME];
+
+        let run_bulk_burst = |suffix: &str, force_nt: Option<bool>| -> (bool, f64, f64) {
+            let lring_name = format!("rb_{suffix}_{pid}");
+            let mut tx_raw =
+                ShmRing::create(&lring_name, LARGE_RING_CAP).expect("create 256 MiB ShmRing");
+            if let Some(en) = force_nt {
+                tx_raw = tx_raw.with_nontemporal_stores(en);
+            }
+            let nt_active = tx_raw.uses_nontemporal_stores();
+            let rx = ShmRing::open(&lring_name, LARGE_RING_CAP).expect("open 256 MiB ShmRing");
+
+            // Pre-fault all 256 MiB pages once so OS page-fault overhead is excluded.
+            let mut pf = Vec::with_capacity(LARGE_FRAME);
+            for i in 0..BULK_BURST_FRAMES {
+                tx_raw.try_send(i as u32, &lpayload).unwrap();
+            }
+            for _ in 0..BULK_BURST_FRAMES {
+                rx.try_recv(&mut pf).unwrap();
+            }
+
+            // Measure sustained 256 MiB producer burst across 3 rounds (draining between rounds).
+            let mut send_s = 0.0f64;
+            const BURST_ROUNDS: usize = 3;
+            for r in 0..BURST_ROUNDS {
+                let t0 = Instant::now();
+                for i in 0..BULK_BURST_FRAMES {
+                    tx_raw
+                        .try_send((r * BULK_BURST_FRAMES + i) as u32, &lpayload)
+                        .unwrap();
+                }
+                send_s += t0.elapsed().as_secs_f64();
+                for _ in 0..BULK_BURST_FRAMES {
+                    rx.try_recv(&mut pf).unwrap();
+                    black_box(pf[0]);
+                }
+            }
+            let avg_ms = (send_s / BURST_ROUNDS as f64) * 1e3;
+            let bytes_per_round = (BULK_BURST_FRAMES * LARGE_FRAME) as f64;
+            let gbps = bytes_per_round / (avg_ms * 1e-3) / 1e9;
+            (nt_active, avg_ms, gbps)
+        };
+
+        let (_, temp_ms, temp_gbps) = run_bulk_burst("tmp", Some(false));
+        let (nt_on, nt_ms, nt_gbps) = run_bulk_burst("nt", None);
+        println!(
+            "SHM Ring 256MiB bulk send : temporal={temp_ms:.2} ms ({temp_gbps:.2} GB/s) | avx512_nt({nt_on})={nt_ms:.2} ms ({nt_gbps:.2} GB/s, {:.2}x)",
+            nt_gbps / temp_gbps.max(1e-6),
+        );
+    }
+
     println!(
         "ShmArbiter 4 KB page      : idle check={arb_idle_ns:.2} ns | 8T 4-line contention={cont_ns_per_op:.1} ns/op ({cont_ms:.2} ms)"
     );
@@ -946,6 +1008,472 @@ extern "C" __global__ void bench_hip_stream_kernel(
         println!(
             "HIP 64 KiB alloc/free     : raw hipMalloc/hipFree={raw_us:.1} us | HipArena steady-state={arena_ns:.1} ns ({:.0}x faster, 0 stalls)",
             (raw_us * 1000.0) / arena_ns.max(1.0),
+        );
+    }
+
+    // 4. HipGraphExec re-instantiation vs in-place `update_kernel_node_params` (< 2 us target).
+    if ctx.supports_graph_kernel_param_update() {
+        let n = 4096usize;
+        let n_u32 = n as u32;
+        let alpha1 = 1.001f32;
+        let beta1 = 0.25f32;
+        let alpha2 = 0.999f32;
+        let beta2 = -0.125f32;
+        let grid = Dim3::grid_1d_for(n_u32, 256);
+        let block = Dim3::new_1d(256);
+
+        let d_a = ctx.alloc_device::<f32>(n).unwrap();
+        let d_b = ctx.alloc_device::<f32>(n).unwrap();
+        let mut args1 = HipKernelArgs::with_capacity(4);
+        args1
+            .push_buffer(&d_a)
+            .push_pod(&n_u32)
+            .push_pod(&alpha1)
+            .push_pod(&beta1);
+        let mut args2 = HipKernelArgs::with_capacity(4);
+        args2
+            .push_buffer(&d_b)
+            .push_pod(&n_u32)
+            .push_pod(&alpha2)
+            .push_pod(&beta2);
+
+        let graph = ctx
+            .capture_graph(|cap| {
+                for _ in 0..32 {
+                    // SAFETY: `d_a` lives across capture and benchmark.
+                    unsafe { cap.launch(step_pipe, grid, block, 0, &args1)? };
+                }
+                Ok(())
+            })
+            .unwrap();
+        let mut exec = graph.instantiate().unwrap();
+        // Warmup.
+        exec.update_kernel_node_params(0, &args2).unwrap();
+        exec.update_kernel_node_params(0, &args1).unwrap();
+
+        const UPD_ITERS: usize = 5_000;
+        let t_upd = Instant::now();
+        for i in 0..UPD_ITERS {
+            let target = if i % 2 == 0 { &args2 } else { &args1 };
+            exec.update_kernel_node_params(0, target).unwrap();
+        }
+        let upd_us = t_upd.elapsed().as_secs_f64() * 1e6 / UPD_ITERS as f64;
+
+        const REINST_ITERS: usize = 100;
+        let t_reinst = Instant::now();
+        for _ in 0..REINST_ITERS {
+            let e = graph.instantiate().unwrap();
+            black_box(e.node_count());
+        }
+        let reinst_us = t_reinst.elapsed().as_secs_f64() * 1e6 / REINST_ITERS as f64;
+
+        println!(
+            "HIP Graph param mutation  : re-instantiate={reinst_us:.1} us | update_kernel_node_params={upd_us:.3} us ({:.1}x faster)",
+            reinst_us / upd_us.max(1e-6)
+        );
+    }
+
+    // 5. HipPinnedPool 4 KiB-aligned lease vs raw `hipHostMalloc`/`hipHostFree` + SDMA chunking sweep.
+    {
+        const RAW_PIN_ITERS: usize = 200;
+        const POOL_ITERS: usize = 50_000;
+        let pin_bytes = 65_536usize;
+        {
+            let w = ctx.alloc_pinned_bytes(pin_bytes).unwrap();
+            black_box(w.as_ptr());
+        }
+        let t_raw = Instant::now();
+        for _ in 0..RAW_PIN_ITERS {
+            let p = ctx.alloc_pinned_bytes(pin_bytes).unwrap();
+            black_box(p.as_ptr());
+        }
+        let raw_pin_us = t_raw.elapsed().as_secs_f64() * 1e6 / RAW_PIN_ITERS as f64;
+
+        let ppool = HipPinnedPool::new(ctx);
+        ppool.prewarm_bytes(&[pin_bytes]).unwrap();
+        let t_pool = Instant::now();
+        for _ in 0..POOL_ITERS {
+            let lease = ppool.lease_bytes(pin_bytes).unwrap();
+            black_box(lease.as_ptr());
+        }
+        let pool_ns = t_pool.elapsed().as_secs_f64() * 1e9 / POOL_ITERS as f64;
+        println!(
+            "HIP 64 KiB pinned alloc   : raw hipHostMalloc/Free={raw_pin_us:.1} us | HipPinnedPool 4K lease={pool_ns:.1} ns ({:.0}x faster)",
+            (raw_pin_us * 1000.0) / pool_ns.max(1.0)
+        );
+
+        // SDMA chunk size sweep on 24 x 16 MiB untimed triple-buffered pipeline (0=monolithic vs 4 MiB vs 8 MiB).
+        let elems = 4_194_304usize;
+        let bytes = elems * std::mem::size_of::<f32>();
+        let n_u32 = elems as u32;
+        let grid = Dim3::grid_1d_for(n_u32, 256);
+        let block = Dim3::new_1d(256);
+        let mut p_sweep = HipTripleBufferedPipeline::for_elements_with_timing::<f32, f32>(
+            ctx, elems, elems, false,
+        )
+        .unwrap();
+        let mut args_reused = HipKernelArgs::with_capacity(3);
+        let mut chunk_results = Vec::new();
+        for &chunk_mb in &[0usize, 4, 8] {
+            p_sweep.set_sdma_chunk_bytes(chunk_mb * 1024 * 1024);
+            // Warmup 3 batches.
+            let _ = p_sweep
+                .run_batches(
+                    3,
+                    |_, _| Ok(bytes),
+                    |_, comp, dev_in, dev_out| {
+                        args_reused.clear();
+                        args_reused
+                            .push_buffer(dev_in)
+                            .push_buffer(dev_out)
+                            .push_pod(&n_u32);
+                        // SAFETY: Pipeline buffers stay alive through sync.
+                        unsafe { comp.launch(stream_pipe, grid, block, 0, &args_reused)? };
+                        Ok(bytes)
+                    },
+                    |_, pin_out, _| {
+                        black_box(pin_out.as_slice::<f32>(elems)[0]);
+                        Ok(())
+                    },
+                )
+                .unwrap();
+            let tel = p_sweep
+                .run_batches(
+                    24,
+                    |_, _| Ok(bytes),
+                    |_, comp, dev_in, dev_out| {
+                        args_reused.clear();
+                        args_reused
+                            .push_buffer(dev_in)
+                            .push_buffer(dev_out)
+                            .push_pod(&n_u32);
+                        // SAFETY: Pipeline buffers stay alive through sync.
+                        unsafe { comp.launch(stream_pipe, grid, block, 0, &args_reused)? };
+                        Ok(bytes)
+                    },
+                    |_, pin_out, _| {
+                        black_box(pin_out.as_slice::<f32>(elems)[0]);
+                        Ok(())
+                    },
+                )
+                .unwrap();
+            chunk_results.push((chunk_mb, tel.wall_ms, tel.effective_bandwidth_gbps()));
+        }
+        println!(
+            "HIP SDMA chunk sweep      : mono={:.2} ms ({:.2} GB/s) | 4MiB={:.2} ms ({:.2} GB/s) | 8MiB={:.2} ms ({:.2} GB/s)",
+            chunk_results[0].1,
+            chunk_results[0].2,
+            chunk_results[1].1,
+            chunk_results[1].2,
+            chunk_results[2].1,
+            chunk_results[2].2,
+        );
+    }
+
+    // 6. Mapped zero-copy status write (`512 B`) vs separate D2H `download_async`.
+    if ctx.info().can_map_host_memory {
+        let msrc = r#"
+extern "C" __global__ void bench_status_write(unsigned long long* __restrict__ out, unsigned int val) {
+    unsigned int tid = threadIdx.x;
+    if (tid < 64) {
+        out[tid] = (unsigned long long)val ^ (unsigned long long)tid;
+    }
+}
+"#;
+        let mpipe = ctx
+            .get_or_compile_pipeline("cauldrun_bench_status_write", msrc, "bench_status_write")
+            .unwrap();
+        let flight = ctx.create_flight().unwrap();
+        let mapped = PinnedHostBuffer::new_mapped(ctx, 512).unwrap();
+        let d_stat = ctx.alloc_device::<u64>(64).unwrap();
+        let mut p_stat = ctx.alloc_pinned::<u64>(64).unwrap();
+        let mut args_m = HipKernelArgs::with_capacity(2);
+        let mut args_d = HipKernelArgs::with_capacity(2);
+        let val = 42u32;
+        args_m.push_mapped_pinned(&mapped).unwrap().push_pod(&val);
+        args_d.push_buffer(&d_stat).push_pod(&val);
+
+        // Warmup.
+        // SAFETY: Buffers alive through sync.
+        unsafe {
+            flight
+                .launch(&mpipe, Dim3::new_1d(1), Dim3::new_1d(64), 0, &args_m)
+                .unwrap();
+        }
+        flight.synchronize().unwrap();
+
+        const STAT_ITERS: usize = 400;
+        let t_d2h = Instant::now();
+        for _ in 0..STAT_ITERS {
+            // SAFETY: Buffers alive through sync.
+            unsafe {
+                flight
+                    .launch(&mpipe, Dim3::new_1d(1), Dim3::new_1d(64), 0, &args_d)
+                    .unwrap();
+                flight.download_async(&d_stat, &mut p_stat, 512).unwrap();
+            }
+            flight.synchronize().unwrap();
+            black_box(p_stat.as_slice::<u64>(64)[0]);
+        }
+        let d2h_us = t_d2h.elapsed().as_secs_f64() * 1e6 / STAT_ITERS as f64;
+
+        let t_map = Instant::now();
+        for _ in 0..STAT_ITERS {
+            // SAFETY: Mapped buffer stays alive through sync.
+            unsafe {
+                flight
+                    .launch(&mpipe, Dim3::new_1d(1), Dim3::new_1d(64), 0, &args_m)
+                    .unwrap();
+            }
+            flight.synchronize().unwrap();
+            black_box(mapped.as_slice::<u64>(64)[0]);
+        }
+        let map_us = t_map.elapsed().as_secs_f64() * 1e6 / STAT_ITERS as f64;
+
+        println!(
+            "HIP 512 B status readback : kernel+D2H DMA={d2h_us:.2} us | mapped zero-copy={map_us:.2} us ({:.2}x faster)",
+            d2h_us / map_us.max(1e-6)
+        );
+    }
+
+    // 7. RDNA 4 VOPD 2-way ILP `ds_fma2` & `dsc_mul2` vs 1-way `ds_fma` & `dsc_mul` on live gfx1201.
+    {
+        let mut dsrc = String::with_capacity(DS_FLOAT2_HIP_HEADER.len() + 3000);
+        dsrc.push_str(DS_FLOAT2_HIP_HEADER);
+        dsrc.push_str(
+            r#"
+extern "C" __global__ void bench_ds_fma_1way(
+    const float2* __restrict__ a,
+    const float2* __restrict__ b,
+    float2* __restrict__ out,
+    unsigned int n)
+{
+    unsigned int gid = blockIdx.x * blockDim.x + threadIdx.x;
+    if (gid >= n) return;
+    float2 acc = a[gid];
+    float2 mul = b[gid];
+    float2 bias = ds_make(1.0e-4f, 2.5e-12f);
+    #pragma unroll 4
+    for (int k = 0; k < 64; ++k) {
+        acc = ds_fma(acc, mul, bias);
+    }
+    out[gid] = acc;
+}
+
+extern "C" __global__ void bench_ds_fma_2way_vopd(
+    const float2* __restrict__ a,
+    const float2* __restrict__ b,
+    float2* __restrict__ out,
+    unsigned int pairs)
+{
+    unsigned int pid = blockIdx.x * blockDim.x + threadIdx.x;
+    if (pid >= pairs) return;
+    unsigned int i0 = 2u * pid;
+    unsigned int i1 = i0 + 1u;
+    float2 acc0 = a[i0], mul0 = b[i0];
+    float2 acc1 = a[i1], mul1 = b[i1];
+    float2 bias = ds_make(1.0e-4f, 2.5e-12f);
+    #pragma unroll 4
+    for (int k = 0; k < 64; ++k) {
+        ds_fma2(acc0, mul0, bias, acc1, mul1, bias, &acc0, &acc1);
+    }
+    out[i0] = acc0;
+    out[i1] = acc1;
+}
+
+extern "C" __global__ void bench_dsc_mul_1way(
+    const float4* __restrict__ a,
+    const float4* __restrict__ b,
+    float4* __restrict__ out,
+    unsigned int n)
+{
+    unsigned int gid = blockIdx.x * blockDim.x + threadIdx.x;
+    if (gid >= n) return;
+    float4 fa = a[gid], fb = b[gid];
+    ds_complex z = dsc_make(ds_make(fa.x, fa.y), ds_make(fa.z, fa.w));
+    ds_complex w = dsc_make(ds_make(fb.x, fb.y), ds_make(fb.z, fb.w));
+    #pragma unroll 4
+    for (int k = 0; k < 32; ++k) {
+        z = dsc_mul(z, w);
+    }
+    float4 o; o.x = z.re.x; o.y = z.re.y; o.z = z.im.x; o.w = z.im.y;
+    out[gid] = o;
+}
+
+extern "C" __global__ void bench_dsc_mul_2way_vopd(
+    const float4* __restrict__ a,
+    const float4* __restrict__ b,
+    float4* __restrict__ out,
+    unsigned int pairs)
+{
+    unsigned int pid = blockIdx.x * blockDim.x + threadIdx.x;
+    if (pid >= pairs) return;
+    unsigned int i0 = 2u * pid;
+    unsigned int i1 = i0 + 1u;
+    float4 fa0 = a[i0], fb0 = b[i0], fa1 = a[i1], fb1 = b[i1];
+    ds_complex z0 = dsc_make(ds_make(fa0.x, fa0.y), ds_make(fa0.z, fa0.w));
+    ds_complex w0 = dsc_make(ds_make(fb0.x, fb0.y), ds_make(fb0.z, fb0.w));
+    ds_complex z1 = dsc_make(ds_make(fa1.x, fa1.y), ds_make(fa1.z, fa1.w));
+    ds_complex w1 = dsc_make(ds_make(fb1.x, fb1.y), ds_make(fb1.z, fb1.w));
+    #pragma unroll 4
+    for (int k = 0; k < 32; ++k) {
+        dsc_mul2(z0, w0, z1, w1, &z0, &z1);
+    }
+    float4 o0; o0.x = z0.re.x; o0.y = z0.re.y; o0.z = z0.im.x; o0.w = z0.im.y;
+    float4 o1; o1.x = z1.re.x; o1.y = z1.re.y; o1.z = z1.im.x; o1.w = z1.im.y;
+    out[i0] = o0;
+    out[i1] = o1;
+}
+"#,
+        );
+
+        let dp = ctx
+            .compile_module_kernels(
+                "cauldrun_bench_ds_vopd",
+                &dsrc,
+                &[
+                    "bench_ds_fma_1way",
+                    "bench_ds_fma_2way_vopd",
+                    "bench_dsc_mul_1way",
+                    "bench_dsc_mul_2way_vopd",
+                ],
+                &HipCompileOptions::strict_ieee(),
+            )
+            .unwrap();
+
+        let n = 1_048_576usize; // 1M ds_float2 elements
+        let pairs = n / 2;
+        let ha: Vec<[f32; 2]> = (0..n)
+            .map(|i| f64_to_ds(0.5 + (i % 1024) as f64 * 1e-4))
+            .collect();
+        let hb: Vec<[f32; 2]> = (0..n)
+            .map(|i| f64_to_ds(1.0 + (i % 17) as f64 * 1e-6))
+            .collect();
+        let da = ctx.upload_device(&ha).unwrap();
+        let db = ctx.upload_device(&hb).unwrap();
+        let dout = ctx.alloc_device::<[f32; 2]>(n).unwrap();
+        let flight = ctx.create_flight().unwrap();
+
+        let n_u32 = n as u32;
+        let pairs_u32 = pairs as u32;
+        let mut a1 = HipKernelArgs::with_capacity(4);
+        a1.push_buffer(&da)
+            .push_buffer(&db)
+            .push_buffer(&dout)
+            .push_pod(&n_u32);
+        let mut a2 = HipKernelArgs::with_capacity(4);
+        a2.push_buffer(&da)
+            .push_buffer(&db)
+            .push_buffer(&dout)
+            .push_pod(&pairs_u32);
+        let blk = Dim3::new_1d(256);
+
+        // Warmup.
+        // SAFETY: Buffers alive through sync.
+        unsafe {
+            flight
+                .launch(&dp[0], Dim3::grid_1d_for(n_u32, 256), blk, 0, &a1)
+                .unwrap();
+            flight
+                .launch(&dp[1], Dim3::grid_1d_for(pairs_u32, 256), blk, 0, &a2)
+                .unwrap();
+        }
+        flight.synchronize().unwrap();
+
+        const DS_RUNS: usize = 10;
+        let mut fma1_ms = 0.0f64;
+        let mut fma2_ms = 0.0f64;
+        for _ in 0..DS_RUNS {
+            flight.record_start().unwrap();
+            // SAFETY: Buffers alive through sync.
+            unsafe {
+                flight
+                    .launch(&dp[0], Dim3::grid_1d_for(n_u32, 256), blk, 0, &a1)
+                    .unwrap();
+            }
+            flight.record_end().unwrap();
+            fma1_ms += f64::from(flight.elapsed_ms().unwrap());
+
+            flight.record_start().unwrap();
+            // SAFETY: Buffers alive through sync.
+            unsafe {
+                flight
+                    .launch(&dp[1], Dim3::grid_1d_for(pairs_u32, 256), blk, 0, &a2)
+                    .unwrap();
+            }
+            flight.record_end().unwrap();
+            fma2_ms += f64::from(flight.elapsed_ms().unwrap());
+        }
+        fma1_ms /= DS_RUNS as f64;
+        fma2_ms /= DS_RUNS as f64;
+
+        // Complex `dsc_mul` vs `dsc_mul2` (512K complex elements x 32 iters).
+        let cn = 524_288usize;
+        let cpairs = cn / 2;
+        let hza: Vec<[f32; 4]> = (0..cn)
+            .map(|i| c64_to_dsc(0.9999, (i % 1024) as f64 * 1e-5))
+            .collect();
+        let hzb: Vec<[f32; 4]> = (0..cn)
+            .map(|i| c64_to_dsc(0.9998, 1e-4 + (i % 13) as f64 * 1e-6))
+            .collect();
+        let dza = ctx.upload_device(&hza).unwrap();
+        let dzb = ctx.upload_device(&hzb).unwrap();
+        let dzout = ctx.alloc_device::<[f32; 4]>(cn).unwrap();
+        let cn_u32 = cn as u32;
+        let cpairs_u32 = cpairs as u32;
+        let mut ca1 = HipKernelArgs::with_capacity(4);
+        ca1.push_buffer(&dza)
+            .push_buffer(&dzb)
+            .push_buffer(&dzout)
+            .push_pod(&cn_u32);
+        let mut ca2 = HipKernelArgs::with_capacity(4);
+        ca2.push_buffer(&dza)
+            .push_buffer(&dzb)
+            .push_buffer(&dzout)
+            .push_pod(&cpairs_u32);
+
+        // SAFETY: Buffers alive through sync.
+        unsafe {
+            flight
+                .launch(&dp[2], Dim3::grid_1d_for(cn_u32, 256), blk, 0, &ca1)
+                .unwrap();
+            flight
+                .launch(&dp[3], Dim3::grid_1d_for(cpairs_u32, 256), blk, 0, &ca2)
+                .unwrap();
+        }
+        flight.synchronize().unwrap();
+
+        let mut c1_ms = 0.0f64;
+        let mut c2_ms = 0.0f64;
+        for _ in 0..DS_RUNS {
+            flight.record_start().unwrap();
+            // SAFETY: Buffers alive through sync.
+            unsafe {
+                flight
+                    .launch(&dp[2], Dim3::grid_1d_for(cn_u32, 256), blk, 0, &ca1)
+                    .unwrap();
+            }
+            flight.record_end().unwrap();
+            c1_ms += f64::from(flight.elapsed_ms().unwrap());
+
+            flight.record_start().unwrap();
+            // SAFETY: Buffers alive through sync.
+            unsafe {
+                flight
+                    .launch(&dp[3], Dim3::grid_1d_for(cpairs_u32, 256), blk, 0, &ca2)
+                    .unwrap();
+            }
+            flight.record_end().unwrap();
+            c2_ms += f64::from(flight.elapsed_ms().unwrap());
+        }
+        c1_ms /= DS_RUNS as f64;
+        c2_ms /= DS_RUNS as f64;
+
+        println!(
+            "HIP RDNA4 VOPD ds_float2  : vopd_flags={} | ds_fma 1-way={fma1_ms:.3} ms vs ds_fma2={fma2_ms:.3} ms ({:.2}x) | dsc_mul 1-way={c1_ms:.3} ms vs dsc_mul2={c2_ms:.3} ms ({:.2}x)",
+            ctx.rdna4_vopd_flags_enabled(),
+            fma1_ms / fma2_ms.max(1e-6),
+            c1_ms / c2_ms.max(1e-6),
         );
     }
 }

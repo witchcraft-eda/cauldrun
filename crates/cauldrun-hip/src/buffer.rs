@@ -54,6 +54,9 @@ pub struct HipKernelArgs {
     storage: Vec<u64>,
     /// Byte offsets into `storage` for each pushed parameter in kernel signature order.
     offsets: Vec<usize>,
+    /// Number of 8-byte words backing each pushed parameter (used to bounds-check in-place graph
+    /// parameter updates without heap allocation).
+    word_lens: Vec<usize>,
 }
 
 impl HipKernelArgs {
@@ -63,6 +66,7 @@ impl HipKernelArgs {
         Self {
             storage: Vec::new(),
             offsets: Vec::new(),
+            word_lens: Vec::new(),
         }
     }
 
@@ -72,6 +76,7 @@ impl HipKernelArgs {
         Self {
             storage: Vec::with_capacity(num_args),
             offsets: Vec::with_capacity(num_args),
+            word_lens: Vec::with_capacity(num_args),
         }
     }
 
@@ -80,6 +85,7 @@ impl HipKernelArgs {
     pub fn clear(&mut self) {
         self.storage.clear();
         self.offsets.clear();
+        self.word_lens.clear();
     }
 
     /// Number of packed kernel arguments.
@@ -139,6 +145,53 @@ impl HipKernelArgs {
         self
     }
 
+    /// Append a mapped [`PinnedHostBuffer`]'s GPU-visible device address at byte offset `0`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`HipError::InvalidArgument`] if `buf` was not allocated as mapped zero-copy host
+    /// memory (see [`PinnedHostBuffer::new_mapped`]).
+    #[inline]
+    pub fn push_mapped_pinned(&mut self, buf: &PinnedHostBuffer) -> Result<&mut Self, HipError> {
+        let addr = buf.device_addr().ok_or_else(|| HipError::InvalidArgument {
+            message: "PinnedHostBuffer is not mapped into GPU device address space".into(),
+        })?;
+        self.push_raw_u64(addr);
+        Ok(self)
+    }
+
+    /// Append a mapped [`PinnedHostBuffer`]'s GPU-visible device address shifted by `byte_offset`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`HipError::InvalidArgument`] if `buf` is not mapped or `byte_offset` is out of bounds.
+    #[inline]
+    pub fn push_mapped_pinned_offset(
+        &mut self,
+        buf: &PinnedHostBuffer,
+        byte_offset: usize,
+    ) -> Result<&mut Self, HipError> {
+        let base = buf.device_addr().ok_or_else(|| HipError::InvalidArgument {
+            message: "PinnedHostBuffer is not mapped into GPU device address space".into(),
+        })?;
+        if byte_offset > buf.byte_len() || (byte_offset > 0 && byte_offset >= buf.logical_bytes()) {
+            return Err(HipError::InvalidArgument {
+                message: format!(
+                    "mapped PinnedHostBuffer offset {byte_offset} out of bounds (logical_bytes={}, byte_len={})",
+                    buf.logical_bytes(),
+                    buf.byte_len()
+                ),
+            });
+        }
+        let addr =
+            base.checked_add(byte_offset as u64)
+                .ok_or_else(|| HipError::InvalidArgument {
+                    message: "mapped PinnedHostBuffer device pointer offset overflow".into(),
+                })?;
+        self.push_raw_u64(addr);
+        Ok(self)
+    }
+
     /// Append a plain-data value argument (`u32`, `f32`, `f64`, `[f32; 2]`, `#[repr(C)]` struct).
     #[inline]
     pub fn push_pod<T: HipPod>(&mut self, value: &T) -> &mut Self {
@@ -154,6 +207,7 @@ impl HipKernelArgs {
             std::ptr::copy_nonoverlapping(src, dst, size);
         }
         self.offsets.push(word_offset * 8);
+        self.word_lens.push(words);
         self
     }
 
@@ -162,6 +216,16 @@ impl HipKernelArgs {
         let word_offset = self.storage.len();
         self.storage.push(val);
         self.offsets.push(word_offset * 8);
+        self.word_lens.push(1);
+    }
+
+    #[cfg_attr(
+        not(all(any(target_os = "windows", target_os = "linux"), not(miri))),
+        allow(dead_code)
+    )]
+    #[inline]
+    pub(crate) fn arg_word_lens(&self) -> &[usize] {
+        &self.word_lens
     }
 
     /// Invoke `f` with a stack-allocated `kernelParams` pointer slice for `<= 16` arguments
@@ -195,8 +259,8 @@ impl HipKernelArgs {
 #[cfg(all(any(target_os = "windows", target_os = "linux"), not(miri)))]
 mod imp {
     use super::HipPod;
-    use crate::HipError;
     use crate::ffi::{RawDeviceBuffer, RawPinnedBuffer};
+    use crate::{HipContext, HipError};
     use std::ffi::c_void;
 
     /// Device-resident GPU memory buffer allocated via `hipMalloc` (aligned to [`crate::HIP_BUFFER_ALIGN`]).
@@ -372,6 +436,38 @@ mod imp {
     }
 
     impl PinnedHostBuffer {
+        /// Allocate a zero-copy host-visible, GPU-mapped page-locked buffer (`hipHostMallocMapped`
+        /// + `hipHostGetDevicePointer`) with at least `min_bytes` capacity.
+        ///
+        /// GPU kernels can read or write small control payloads (such as convergence bitmasks or
+        /// scalar norms) straight through [`Self::device_ptr`] / [`Self::device_addr`] without a
+        /// separate D2H `hipMemcpy` DMA transfer. Host reads observe GPU writes immediately after
+        /// the issuing [`crate::HipFlight`] or [`crate::HipEvent`] synchronizes.
+        ///
+        /// # Errors
+        ///
+        /// Returns [`HipError::Unavailable`] if the device or runtime does not support mapped host
+        /// memory, [`HipError::InvalidArgument`] on size overflow, [`HipError::AllocationFailed`]
+        /// if `hipHostMalloc` fails, or [`HipError::ExecutionFailed`] if `hipHostGetDevicePointer`
+        /// fails.
+        pub fn new_mapped(ctx: &HipContext, min_bytes: usize) -> Result<Self, HipError> {
+            ctx.alloc_mapped_pinned_bytes(min_bytes)
+        }
+
+        /// Allocate a zero-copy GPU-mapped [`PinnedHostBuffer`] sized for at least `len` elements
+        /// of `T`.
+        ///
+        /// # Errors
+        ///
+        /// Returns [`HipError::InvalidArgument`] on byte-length overflow, or propagates errors
+        /// from [`Self::new_mapped`].
+        pub fn new_mapped_elements<T: Copy>(
+            ctx: &HipContext,
+            len: usize,
+        ) -> Result<Self, HipError> {
+            ctx.alloc_mapped_pinned::<T>(len)
+        }
+
         #[inline]
         pub(crate) fn from_raw(inner: RawPinnedBuffer, logical_bytes: usize) -> Self {
             assert!(logical_bytes <= inner.byte_len());
@@ -379,6 +475,27 @@ mod imp {
                 inner,
                 logical_bytes,
             }
+        }
+
+        /// Return `true` if this pinned host buffer is mapped into the GPU's device virtual
+        /// address space (allocated via [`Self::new_mapped`]).
+        #[inline]
+        pub fn is_mapped(&self) -> bool {
+            self.inner.is_mapped()
+        }
+
+        /// GPU-visible device pointer (`hipHostGetDevicePointer`) when allocated via
+        /// [`Self::new_mapped`], or `None` for standard host-only pinned buffers.
+        #[inline]
+        pub fn device_ptr(&self) -> Option<*mut c_void> {
+            self.inner.device_ptr()
+        }
+
+        /// Raw 64-bit GPU-visible device virtual address when allocated via [`Self::new_mapped`],
+        /// or `None` for standard host-only pinned buffers.
+        #[inline]
+        pub fn device_addr(&self) -> Option<u64> {
+            self.inner.device_ptr().map(|p| p as usize as u64)
         }
 
         /// Allocated capacity in bytes (multiple of [`crate::HIP_BUFFER_ALIGN`]).
@@ -497,7 +614,8 @@ mod imp {
 #[cfg(not(all(any(target_os = "windows", target_os = "linux"), not(miri))))]
 mod imp {
     use super::HipPod;
-    use crate::HipError;
+    use crate::{HipContext, HipError};
+    use std::ffi::c_void;
 
     /// Cross-platform fallback stub for [`HipBuffer`] on targets without HIP.
     pub struct HipBuffer {
@@ -591,6 +709,45 @@ mod imp {
     }
 
     impl PinnedHostBuffer {
+        /// Unavailable on targets without HIP.
+        ///
+        /// # Errors
+        ///
+        /// Always returns [`HipError::Unavailable`].
+        pub fn new_mapped(_ctx: &HipContext, _min_bytes: usize) -> Result<Self, HipError> {
+            Err(HipError::Unavailable)
+        }
+
+        /// Unavailable on targets without HIP.
+        ///
+        /// # Errors
+        ///
+        /// Always returns [`HipError::Unavailable`].
+        pub fn new_mapped_elements<T: Copy>(
+            _ctx: &HipContext,
+            _len: usize,
+        ) -> Result<Self, HipError> {
+            Err(HipError::Unavailable)
+        }
+
+        /// Return `false` on targets without HIP.
+        #[inline]
+        pub fn is_mapped(&self) -> bool {
+            false
+        }
+
+        /// Return `None` on targets without HIP.
+        #[inline]
+        pub fn device_ptr(&self) -> Option<*mut c_void> {
+            None
+        }
+
+        /// Return `None` on targets without HIP.
+        #[inline]
+        pub fn device_addr(&self) -> Option<u64> {
+            None
+        }
+
         /// Capacity in bytes.
         #[inline]
         pub fn byte_len(&self) -> usize {

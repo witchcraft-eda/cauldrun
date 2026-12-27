@@ -514,6 +514,16 @@ impl HardwareTopology {
         *HOST_L3_CACHE_BYTES.get_or_init(probe_host_l3_cache_bytes)
     }
 
+    /// Return the detected per-domain L3 / last-level cache capacity in bytes
+    /// (for example `96 MiB` on 3D V-Cache Zen 5 vs `32 MiB` on standard Zen 5, or `0` on
+    /// platforms without a reported L3 cache such as Apple Silicon UMA).
+    ///
+    /// Downstream numerical kernels can use this directly to auto-tune L3 cache blocking.
+    #[inline]
+    pub fn l3_cache_bytes(&self) -> usize {
+        Self::host_l3_cache_bytes()
+    }
+
     /// Perform a fresh hardware topology probe (bypassing the global cache).
     pub fn probe() -> Self {
         #[cfg(all(target_os = "macos", not(miri)))]
@@ -2118,6 +2128,18 @@ mod tests {
         assert!(topo.fast_cores >= 1);
         assert!(topo.fast_cores <= topo.total_cpus);
         assert_eq!(crate::recommended_performance_lanes(), topo.fast_cores);
+        assert_eq!(
+            topo.l3_cache_bytes(),
+            HardwareTopology::host_l3_cache_bytes()
+        );
+        assert_eq!(
+            crate::WorkScheduler::global().l3_cache_bytes(),
+            topo.l3_cache_bytes()
+        );
+        assert_eq!(
+            crate::SchedulerPolicy::default_for_host().l3_cache_bytes(),
+            topo.l3_cache_bytes()
+        );
         assert!(!topo.summary_line().is_empty());
     }
 

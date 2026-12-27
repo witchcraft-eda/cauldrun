@@ -23,6 +23,147 @@ use std::time::Duration;
 /// leading `/` within macOS's `PSHMNAMLEN = 31` limit).
 pub const MAX_SHM_NAME_LEN: usize = 28;
 
+/// Minimum mapping size (`2 MiB`) at which `ShmBulkArena` / `ShmRegion` requests OS 2 MiB huge
+/// pages (`MADV_HUGEPAGE` on Linux; best-effort `SEC_LARGE_PAGES` / `FILE_MAP_LARGE_PAGES`
+/// fallback on Windows) to eliminate L2 DTLB page-table walks.
+#[cfg(all(any(target_os = "linux", target_os = "windows"), not(miri)))]
+const SHM_HUGE_PAGE_BYTES: usize = 2 * 1024 * 1024;
+
+/// Default ring capacity / bulk transfer threshold (`48 MiB`, matching `L3 / 2` on 96 MiB 3D
+/// V-Cache Zen 5) above which `ShmRing` switches to AVX-512 non-temporal streaming stores
+/// (`_mm512_stream_si512` / `vmovntdq` + `_mm_sfence()`) when `avx512f` is runtime-detected.
+const DEFAULT_SHM_NT_THRESHOLD_BYTES: usize = 48 * 1024 * 1024;
+
+/// Minimum auto-tuned non-temporal threshold (`16 MiB`, matching `L3 / 2` on 32 MiB Zen 5).
+const MIN_SHM_NT_THRESHOLD_BYTES: usize = 16 * 1024 * 1024;
+
+/// Minimum single-frame payload size (`4 KiB`) before issuing non-temporal streaming stores and
+/// an `_mm_sfence()` barrier inside `ShmRing::try_send`.
+const MIN_NT_PAYLOAD_BYTES: usize = 4096;
+
+#[inline]
+fn shm_nontemporal_threshold_bytes() -> usize {
+    let l3 = crate::topology::HardwareTopology::host_l3_cache_bytes();
+    if l3 > 0 {
+        (l3 / 2).max(MIN_SHM_NT_THRESHOLD_BYTES)
+    } else {
+        DEFAULT_SHM_NT_THRESHOLD_BYTES
+    }
+}
+
+#[inline]
+fn detect_avx512f() -> bool {
+    #[cfg(all(target_arch = "x86_64", not(miri)))]
+    {
+        std::arch::is_x86_feature_detected!("avx512f")
+    }
+    #[cfg(not(all(target_arch = "x86_64", not(miri))))]
+    {
+        false
+    }
+}
+
+/// Copy `len` bytes from `src` to `dst` using AVX-512 non-temporal streaming stores (`vmovntdq`)
+/// for all 64-byte-aligned interior cache lines, bypassing Read-For-Ownership (RFO) cache
+/// allocation on large Zen 5 shared-memory rings.
+///
+/// Caller MUST issue [`sfence_nontemporal`] before publishing any atomic `Release` cursor that
+/// makes the written bytes visible to another thread or process.
+///
+/// # Safety
+/// - `avx512f` must be supported by the host CPU.
+/// - `src` must be valid for `len` readable bytes, `dst` must be valid for `len` writable bytes,
+///   and the two regions must not overlap.
+#[cfg(all(target_arch = "x86_64", not(miri)))]
+#[target_feature(enable = "avx512f")]
+unsafe fn copy_nontemporal_avx512_no_fence(dst: *mut u8, src: *const u8, len: usize) {
+    use std::arch::x86_64::{__m512i, _mm512_loadu_si512, _mm512_stream_si512};
+
+    if len < 128 {
+        // SAFETY: Caller guarantees valid non-overlapping `src` and `dst` of `len` bytes.
+        unsafe { std::ptr::copy_nonoverlapping(src, dst, len) };
+        return;
+    }
+
+    let prefix = dst.align_offset(64).min(len);
+    if prefix > 0 {
+        // SAFETY: `prefix <= len` bytes at the start of valid non-overlapping `src`/`dst`.
+        unsafe { std::ptr::copy_nonoverlapping(src, dst, prefix) };
+    }
+
+    // SAFETY: Advancing both pointers by `prefix <= len` stays within bounds; `d` is now 64-byte aligned.
+    let mut s = unsafe { src.add(prefix) };
+    let mut d = unsafe { dst.add(prefix) };
+    let mut rem = len - prefix;
+
+    // 4x unrolled 512-bit streaming stores (256 B/iter) saturate Zen 5 write-combining buffers.
+    while rem >= 256 {
+        // SAFETY: `s..s+256` is readable (unaligned load allowed by `_mm512_loadu_si512`);
+        // `d..d+256` is 64-byte aligned and writable within the caller-owned slice.
+        unsafe {
+            let v0 = _mm512_loadu_si512(s.cast::<__m512i>());
+            let v1 = _mm512_loadu_si512(s.add(64).cast::<__m512i>());
+            let v2 = _mm512_loadu_si512(s.add(128).cast::<__m512i>());
+            let v3 = _mm512_loadu_si512(s.add(192).cast::<__m512i>());
+            _mm512_stream_si512(d.cast::<__m512i>(), v0);
+            _mm512_stream_si512(d.add(64).cast::<__m512i>(), v1);
+            _mm512_stream_si512(d.add(128).cast::<__m512i>(), v2);
+            _mm512_stream_si512(d.add(192).cast::<__m512i>(), v3);
+            s = s.add(256);
+            d = d.add(256);
+        }
+        rem -= 256;
+    }
+
+    while rem >= 64 {
+        // SAFETY: `s..s+64` is readable and `d..d+64` is 64-byte aligned and writable.
+        unsafe {
+            let v = _mm512_loadu_si512(s.cast::<__m512i>());
+            _mm512_stream_si512(d.cast::<__m512i>(), v);
+            s = s.add(64);
+            d = d.add(64);
+        }
+        rem -= 64;
+    }
+
+    if rem > 0 {
+        // SAFETY: Trailing `rem < 64` bytes within valid non-overlapping `s` and `d`.
+        unsafe { std::ptr::copy_nonoverlapping(s, d, rem) };
+    }
+}
+
+/// Write `src` into circular buffer `ring` starting at monotonic cursor `pos` using AVX-512
+/// non-temporal streaming stores followed by an `_mm_sfence()` global visibility fence.
+#[cfg(all(target_arch = "x86_64", not(miri)))]
+#[inline]
+unsafe fn ring_write_bytes_nontemporal_avx512(ring: &mut [u8], pos: u64, src: &[u8]) {
+    let cap = ring.len();
+    let start = (pos as usize) & (cap - 1);
+    let len = src.len();
+    let base = ring.as_mut_ptr();
+
+    if let Some(end) = start.checked_add(len)
+        && end <= cap
+    {
+        // SAFETY: Caller guarantees `avx512f`; `start + len <= cap` so `[start..end)` is valid and
+        // disjoint from `src` (`&mut [u8]` vs `&[u8]`).
+        unsafe { copy_nontemporal_avx512_no_fence(base.add(start), src.as_ptr(), len) };
+    } else {
+        let first = cap - start;
+        // SAFETY: Wrap-around split `[start..cap)` (`first` bytes) and `[0..len - first)`.
+        unsafe {
+            copy_nontemporal_avx512_no_fence(base.add(start), src.as_ptr(), first);
+            copy_nontemporal_avx512_no_fence(base, src.as_ptr().add(first), len - first);
+        }
+    }
+
+    // SAFETY: Orders all preceding non-temporal WC stores globally before the subsequent atomic
+    // `Release` store on `ShmRingHeader::write_pos`.
+    unsafe {
+        std::arch::x86_64::_mm_sfence();
+    }
+}
+
 fn validate_shm_name(name: &str) -> Result<String, ShmError> {
     let trimmed = name.trim_start_matches('/');
     if trimmed.is_empty()
@@ -140,6 +281,14 @@ impl ShmRegion {
         self.owner
     }
 
+    /// Return `true` if OS `2 MiB` huge pages were applied or advised for this mapping
+    /// (`MADV_HUGEPAGE` succeeded on Linux, or `SEC_LARGE_PAGES` / `FILE_MAP_LARGE_PAGES`
+    /// succeeded on Windows).
+    #[inline]
+    pub const fn uses_huge_pages(&self) -> bool {
+        self.inner.uses_huge_pages()
+    }
+
     /// Borrow the full mapped region as an immutable byte slice (caller must ensure no concurrent
     /// unsynchronized mutation from another process).
     #[inline]
@@ -200,6 +349,9 @@ impl std::fmt::Debug for ShmRegion {
 pub struct ShmRing {
     region: ShmRegion,
     data_capacity: usize,
+    nt_threshold: usize,
+    avx512f: bool,
+    use_nontemporal: bool,
     cached_read_pos: CachePadded<AtomicU64>,
     cached_write_pos: CachePadded<AtomicU64>,
 }
@@ -222,10 +374,16 @@ impl ShmRing {
 
         let region = ShmRegion::create(name, total)?;
         region.header().init(SHM_KIND_RING, data_capacity as u64);
+        let nt_threshold = shm_nontemporal_threshold_bytes();
+        let avx512f = detect_avx512f();
+        let use_nontemporal = avx512f && data_capacity >= nt_threshold;
 
         Ok(Self {
             region,
             data_capacity,
+            nt_threshold,
+            avx512f,
+            use_nontemporal,
             cached_read_pos: CachePadded::new(AtomicU64::new(0)),
             cached_write_pos: CachePadded::new(AtomicU64::new(0)),
         })
@@ -250,10 +408,16 @@ impl ShmRing {
         hdr.validate(SHM_KIND_RING, data_capacity as u64)?;
         let r_init = hdr.read_pos(Ordering::Acquire);
         let w_init = hdr.write_pos(Ordering::Acquire);
+        let nt_threshold = shm_nontemporal_threshold_bytes();
+        let avx512f = detect_avx512f();
+        let use_nontemporal = avx512f && data_capacity >= nt_threshold;
 
         Ok(Self {
             region,
             data_capacity,
+            nt_threshold,
+            avx512f,
+            use_nontemporal,
             cached_read_pos: CachePadded::new(AtomicU64::new(r_init)),
             cached_write_pos: CachePadded::new(AtomicU64::new(w_init)),
         })
@@ -269,6 +433,31 @@ impl ShmRing {
     #[inline]
     pub const fn data_capacity(&self) -> usize {
         self.data_capacity
+    }
+
+    /// Return `true` when this ring automatically uses AVX-512 non-temporal streaming stores
+    /// (`_mm512_stream_si512` / `vmovntdq` + `_mm_sfence()`) to bypass Read-For-Ownership cache
+    /// pollution on bulk transfers (`data_capacity >= L3 / 2`, e.g., `>= 48 MiB` on 96 MiB X3D).
+    #[inline]
+    pub const fn uses_nontemporal_stores(&self) -> bool {
+        self.use_nontemporal
+    }
+
+    /// Return the auto-tuned byte threshold (`L3 / 2`, or `48 MiB` fallback) at which bulk
+    /// transfers switch to AVX-512 non-temporal streaming stores when `avx512f` is available.
+    #[inline]
+    pub const fn nontemporal_threshold_bytes(&self) -> usize {
+        self.nt_threshold
+    }
+
+    /// Explicitly override whether bulk payloads (`>= 4 KiB`) use AVX-512 non-temporal streaming
+    /// stores (`vmovntdq` + `_mm_sfence()`). Enabling has effect only when `avx512f` is supported
+    /// by the host CPU.
+    #[must_use]
+    #[inline]
+    pub const fn with_nontemporal_stores(mut self, enable: bool) -> Self {
+        self.use_nontemporal = enable && self.avx512f;
+        self
     }
 
     /// Bytes currently unread in the ring.
@@ -325,18 +514,49 @@ impl ShmRing {
         let ring_mut =
             unsafe { std::slice::from_raw_parts_mut(self.region.data_ptr(), self.data_capacity) };
         let start = (w as usize) & (self.data_capacity - 1);
-        let contiguous_len = SHM_FRAME_HEADER_BYTES + payload.len();
-        if start + contiguous_len <= self.data_capacity {
-            ring_mut[start..start + SHM_FRAME_HEADER_BYTES].copy_from_slice(&frame_hdr);
-            let p_start = start + SHM_FRAME_HEADER_BYTES;
-            ring_mut[p_start..p_start + payload.len()].copy_from_slice(payload);
+        let stream_nt = self.use_nontemporal && payload.len() >= MIN_NT_PAYLOAD_BYTES;
+
+        if stream_nt {
+            if start + SHM_FRAME_HEADER_BYTES <= self.data_capacity {
+                ring_mut[start..start + SHM_FRAME_HEADER_BYTES].copy_from_slice(&frame_hdr);
+            } else {
+                ring_write_bytes(ring_mut, w, &frame_hdr);
+            }
+            #[cfg(all(target_arch = "x86_64", not(miri)))]
+            {
+                // SAFETY: `self.avx512f` was verified at ring construction via runtime CPUID;
+                // `ring_write_bytes_nontemporal_avx512` issues `_mm_sfence()` before we publish
+                // `write_pos` with `Ordering::Release` below.
+                unsafe {
+                    ring_write_bytes_nontemporal_avx512(
+                        ring_mut,
+                        w.wrapping_add(SHM_FRAME_HEADER_BYTES as u64),
+                        payload,
+                    );
+                }
+            }
+            #[cfg(not(all(target_arch = "x86_64", not(miri))))]
+            {
+                ring_write_bytes(
+                    ring_mut,
+                    w.wrapping_add(SHM_FRAME_HEADER_BYTES as u64),
+                    payload,
+                );
+            }
         } else {
-            ring_write_bytes(ring_mut, w, &frame_hdr);
-            ring_write_bytes(
-                ring_mut,
-                w.wrapping_add(SHM_FRAME_HEADER_BYTES as u64),
-                payload,
-            );
+            let contiguous_len = SHM_FRAME_HEADER_BYTES + payload.len();
+            if start + contiguous_len <= self.data_capacity {
+                ring_mut[start..start + SHM_FRAME_HEADER_BYTES].copy_from_slice(&frame_hdr);
+                let p_start = start + SHM_FRAME_HEADER_BYTES;
+                ring_mut[p_start..p_start + payload.len()].copy_from_slice(payload);
+            } else {
+                ring_write_bytes(ring_mut, w, &frame_hdr);
+                ring_write_bytes(
+                    ring_mut,
+                    w.wrapping_add(SHM_FRAME_HEADER_BYTES as u64),
+                    payload,
+                );
+            }
         }
 
         hdr.set_next_seq(seq.wrapping_add(1), Ordering::Relaxed);
@@ -489,6 +709,13 @@ impl ShmBulkArena {
     #[inline]
     pub const fn payload_capacity(&self) -> usize {
         self.payload_capacity
+    }
+
+    /// Return `true` if `2 MiB` huge pages were applied or advised on this arena's OS mapping
+    /// (`MADV_HUGEPAGE` on Linux when `>= 2 MiB`; best-effort `SEC_LARGE_PAGES` on Windows).
+    #[inline]
+    pub const fn uses_huge_pages(&self) -> bool {
+        self.region.uses_huge_pages()
     }
 
     /// Mutably borrow the shared payload buffer for zero-copy writing prior to [`Self::publish`].
@@ -875,6 +1102,31 @@ struct PlatformShm {
     len: usize,
     fd: i32,
     unlink_name: Option<std::ffi::CString>,
+    huge_pages: bool,
+}
+
+#[cfg(all(target_os = "linux", not(miri)))]
+fn advise_linux_huge_pages(ptr: *mut std::ffi::c_void, byte_len: usize) -> bool {
+    if byte_len < SHM_HUGE_PAGE_BYTES {
+        return false;
+    }
+    const MADV_HUGEPAGE: std::ffi::c_int = 14;
+    unsafe extern "C" {
+        fn madvise(
+            addr: *mut std::ffi::c_void,
+            length: usize,
+            advice: std::ffi::c_int,
+        ) -> std::ffi::c_int;
+    }
+    // SAFETY: `ptr` was returned page-aligned by `mmap` with mapped length `byte_len`;
+    // `MADV_HUGEPAGE` is strictly advisory and never invalidates the mapping on failure.
+    unsafe { madvise(ptr, byte_len, MADV_HUGEPAGE) == 0 }
+}
+
+#[cfg(all(unix, not(target_os = "linux"), not(miri)))]
+#[inline]
+fn advise_linux_huge_pages(_ptr: *mut std::ffi::c_void, _byte_len: usize) -> bool {
+    false
 }
 
 #[cfg(all(unix, not(miri)))]
@@ -989,11 +1241,14 @@ impl PlatformShm {
             });
         }
 
+        let huge_pages = advise_linux_huge_pages(mapped, byte_len);
+
         Ok(Self {
             ptr: mapped.cast::<u8>(),
             len: byte_len,
             fd,
             unlink_name: unlink_on_drop.then_some(posix_name),
+            huge_pages,
         })
     }
 
@@ -1122,11 +1377,14 @@ impl PlatformShm {
             });
         }
 
+        let huge_pages = advise_linux_huge_pages(mapped, byte_len);
+
         Ok(Self {
             ptr: mapped.cast::<u8>(),
             len: byte_len,
             fd,
             unlink_name: (create && unlink_on_drop).then_some(posix_name),
+            huge_pages,
         })
     }
 
@@ -1138,6 +1396,11 @@ impl PlatformShm {
     #[inline]
     fn as_mut_ptr(&self) -> *mut u8 {
         self.ptr
+    }
+
+    #[inline]
+    const fn uses_huge_pages(&self) -> bool {
+        self.huge_pages
     }
 }
 
@@ -1169,6 +1432,7 @@ impl Drop for PlatformShm {
 struct PlatformShm {
     ptr: *mut u8,
     handle: *mut std::ffi::c_void,
+    huge_pages: bool,
 }
 
 #[cfg(all(target_os = "windows", not(miri)))]
@@ -1187,10 +1451,14 @@ impl PlatformShm {
 
         const INVALID_HANDLE_VALUE: *mut c_void = (-1isize) as *mut c_void;
         const PAGE_READWRITE: u32 = 0x04;
+        const SEC_COMMIT: u32 = 0x0800_0000;
+        const SEC_LARGE_PAGES: u32 = 0x8000_0000;
         const FILE_MAP_ALL_ACCESS: u32 = 0x000F_001F;
+        const FILE_MAP_LARGE_PAGES: u32 = 0x2000_0000;
 
         #[link(name = "kernel32")]
         unsafe extern "system" {
+            fn GetLargePageMinimum() -> usize;
             fn CreateFileMappingW(
                 hfile: *mut c_void,
                 attrs: *mut c_void,
@@ -1213,6 +1481,56 @@ impl PlatformShm {
             .encode_utf16()
             .chain(std::iter::once(0))
             .collect();
+
+        // Best-effort 2 MiB large pages (`SEC_LARGE_PAGES` / `MEM_LARGE_PAGES` equivalent for
+        // shared file mappings) when `byte_len >= 2 MiB` and the host grants `SeLockMemoryPrivilege`.
+        if byte_len >= SHM_HUGE_PAGE_BYTES {
+            // SAFETY: Read-only Win32 query returning the OS large-page size (2 MiB on x86_64) or 0.
+            let lp_min = unsafe { GetLargePageMinimum() };
+            if lp_min >= SHM_HUGE_PAGE_BYTES
+                && lp_min.is_power_of_two()
+                && let Some(rounded) = byte_len.checked_next_multiple_of(lp_min)
+            {
+                let r_u64 = rounded as u64;
+                let r_high = (r_u64 >> 32) as u32;
+                let r_low = (r_u64 & 0xFFFF_FFFF) as u32;
+                // SAFETY: Valid UTF-16 NUL-terminated mapping name and pagefile-backed large-page section.
+                let lp_handle = unsafe {
+                    CreateFileMappingW(
+                        INVALID_HANDLE_VALUE,
+                        std::ptr::null_mut(),
+                        PAGE_READWRITE | SEC_COMMIT | SEC_LARGE_PAGES,
+                        r_high,
+                        r_low,
+                        wide.as_ptr(),
+                    )
+                };
+                if !lp_handle.is_null() {
+                    // SAFETY: Valid large-page file-mapping handle; maps full large-page section.
+                    let lp_ptr = unsafe {
+                        MapViewOfFile(
+                            lp_handle,
+                            FILE_MAP_ALL_ACCESS | FILE_MAP_LARGE_PAGES,
+                            0,
+                            0,
+                            rounded,
+                        )
+                    };
+                    if !lp_ptr.is_null() {
+                        return Ok(Self {
+                            ptr: lp_ptr.cast::<u8>(),
+                            handle: lp_handle,
+                            huge_pages: true,
+                        });
+                    }
+                    // SAFETY: Clean up handle before falling back to standard 4 KiB pages.
+                    unsafe {
+                        CloseHandle(lp_handle);
+                    }
+                }
+            }
+        }
+
         let len_u64 = byte_len as u64;
         let high = (len_u64 >> 32) as u32;
         let low = (len_u64 & 0xFFFF_FFFF) as u32;
@@ -1250,6 +1568,7 @@ impl PlatformShm {
         Ok(Self {
             ptr: ptr.cast::<u8>(),
             handle,
+            huge_pages: false,
         })
     }
 
@@ -1257,6 +1576,7 @@ impl PlatformShm {
         use std::ffi::c_void;
 
         const FILE_MAP_ALL_ACCESS: u32 = 0x000F_001F;
+        const FILE_MAP_LARGE_PAGES: u32 = 0x2000_0000;
 
         #[link(name = "kernel32")]
         unsafe extern "system" {
@@ -1285,6 +1605,21 @@ impl PlatformShm {
             });
         }
 
+        if byte_len >= SHM_HUGE_PAGE_BYTES {
+            // SAFETY: Best-effort large-page view matching a `SEC_LARGE_PAGES` creator; falls back
+            // cleanly to standard `MapViewOfFile` when the creator used 4 KiB pages.
+            let lp_ptr = unsafe {
+                MapViewOfFile(handle, FILE_MAP_ALL_ACCESS | FILE_MAP_LARGE_PAGES, 0, 0, 0)
+            };
+            if !lp_ptr.is_null() {
+                return Ok(Self {
+                    ptr: lp_ptr.cast::<u8>(),
+                    handle,
+                    huge_pages: true,
+                });
+            }
+        }
+
         // SAFETY: Valid file-mapping handle.
         let ptr = unsafe { MapViewOfFile(handle, FILE_MAP_ALL_ACCESS, 0, 0, byte_len) };
         if ptr.is_null() {
@@ -1300,6 +1635,7 @@ impl PlatformShm {
         Ok(Self {
             ptr: ptr.cast::<u8>(),
             handle,
+            huge_pages: false,
         })
     }
 
@@ -1311,6 +1647,11 @@ impl PlatformShm {
     #[inline]
     fn as_mut_ptr(&self) -> *mut u8 {
         self.ptr
+    }
+
+    #[inline]
+    const fn uses_huge_pages(&self) -> bool {
+        self.huge_pages
     }
 }
 
@@ -1452,6 +1793,11 @@ impl PlatformShm {
     fn as_mut_ptr(&self) -> *mut u8 {
         self.aligned_ptr()
     }
+
+    #[inline]
+    const fn uses_huge_pages(&self) -> bool {
+        false
+    }
 }
 
 #[cfg(any(miri, not(any(unix, target_os = "windows"))))]
@@ -1583,5 +1929,70 @@ mod tests {
         disabled.extend_interactive_lease(Duration::from_secs(1));
         assert!(!disabled.is_interactive_active());
         assert_eq!(disabled.bump_gpu_yield_epoch(), 0);
+    }
+
+    #[cfg(not(miri))]
+    #[test]
+    fn shm_bulk_arena_huge_pages_and_large_ring_nontemporal_wrap_around() {
+        // 1. 4 MiB (>= 2 MiB) ShmBulkArena exercises Linux `MADV_HUGEPAGE` / Windows large-page fallback.
+        let bulk_name = unique_shm_name("cr_hp");
+        let bulk_cap = 4 * 1024 * 1024;
+        let mut writer = ShmBulkArena::create(&bulk_name, bulk_cap).expect("create 4 MiB bulk");
+        let reader = ShmBulkArena::open(&bulk_name, bulk_cap).expect("open 4 MiB bulk");
+        #[cfg(target_os = "linux")]
+        assert!(
+            writer.uses_huge_pages(),
+            "Linux MADV_HUGEPAGE should succeed on >= 2 MiB ShmBulkArena"
+        );
+        {
+            let dst = writer.payload_mut();
+            dst[0] = 0x11;
+            dst[2 * 1024 * 1024 - 1] = 0x22;
+            dst[2 * 1024 * 1024] = 0x33;
+            dst[bulk_cap - 1] = 0x44;
+        }
+        let seq = writer.publish(bulk_cap).expect("publish 4 MiB");
+        assert_eq!(reader.published(), (seq, bulk_cap));
+        let view = reader.payload_slice(bulk_cap).expect("view 4 MiB");
+        assert_eq!(view[0], 0x11);
+        assert_eq!(view[2 * 1024 * 1024 - 1], 0x22);
+        assert_eq!(view[2 * 1024 * 1024], 0x33);
+        assert_eq!(view[bulk_cap - 1], 0x44);
+
+        // 2. 64 MiB (>= L3/2 = 48 MiB on 9800X3D) ShmRing exercises AVX-512 non-temporal streaming
+        //    stores (`vmovntdq` + `_mm_sfence()`) with unaligned sizes & wrap-around!
+        let ring_name = unique_shm_name("cr_nt");
+        let ring_cap = 64 * 1024 * 1024;
+        let tx = ShmRing::create(&ring_name, ring_cap).expect("create 64 MiB ShmRing");
+        let rx = ShmRing::open(&ring_name, ring_cap).expect("open 64 MiB ShmRing");
+        #[cfg(target_arch = "x86_64")]
+        if std::arch::is_x86_feature_detected!("avx512f")
+            && ring_cap >= tx.nontemporal_threshold_bytes()
+        {
+            assert!(
+                tx.uses_nontemporal_stores(),
+                "64 MiB ShmRing on AVX-512F host should enable non-temporal streaming stores"
+            );
+        }
+
+        // Send > 64 MiB across unaligned frame lengths (forcing wrap-around + prefix/tail handling).
+        let frame_len = 2 * 1024 * 1024 + 137; // awkward unaligned size > 2 MiB
+        let mut payload = vec![0u8; frame_len];
+        let mut recv = Vec::with_capacity(frame_len);
+        for iter in 0..34u32 {
+            // Fill deterministic markers across prefix, aligned body, and unaligned tail.
+            let seed = (iter as u8).wrapping_mul(13).wrapping_add(5);
+            payload[..128].fill(seed);
+            payload[frame_len / 2] = seed ^ 0x5A;
+            payload[frame_len - 128..].fill(seed ^ 0xA5);
+
+            let got_seq = tx.try_send(iter, &payload).expect("nt send");
+            let rec = rx.try_recv(&mut recv).expect("nt recv");
+            assert_eq!(rec, Some((iter, got_seq)));
+            assert_eq!(recv.len(), frame_len);
+            assert_eq!(&recv[..128], &payload[..128]);
+            assert_eq!(recv[frame_len / 2], seed ^ 0x5A);
+            assert_eq!(&recv[frame_len - 128..], &payload[frame_len - 128..]);
+        }
     }
 }
