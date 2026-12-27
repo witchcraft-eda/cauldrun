@@ -3,7 +3,10 @@
 //! `HipFlight::launch`, `HipGraphExec::update_kernel_node_params`, and `HipGraphExec` replay hot loops.
 #![deny(unsafe_op_in_unsafe_fn)]
 
-use cauldrun_hip::{Dim3, HipArena, HipContext, HipKernelArgs, HipPinnedPool, PinnedHostBuffer};
+use cauldrun_hip::{
+    Dim3, HipArena, HipContext, HipKernelArgs, HipPinnedPool, HipTripleBufferedPipeline,
+    PinnedHostBuffer,
+};
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst};
 
@@ -51,12 +54,13 @@ fn hip_arena_slab_lease_and_graph_replay_are_zero_allocation_in_steady_state() {
     };
 
     let arena = HipArena::new(ctx);
+    let churn_sizes: [usize; 64] = std::array::from_fn(|i| (i + 1) * 4096);
     arena
-        .prewarm_device_bytes(&[4096, 65_536])
-        .expect("prewarm device slabs");
+        .prewarm_device_bytes(&churn_sizes)
+        .expect("prewarm 64-size device slabs");
     arena
-        .prewarm_pinned_bytes(&[4096])
-        .expect("prewarm pinned slab");
+        .prewarm_pinned_bytes(&[4096, 65_536])
+        .expect("prewarm pinned slabs");
 
     let pinned_pool = HipPinnedPool::new(ctx);
     pinned_pool
@@ -103,6 +107,32 @@ extern "C" __global__ void hip_zero_alloc_bump(
     let flight = ctx.create_flight().expect("create flight");
     let grid = Dim3::grid_1d_for(n_u32, 256);
     let block = Dim3::new_1d(256);
+
+    let mut triple_pipe =
+        HipTripleBufferedPipeline::for_elements::<f32, f32>(ctx, n, n).expect("create triple pipe");
+    let mut triple_args = HipKernelArgs::with_capacity(2);
+    let pipe_bytes = n * std::mem::size_of::<f32>();
+    // Warm up triple-buffered pipeline before tracking allocations.
+    let _ = triple_pipe
+        .run_batches(
+            4,
+            |_, pin_in| {
+                pin_in.as_mut_slice::<f32>(n)[0] = 1.0;
+                Ok(pipe_bytes)
+            },
+            |_, comp, _dev_in, dev_out| {
+                triple_args.clear();
+                triple_args.push_buffer(dev_out).push_pod(&n_u32);
+                // SAFETY: `dev_out` belongs to `triple_pipe` and lives through sync.
+                unsafe { comp.launch(&pipe, grid, block, 0, &triple_args)? };
+                Ok(pipe_bytes)
+            },
+            |_, pin_out, _| {
+                std::hint::black_box(pin_out.as_slice::<f32>(n)[0]);
+                Ok(())
+            },
+        )
+        .expect("warm triple pipe");
 
     let mut graph_exec = if ctx.supports_graphs() {
         let g = ctx
@@ -169,9 +199,11 @@ extern "C" __global__ void hip_zero_alloc_bump(
     ALLOCATIONS.store(0, SeqCst);
     TRACK.store(true, SeqCst);
 
-    // 1. Steady-state HipArena & 4 KiB-aligned HipPinnedPool (standard + mapped) hot loop.
-    for _ in 0..256 {
-        let dev = arena.lease_device_bytes(3000).expect("steady dev lease");
+    // 1. Steady-state HipArena (64-size churn) & 4 KiB-aligned HipPinnedPool (standard + mapped).
+    for i in 0..256usize {
+        let dev = arena
+            .lease_device_bytes(churn_sizes[i & 63])
+            .expect("steady 64-size dev lease");
         let pin = arena.lease_pinned_bytes(3000).expect("steady pin lease");
         let pool_std = pinned_pool.lease_bytes(3000).expect("steady pool lease");
         std::hint::black_box((dev.device_addr(), pin.as_ptr(), pool_std.as_ptr()));
@@ -182,6 +214,29 @@ extern "C" __global__ void hip_zero_alloc_bump(
             std::hint::black_box((pool_map.as_ptr(), pool_map.device_addr()));
         }
     }
+
+    // 1b. Steady-state decoupled HipTripleBufferedPipeline hot loop (zero Rust heap allocations).
+    let tel = triple_pipe
+        .run_batches(
+            8,
+            |b, pin_in| {
+                pin_in.as_mut_slice::<f32>(n)[0] = b as f32;
+                Ok(pipe_bytes)
+            },
+            |_, comp, _dev_in, dev_out| {
+                triple_args.clear();
+                triple_args.push_buffer(dev_out).push_pod(&n_u32);
+                // SAFETY: `dev_out` belongs to `triple_pipe` and lives through sync.
+                unsafe { comp.launch(&pipe, grid, block, 0, &triple_args)? };
+                Ok(pipe_bytes)
+            },
+            |_, pin_out, _| {
+                std::hint::black_box(pin_out.as_slice::<f32>(n)[0]);
+                Ok(())
+            },
+        )
+        .expect("steady triple pipe");
+    assert_eq!(tel.batches, 8);
 
     // 2. Steady-state mapped zero-copy PinnedHostBuffer kernel launch + direct host read hot loop.
     if let Some(ref mapped) = mapped_status {

@@ -85,6 +85,11 @@ impl DesktopGpuYieldState {
     }
 }
 
+const DESKTOP_PROBE_NONE: u8 = 0;
+const DESKTOP_PROBE_DEFAULT_OS: u8 = 1;
+const DESKTOP_PROBE_CUSTOM: u8 = 2;
+
+static DESKTOP_GPU_YIELD_PROBE_KIND: AtomicU8 = AtomicU8::new(DESKTOP_PROBE_NONE);
 static DESKTOP_GPU_YIELD_PROBE: RwLock<Option<fn() -> DesktopGpuYieldState>> = RwLock::new(None);
 
 /// Register an optional OS/host foreground GPU contention probe (for example Windows DXGI/DWM
@@ -94,14 +99,29 @@ pub fn register_desktop_gpu_yield_probe(probe: fn() -> DesktopGpuYieldState) {
         .write()
         .unwrap_or_else(|e| e.into_inner());
     *guard = Some(probe);
+    let kind = if std::ptr::fn_addr_eq(
+        probe,
+        crate::idle::default_os_gpu_yield_probe as fn() -> DesktopGpuYieldState,
+    ) {
+        DESKTOP_PROBE_DEFAULT_OS
+    } else {
+        DESKTOP_PROBE_CUSTOM
+    };
+    DESKTOP_GPU_YIELD_PROBE_KIND.store(kind, Ordering::Release);
 }
 
 #[inline]
 fn probe_desktop_gpu_yield() -> DesktopGpuYieldState {
-    let guard = DESKTOP_GPU_YIELD_PROBE
-        .read()
-        .unwrap_or_else(|e| e.into_inner());
-    guard.map_or(DesktopGpuYieldState::Available, |f| f())
+    match DESKTOP_GPU_YIELD_PROBE_KIND.load(Ordering::Acquire) {
+        DESKTOP_PROBE_NONE => DesktopGpuYieldState::Available,
+        DESKTOP_PROBE_DEFAULT_OS => crate::idle::default_os_gpu_yield_probe(),
+        _ => {
+            let guard = DESKTOP_GPU_YIELD_PROBE
+                .read()
+                .unwrap_or_else(|e| e.into_inner());
+            guard.map_or(DesktopGpuYieldState::Available, |f| f())
+        }
+    }
 }
 
 /// Default sliding TTL for an interactive activity lease (`150 ms`).
@@ -439,6 +459,19 @@ impl HardwareArbiter {
         } else {
             DesktopGpuYieldState::Available
         }
+    }
+
+    /// Enable or disable live desktop GPU yield probing on this arbiter.
+    #[inline]
+    pub fn set_desktop_gpu_yield_probe_enabled(&self, enabled: bool) {
+        self.desktop_gpu_yield_probe_enabled
+            .store(enabled, Ordering::Release);
+    }
+
+    /// Return `true` if live desktop GPU yield probing is enabled on this arbiter.
+    #[inline]
+    pub fn desktop_gpu_yield_probe_enabled(&self) -> bool {
+        self.desktop_gpu_yield_probe_enabled.load(Ordering::Acquire)
     }
 
     /// Register the built-in OS interactive-idle and discrete-GPU utilization probe

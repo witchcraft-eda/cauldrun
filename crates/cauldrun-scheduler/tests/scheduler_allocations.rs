@@ -3,6 +3,7 @@
 use cauldrun_scheduler::{
     HardwareArbiter, HardwareTopology, JobPriority, LANE_ALIGN, LocalityPolicy, PerfLevel,
     PerfTierKind, SchedulerPolicy, Sme2Governor, StackReq, WorkScheduler,
+    default_os_gpu_yield_probe,
 };
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst};
@@ -77,7 +78,10 @@ fn work_scheduler_steady_state_par_for_each_is_zero_allocation() {
     let _warm_p = gov.try_acquire().unwrap();
     drop(_warm_p);
     let arb = HardwareArbiter::global();
+    HardwareArbiter::install_os_gpu_yield_probe();
     let _ = arb.is_interactive_lease_active();
+    let _ = arb.desktop_gpu_yield_state();
+    let _ = default_os_gpu_yield_probe();
     let global_gov = Sme2Governor::global();
     let _warm_gp = global_gov
         .try_acquire_for(JobPriority::Interactive)
@@ -140,6 +144,8 @@ fn work_scheduler_steady_state_par_for_each_is_zero_allocation() {
         let _ = arb.is_interactive_lease_active();
         let _ = arb.mode();
         let _ = arb.reserved_super_lanes();
+        let _ = arb.desktop_gpu_yield_state();
+        let _ = default_os_gpu_yield_probe();
     }
     TRACK.store(false, SeqCst);
 

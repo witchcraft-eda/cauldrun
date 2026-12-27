@@ -82,6 +82,7 @@ mod imp {
     /// Dedicated non-blocking HIP stream paired with timing start/end events for overlapped
     /// pinned-host DMA transfers, GPU compute kernels, and concurrent Zen 5 CPU polish.
     pub struct HipFlight {
+        syms: Arc<HipSymbols>,
         stream: RawStream,
         start_event: RawEvent,
         end_event: RawEvent,
@@ -99,6 +100,7 @@ mod imp {
             let start_event = RawEvent::create(syms, info.device_id, true)?;
             let end_event = RawEvent::create(syms, info.device_id, true)?;
             Ok(Self {
+                syms: Arc::clone(syms),
                 stream,
                 start_event,
                 end_event,
@@ -106,6 +108,10 @@ mod imp {
                 max_threads_dim: info.max_threads_dim,
                 max_grid_size: info.max_grid_size,
             })
+        }
+
+        pub(crate) fn create_event(&self, timing_enabled: bool) -> Result<HipEvent, HipError> {
+            HipEvent::create(&self.syms, self.stream.device_id(), timing_enabled)
         }
 
         /// Device ordinal this flight executes on.
@@ -596,6 +602,10 @@ mod imp {
     pub struct HipFlight;
 
     impl HipFlight {
+        pub(crate) fn create_event(&self, _timing_enabled: bool) -> Result<HipEvent, HipError> {
+            Err(HipError::Unavailable)
+        }
+
         /// Device ordinal (`-1` on stub targets).
         #[inline]
         pub fn device_id(&self) -> i32 {
@@ -863,6 +873,7 @@ struct InFlightBatch {
     batch_idx: usize,
     in_bytes: usize,
     out_bytes: usize,
+    h2d_timing_recorded: bool,
 }
 
 struct PipelineSlot {
@@ -872,6 +883,9 @@ struct PipelineSlot {
     dev_out: HipBuffer,
     h2d_start: Option<HipEvent>,
     h2d_done: HipEvent,
+    /// Ping-pong spare event so re-recording H2D completion for batch `b + SLOTS` never
+    /// mutates the event handle still referenced by batch `b`'s compute stream wait.
+    h2d_done_spare: HipEvent,
     compute_start: Option<HipEvent>,
     compute_done: HipEvent,
     d2h_start: Option<HipEvent>,
@@ -884,7 +898,13 @@ struct PipelineSlot {
 /// Overlaps PCIe Host-to-Device DMA uploads, GPU kernel execution, PCIe Device-to-Host DMA
 /// downloads, and host CPU preparation/post-processing across `3` pre-allocated pinned-host and
 /// VRAM staging slots synchronized strictly through hardware cross-stream [`HipEvent`] barriers
-/// (`hipEventRecord` + `hipStreamWaitEvent`) with optional `hipEventElapsedTime` telemetry.
+/// (`hipEventRecord` + `hipStreamWaitEvent`).
+///
+/// `pinned_in` slot reuse is decoupled from `pinned_out` consumption: host input preparation and
+/// subsequent H2D DMA submission gate only on `h2d_done` (and GPU-side `compute_done` for `dev_in`),
+/// allowing the host to refill `pinned_in` and feed the H2D SDMA engine before the earlier batch's
+/// D2H download finishes. Per-stage `hipEventElapsedTime` timing events are opt-in (default off
+/// on the hot throughput path; enable via [`Self::with_timing_events`] or [`Self::with_timing`]).
 pub struct HipTripleBufferedPipeline {
     slots: [PipelineSlot; Self::SLOTS],
     h2d: HipFlight,
@@ -905,7 +925,11 @@ impl HipTripleBufferedPipeline {
     pub const DEFAULT_SDMA_CHUNK_BYTES: usize = 8 * 1024 * 1024;
 
     /// Allocate a triple-buffered 3-stream pipeline with `input_bytes` input staging capacity and
-    /// `output_bytes` output staging capacity per slot, with `hipEventElapsedTime` telemetry enabled.
+    /// `output_bytes` output staging capacity per slot.
+    ///
+    /// Per-stage GPU timing events (`hipEventRecord` + `hipEventElapsedTime`) are **disabled by
+    /// default** (`hipEventDisableTiming`) for maximum streaming throughput; call
+    /// [`Self::with_timing_events`] (or [`Self::with_timing`]) to opt in to stage GPU timings.
     ///
     /// # Errors
     ///
@@ -917,7 +941,7 @@ impl HipTripleBufferedPipeline {
         input_bytes: usize,
         output_bytes: usize,
     ) -> Result<Self, HipError> {
-        Self::with_timing(ctx, input_bytes, output_bytes, true)
+        Self::with_timing(ctx, input_bytes, output_bytes, false)
     }
 
     /// Allocate a triple-buffered 3-stream pipeline with explicit GPU event timing control.
@@ -968,6 +992,7 @@ impl HipTripleBufferedPipeline {
                     None
                 },
                 h2d_done: ctx.create_event(timing_enabled)?,
+                h2d_done_spare: ctx.create_event(timing_enabled)?,
                 compute_start: if timing_enabled {
                     Some(ctx.create_event(true)?)
                 } else {
@@ -998,7 +1023,10 @@ impl HipTripleBufferedPipeline {
     }
 
     /// Allocate a triple-buffered 3-stream pipeline sized for `in_len` elements of `In` and
-    /// `out_len` elements of `Out` per staging slot, with GPU stage timing enabled.
+    /// `out_len` elements of `Out` per staging slot, with GPU stage timing disabled by default.
+    ///
+    /// Call [`Self::with_timing_events`] or [`Self::for_elements_with_timing`] to enable per-stage
+    /// `hipEventElapsedTime` telemetry.
     ///
     /// # Errors
     ///
@@ -1009,7 +1037,7 @@ impl HipTripleBufferedPipeline {
         in_len: usize,
         out_len: usize,
     ) -> Result<Self, HipError> {
-        Self::for_elements_with_timing::<In, Out>(ctx, in_len, out_len, true)
+        Self::for_elements_with_timing::<In, Out>(ctx, in_len, out_len, false)
     }
 
     /// Allocate a triple-buffered 3-stream pipeline sized for `in_len` elements of `In` and
@@ -1042,6 +1070,72 @@ impl HipTripleBufferedPipeline {
     #[inline]
     pub const fn timing_enabled(&self) -> bool {
         self.timing_enabled
+    }
+
+    /// Opt in (or out) of per-stage GPU timing events (`hipEventRecord` + `hipEventElapsedTime`).
+    ///
+    /// When `enabled == false`, all internal cross-stream barrier events use
+    /// `hipEventDisableTiming` and stage timing queries are skipped on the hot path.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`HipError::ExecutionFailed`] or [`HipError::Unavailable`] if recreating HIP events
+    /// fails.
+    pub fn with_timing_events(mut self, enabled: bool) -> Result<Self, HipError> {
+        self.set_timing_events(enabled)?;
+        Ok(self)
+    }
+
+    /// Enable or disable per-stage GPU timing events in place.
+    ///
+    /// Switching between timed and untimed modes recreates the pipeline's internal [`HipEvent`]
+    /// handles atomically so `hipEventDisableTiming` is active whenever `enabled == false`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`HipError::ExecutionFailed`] or [`HipError::Unavailable`] if recreating HIP events
+    /// fails.
+    pub fn set_timing_events(&mut self, enabled: bool) -> Result<(), HipError> {
+        if self.timing_enabled == enabled {
+            return Ok(());
+        }
+        let mut rebuilt = Vec::with_capacity(Self::SLOTS);
+        for _ in 0..Self::SLOTS {
+            rebuilt.push((
+                if enabled {
+                    Some(self.h2d.create_event(true)?)
+                } else {
+                    None
+                },
+                self.h2d.create_event(enabled)?,
+                self.h2d.create_event(enabled)?,
+                if enabled {
+                    Some(self.compute.create_event(true)?)
+                } else {
+                    None
+                },
+                self.compute.create_event(enabled)?,
+                if enabled {
+                    Some(self.d2h.create_event(true)?)
+                } else {
+                    None
+                },
+                self.d2h.create_event(enabled)?,
+            ));
+        }
+        for (slot, (h2d_s, h2d_d, h2d_sp, comp_s, comp_d, d2h_s, d2h_d)) in
+            self.slots.iter_mut().zip(rebuilt)
+        {
+            slot.h2d_start = h2d_s;
+            slot.h2d_done = h2d_d;
+            slot.h2d_done_spare = h2d_sp;
+            slot.compute_start = comp_s;
+            slot.compute_done = comp_d;
+            slot.d2h_start = d2h_s;
+            slot.d2h_done = d2h_d;
+        }
+        self.timing_enabled = enabled;
+        Ok(())
     }
 
     /// Configured SDMA transfer chunk size in bytes (`0` disables chunking and submits monolithic
@@ -1188,8 +1282,24 @@ impl HipTripleBufferedPipeline {
         res
     }
 
+    fn harvest_h2d_timing(slot: &mut PipelineSlot, telemetry: &mut HipPipelineTelemetry) {
+        if let Some(ref mut meta) = slot.in_flight
+            && !meta.h2d_timing_recorded
+        {
+            if let Some(ref start) = slot.h2d_start
+                && let Ok(ms) = slot.h2d_done.elapsed_ms_since(start)
+                && ms.is_finite()
+                && ms >= 0.0
+            {
+                telemetry.total_h2d_ms += f64::from(ms);
+            }
+            meta.h2d_timing_recorded = true;
+        }
+    }
+
     fn drain_slot<FOut>(
         slot: &mut PipelineSlot,
+        timing_enabled: bool,
         telemetry: &mut HipPipelineTelemetry,
         consume_output: &mut FOut,
     ) -> Result<(), HipError>
@@ -1201,26 +1311,29 @@ impl HipTripleBufferedPipeline {
         };
         slot.d2h_done.synchronize()?;
 
-        if let Some(ref start) = slot.h2d_start
-            && let Ok(ms) = slot.h2d_done.elapsed_ms_since(start)
-            && ms.is_finite()
-            && ms >= 0.0
-        {
-            telemetry.total_h2d_ms += f64::from(ms);
-        }
-        if let Some(ref start) = slot.compute_start
-            && let Ok(ms) = slot.compute_done.elapsed_ms_since(start)
-            && ms.is_finite()
-            && ms >= 0.0
-        {
-            telemetry.total_compute_ms += f64::from(ms);
-        }
-        if let Some(ref start) = slot.d2h_start
-            && let Ok(ms) = slot.d2h_done.elapsed_ms_since(start)
-            && ms.is_finite()
-            && ms >= 0.0
-        {
-            telemetry.total_d2h_ms += f64::from(ms);
+        if timing_enabled {
+            if !meta.h2d_timing_recorded
+                && let Some(ref start) = slot.h2d_start
+                && let Ok(ms) = slot.h2d_done.elapsed_ms_since(start)
+                && ms.is_finite()
+                && ms >= 0.0
+            {
+                telemetry.total_h2d_ms += f64::from(ms);
+            }
+            if let Some(ref start) = slot.compute_start
+                && let Ok(ms) = slot.compute_done.elapsed_ms_since(start)
+                && ms.is_finite()
+                && ms >= 0.0
+            {
+                telemetry.total_compute_ms += f64::from(ms);
+            }
+            if let Some(ref start) = slot.d2h_start
+                && let Ok(ms) = slot.d2h_done.elapsed_ms_since(start)
+                && ms.is_finite()
+                && ms >= 0.0
+            {
+                telemetry.total_d2h_ms += f64::from(ms);
+            }
         }
         telemetry.batches += 1;
         telemetry.total_h2d_bytes = telemetry
@@ -1247,14 +1360,22 @@ impl HipTripleBufferedPipeline {
     {
         let mut telemetry = HipPipelineTelemetry::default();
         let wall_t0 = Instant::now();
+        let timing_enabled = self.timing_enabled;
+        let chunk_sz = self.sdma_chunk_bytes;
 
         for batch_idx in 0..batch_count {
             let slot_idx = batch_idx % Self::SLOTS;
             let slot = &mut self.slots[slot_idx];
+            let had_in_flight = slot.in_flight.is_some();
 
-            // Wait for and consume the previous batch in this ring slot before reusing its buffers.
-            if slot.in_flight.is_some() {
-                Self::drain_slot(slot, &mut telemetry, &mut consume_output)?;
+            // Decoupled `pinned_in` reuse: synchronize ONLY `h2d_done` so the host can begin
+            // refilling `pinned_in` as soon as the prior batch's H2D finishes rather than waiting
+            // for `compute` and `d2h_done` to drain first.
+            if had_in_flight {
+                slot.h2d_done.synchronize()?;
+                if timing_enabled {
+                    Self::harvest_h2d_timing(slot, &mut telemetry);
+                }
             }
 
             let in_bytes = fill_input(batch_idx, &mut slot.pinned_in)?;
@@ -1268,16 +1389,22 @@ impl HipTripleBufferedPipeline {
             }
 
             // Stage 1: H2D pinned DMA upload on `h2d` stream (chunked for dual-engine SDMA overlap).
-            if let Some(ref start) = slot.h2d_start {
+            // Gate `slot.dev_in` reuse on GPU-side `compute_done` (zero CPU wait!) so H2D for
+            // `batch_idx` overlaps directly with D2H and `consume_output` of `batch_idx - SLOTS`.
+            if had_in_flight {
+                self.h2d.wait_event(&slot.compute_done)?;
+                std::mem::swap(&mut slot.h2d_done, &mut slot.h2d_done_spare);
+            }
+            if timing_enabled && let Some(ref start) = slot.h2d_start {
                 self.h2d.record_event(start)?;
             }
-            let chunk_sz = self.sdma_chunk_bytes;
             if chunk_sz > 0 && in_bytes > chunk_sz {
                 let mut off = 0usize;
                 while off < in_bytes {
                     let take = (in_bytes - off).min(chunk_sz);
-                    // SAFETY: `slot.pinned_in` and `slot.dev_in` are owned by `self`, remain idle
-                    // until `slot.d2h_done.synchronize()` (or `CleanupGuard`), and offsets are in bounds.
+                    // SAFETY: `slot.pinned_in` is idle after `h2d_done.synchronize()`, `slot.dev_in`
+                    // is gated by GPU-side `compute_done` (and `CleanupGuard` on error/unwind), and
+                    // offsets are bounds-checked above.
                     unsafe {
                         self.h2d.upload_async_offset(
                             &slot.pinned_in,
@@ -1290,8 +1417,9 @@ impl HipTripleBufferedPipeline {
                     off += take;
                 }
             } else {
-                // SAFETY: `slot.pinned_in` and `slot.dev_in` are owned by `self`, remain idle until
-                // `slot.d2h_done.synchronize()` (or `CleanupGuard` on error/unwind), and bounds are verified.
+                // SAFETY: `slot.pinned_in` is idle after `h2d_done.synchronize()`, `slot.dev_in` is
+                // gated by GPU-side `compute_done` (and `CleanupGuard` on error/unwind), and bounds
+                // are verified above.
                 unsafe {
                     self.h2d
                         .upload_async(&slot.pinned_in, &mut slot.dev_in, in_bytes)?;
@@ -1299,9 +1427,16 @@ impl HipTripleBufferedPipeline {
             }
             self.h2d.record_event(&slot.h2d_done)?;
 
+            // Decoupled `pinned_out` consumption: gate strictly on `d2h_done` so the previous
+            // batch's output is observed in FIFO order while the next batch's H2D is already active.
+            if had_in_flight {
+                Self::drain_slot(slot, timing_enabled, &mut telemetry, &mut consume_output)?;
+            }
+
             // Stage 2: GPU compute on `compute` stream waiting strictly on `h2d_done`.
+            // `slot.dev_out` is idle because `drain_slot` synchronized `d2h_done` above.
             self.compute.wait_event(&slot.h2d_done)?;
-            if let Some(ref start) = slot.compute_start {
+            if timing_enabled && let Some(ref start) = slot.compute_start {
                 self.compute.record_event(start)?;
             }
             let out_bytes =
@@ -1318,7 +1453,7 @@ impl HipTripleBufferedPipeline {
 
             // Stage 3: D2H pinned DMA download on `d2h` stream waiting strictly on `compute_done`.
             self.d2h.wait_event(&slot.compute_done)?;
-            if let Some(ref start) = slot.d2h_start {
+            if timing_enabled && let Some(ref start) = slot.d2h_start {
                 self.d2h.record_event(start)?;
             }
             if chunk_sz > 0 && out_bytes > chunk_sz {
@@ -1352,6 +1487,7 @@ impl HipTripleBufferedPipeline {
                 batch_idx,
                 in_bytes,
                 out_bytes,
+                h2d_timing_recorded: false,
             });
         }
 
@@ -1361,6 +1497,7 @@ impl HipTripleBufferedPipeline {
             let slot_idx = tail_batch % Self::SLOTS;
             Self::drain_slot(
                 &mut self.slots[slot_idx],
+                timing_enabled,
                 &mut telemetry,
                 &mut consume_output,
             )?;

@@ -19,7 +19,7 @@ use cauldrun::metal::{
 use cauldrun::{
     HardwareArbiter, HardwareTopology, JobPriority, LANE_ALIGN, LocalityPolicy, MemBuffer,
     MemStack, SchedulerPolicy, ShmArbiter, ShmBulkArena, ShmRing, Sme2Governor, StackReq,
-    WorkScheduler,
+    WorkScheduler, default_os_gpu_yield_probe,
 };
 use std::hint::black_box;
 use std::sync::Arc;
@@ -232,6 +232,47 @@ fn bench_arbiter_preemption(sched: &WorkScheduler) {
     let max = *samples_us.last().unwrap_or(&0.0);
     println!(
         "HardwareArbiter preemption: p50={p50:.1} us | p99={p99:.1} us | max={max:.1} us (budget < 250 us)"
+    );
+}
+
+fn bench_desktop_gpu_yield() {
+    HardwareArbiter::install_os_gpu_yield_probe();
+    let arbiter = HardwareArbiter::global();
+
+    // Warm up once (loads DXGI/PDH symbols and populates any TTL cache).
+    let state = arbiter.desktop_gpu_yield_state();
+    black_box(default_os_gpu_yield_probe());
+
+    // Adapt iteration count so slow uncached OS probes complete quickly while < 5 ns cached reads
+    // accumulate enough samples for sub-nanosecond precision well within the 75 ms TTL window.
+    let probe_t0 = Instant::now();
+    for _ in 0..16 {
+        black_box(arbiter.desktop_gpu_yield_state());
+    }
+    let probe_ns = probe_t0.elapsed().as_secs_f64() * 1e9 / 16.0;
+    let iters: usize = if probe_ns > 1_000.0 {
+        100
+    } else if probe_ns > 500.0 {
+        50_000
+    } else {
+        1_000_000
+    };
+
+    let t_probe = Instant::now();
+    for _ in 0..iters {
+        black_box(default_os_gpu_yield_probe());
+    }
+    let probe_avg_ns = t_probe.elapsed().as_secs_f64() * 1e9 / iters as f64;
+
+    let t_arb = Instant::now();
+    for _ in 0..iters {
+        black_box(arbiter.desktop_gpu_yield_state());
+    }
+    let arb_avg_ns = t_arb.elapsed().as_secs_f64() * 1e9 / iters as f64;
+
+    println!(
+        "Desktop GPU yield probe   : state={} | default_os_probe={probe_avg_ns:.2} ns | arbiter.desktop_gpu_yield_state()={arb_avg_ns:.2} ns ({iters} iters)",
+        state.as_str(),
     );
 }
 
@@ -846,9 +887,11 @@ extern "C" __global__ void bench_hip_stream_kernel(
         let pin1_wall_ms = t_pin1.elapsed().as_secs_f64() * 1e3;
         let pin1_gbps = total_xfer_bytes / (pin1_wall_ms * 1e-3) / 1e9;
 
-        // Upgraded: 3-stream triple-buffered pinned-host pipeline (with telemetry & untimed).
-        let mut pipe3 =
-            HipTripleBufferedPipeline::for_elements::<f32, f32>(ctx, elems, elems).unwrap();
+        // Upgraded: 3-stream triple-buffered pinned-host pipeline (opt-in timed & default untimed).
+        let mut pipe3 = HipTripleBufferedPipeline::for_elements::<f32, f32>(ctx, elems, elems)
+            .unwrap()
+            .with_timing_events(true)
+            .unwrap();
         let _ = pipe3
             .run_batches(
                 3,
@@ -906,10 +949,9 @@ extern "C" __global__ void bench_hip_stream_kernel(
             "triple-buffered pipeline output must match single-stream baseline"
         );
 
-        let mut pipe3_fast = HipTripleBufferedPipeline::for_elements_with_timing::<f32, f32>(
-            ctx, elems, elems, false,
-        )
-        .unwrap();
+        let mut pipe3_fast =
+            HipTripleBufferedPipeline::for_elements::<f32, f32>(ctx, elems, elems).unwrap();
+        assert!(!pipe3_fast.timing_enabled());
         let _ = pipe3_fast
             .run_batches(
                 3,
@@ -971,9 +1013,47 @@ extern "C" __global__ void bench_hip_stream_kernel(
             sync_wall_ms / tel_fast.wall_ms.max(1e-6),
             pin1_wall_ms / tel_fast.wall_ms.max(1e-6),
         );
+
+        // Realistic host-active streaming: `fill_input` copies 16 MiB host payload into `pinned_in`
+        // and `consume_output` reads/reduces 16 MiB from `pinned_out`, exercising decoupled
+        // `pinned_in` (`h2d_done`) vs `pinned_out` (`d2h_done`) overlap.
+        let mut host_sink = 0.0f32;
+        let tel_host = pipe3_fast
+            .run_batches(
+                BATCHES,
+                |_, pin_in| {
+                    pin_in.as_mut_slice::<f32>(elems).copy_from_slice(&src_host);
+                    Ok(bytes)
+                },
+                |_, comp, dev_in, dev_out| {
+                    let mut args = HipKernelArgs::with_capacity(3);
+                    args.push_buffer(dev_in)
+                        .push_buffer(dev_out)
+                        .push_pod(&n_u32);
+                    // SAFETY: Buffers owned by `pipe3_fast` stay alive through sync.
+                    unsafe { comp.launch(stream_pipe, grid, block, 0, &args)? };
+                    Ok(bytes)
+                },
+                |_, pin_out, _| {
+                    let s = pin_out.as_slice::<f32>(elems);
+                    let mut acc = 0.0f32;
+                    for chunk in s.as_chunks::<1024>().0 {
+                        acc += chunk[0];
+                    }
+                    host_sink += acc;
+                    Ok(())
+                },
+            )
+            .unwrap();
+        black_box(host_sink);
+        println!(
+            "HIP host-fill ({BATCHES}x16 MiB): 3-stream host-copy+reduce={:.2} ms ({:.2} GB/s)",
+            tel_host.wall_ms,
+            tel_host.effective_bandwidth_gbps(),
+        );
     }
 
-    // 3. HipArena steady-state slab lease vs raw hipMalloc/hipFree stall latency.
+    // 3. HipArena steady-state slab lease vs raw hipMalloc/hipFree stall latency (1-size + 64-size churn).
     {
         const RAW_ITERS: usize = 200;
         const ARENA_ITERS: usize = 50_000;
@@ -1005,9 +1085,30 @@ extern "C" __global__ void bench_hip_stream_kernel(
         assert_eq!(st.device_allocations, 1);
         assert_eq!(st.device_reuses, ARENA_ITERS);
 
+        // 64-size multi-class churn: hold 64 distinct sizes concurrently so the pool caches 64 idle
+        // buffers across size classes, then churn steady-state lease/drop across all 64 sizes.
+        let churn_arena = HipArena::new(ctx);
+        let churn_sizes: [usize; 64] = std::array::from_fn(|i| (i + 1) * 4096);
+        churn_arena.prewarm_device_bytes(&churn_sizes).unwrap();
+        let warm_churn = churn_arena.stats();
+
+        let t_churn = Instant::now();
+        for i in 0..ARENA_ITERS {
+            let lease = churn_arena.lease_device_bytes(churn_sizes[i & 63]).unwrap();
+            black_box(lease.device_addr());
+        }
+        let churn_ns = t_churn.elapsed().as_secs_f64() * 1e9 / ARENA_ITERS as f64;
+        let after_churn = churn_arena.stats();
+        assert_eq!(
+            after_churn.device_allocations,
+            warm_churn.device_allocations
+        );
+        assert_eq!(after_churn.device_reuses, ARENA_ITERS);
+
         println!(
-            "HIP 64 KiB alloc/free     : raw hipMalloc/hipFree={raw_us:.1} us | HipArena steady-state={arena_ns:.1} ns ({:.0}x faster, 0 stalls)",
+            "HIP 64 KiB alloc/free     : raw hipMalloc/hipFree={raw_us:.1} us | HipArena 1-size={arena_ns:.1} ns ({:.0}x faster, 0 stalls) | 64-size churn={churn_ns:.1} ns ({} pooled)",
             (raw_us * 1000.0) / arena_ns.max(1.0),
+            after_churn.pooled_device_buffers,
         );
     }
 
@@ -1491,6 +1592,7 @@ fn main() {
     bench_fission(sched);
     bench_sme2_governor();
     bench_arbiter_preemption(sched);
+    bench_desktop_gpu_yield();
     bench_numa_locality();
     bench_shm_and_arbiter();
     bench_metal();

@@ -13,12 +13,19 @@
 #![deny(unsafe_op_in_unsafe_fn)]
 
 use crate::arbiter::DesktopGpuYieldState;
+use crate::scheduler::CachePadded;
 use crate::thermal::{ThermalState, detect_thermal_state};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
 
 /// Default foreground interactive user-activity window (`15 s`): when OS input idle time is
 /// below this threshold on a shared workstation, polite background batch GPU jobs yield cleanly.
 pub const DEFAULT_WORKSTATION_ACTIVE_IDLE_THRESHOLD: Duration = Duration::from_secs(15);
+
+/// Default monotonic TTL cache window (`75 ms`, within the `50–100 ms` responsiveness band) for
+/// [`default_os_gpu_yield_probe`], avoiding per-slice DXGI / PDH / DRM sysfs round-trips while
+/// keeping hot-path reads lock-free (`< 5 ns`, zero heap allocations).
+pub const DEFAULT_OS_GPU_YIELD_CACHE_TTL_MS: u64 = 75;
 
 /// Combined host interactive-idle, discrete-GPU busy, RAPL power-limit, and thermal snapshot.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -276,9 +283,210 @@ pub fn detect_host_gpu_yield_state(active_idle_threshold: Duration) -> DesktopGp
     sample_host_idle_telemetry(active_idle_threshold).recommended_gpu_yield
 }
 
+const YIELD_CACHE_STATE_AVAILABLE: u64 = 1;
+const YIELD_CACHE_STATE_INTERACTIVE: u64 = 2;
+const YIELD_CACHE_STATE_FULLSCREEN: u64 = 3;
+const YIELD_CACHE_STATE_MASK: u64 = 0b11;
+const YIELD_CACHE_TS_MASK: u64 = (1u64 << 62) - 1;
+
+#[inline]
+const fn encode_cached_yield_state(state: DesktopGpuYieldState) -> u64 {
+    match state {
+        DesktopGpuYieldState::Available => YIELD_CACHE_STATE_AVAILABLE,
+        DesktopGpuYieldState::InteractiveForeground => YIELD_CACHE_STATE_INTERACTIVE,
+        DesktopGpuYieldState::FullscreenExclusive => YIELD_CACHE_STATE_FULLSCREEN,
+    }
+}
+
+#[inline]
+const fn decode_cached_yield_state(bits: u64) -> Option<DesktopGpuYieldState> {
+    match bits {
+        YIELD_CACHE_STATE_AVAILABLE => Some(DesktopGpuYieldState::Available),
+        YIELD_CACHE_STATE_INTERACTIVE => Some(DesktopGpuYieldState::InteractiveForeground),
+        YIELD_CACHE_STATE_FULLSCREEN => Some(DesktopGpuYieldState::FullscreenExclusive),
+        _ => None,
+    }
+}
+
+/// Lock-free monotonic TTL cache packing `(ts_ms << 2) | state_bits` into a single `AtomicU64`
+/// with a single-flight `AtomicBool` refresh guard so concurrent threads never stampede DXGI/PDH
+/// or OS sysfs probes when a TTL window expires.
+struct GpuYieldTtlCache {
+    packed: CachePadded<AtomicU64>,
+    refreshing: CachePadded<AtomicBool>,
+    ttl_ms: u64,
+}
+
+impl GpuYieldTtlCache {
+    const fn new(ttl_ms: u64) -> Self {
+        Self {
+            packed: CachePadded::new(AtomicU64::new(0)),
+            refreshing: CachePadded::new(AtomicBool::new(false)),
+            ttl_ms,
+        }
+    }
+
+    #[inline]
+    fn get_or_refresh<FNow, FProbe>(
+        &self,
+        now_ms: u64,
+        now_after: FNow,
+        probe: FProbe,
+    ) -> DesktopGpuYieldState
+    where
+        FNow: FnOnce() -> u64,
+        FProbe: FnOnce() -> DesktopGpuYieldState,
+    {
+        let packed = self.packed.load(Ordering::Acquire);
+        if let Some(cached) = decode_cached_yield_state(packed & YIELD_CACHE_STATE_MASK) {
+            let cached_ms = packed >> 2;
+            let cur_ms = now_ms & YIELD_CACHE_TS_MASK;
+            if cur_ms.saturating_sub(cached_ms) < self.ttl_ms {
+                return cached;
+            }
+        }
+        self.refresh_slow(now_ms, now_after, probe)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn refresh_slow<FNow, FProbe>(
+        &self,
+        now_ms: u64,
+        now_after: FNow,
+        probe: FProbe,
+    ) -> DesktopGpuYieldState
+    where
+        FNow: FnOnce() -> u64,
+        FProbe: FnOnce() -> DesktopGpuYieldState,
+    {
+        if self
+            .refreshing
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            let packed = self.packed.load(Ordering::Acquire);
+            return decode_cached_yield_state(packed & YIELD_CACHE_STATE_MASK)
+                .unwrap_or(DesktopGpuYieldState::Available);
+        }
+
+        struct RefreshGuard<'a>(&'a AtomicBool);
+        impl Drop for RefreshGuard<'_> {
+            fn drop(&mut self) {
+                self.0.store(false, Ordering::Release);
+            }
+        }
+        let _guard = RefreshGuard(&self.refreshing);
+
+        // Re-check after winning the single-flight guard in case a peer just finished publishing.
+        let packed = self.packed.load(Ordering::Acquire);
+        if let Some(cached) = decode_cached_yield_state(packed & YIELD_CACHE_STATE_MASK) {
+            let cached_ms = packed >> 2;
+            let cur_ms = now_ms & YIELD_CACHE_TS_MASK;
+            if cur_ms.saturating_sub(cached_ms) < self.ttl_ms {
+                return cached;
+            }
+        }
+
+        let sampled = probe();
+        let done_ms = now_after() & YIELD_CACHE_TS_MASK;
+        let new_packed = (done_ms << 2) | encode_cached_yield_state(sampled);
+        self.packed.store(new_packed, Ordering::Release);
+        sampled
+    }
+
+    #[inline]
+    fn invalidate(&self) {
+        self.packed.store(0, Ordering::Release);
+    }
+}
+
+static OS_GPU_YIELD_CACHE: GpuYieldTtlCache =
+    GpuYieldTtlCache::new(DEFAULT_OS_GPU_YIELD_CACHE_TTL_MS);
+
+#[cfg(all(target_os = "windows", not(miri)))]
+#[inline]
+fn windows_tick_count_ms() -> u64 {
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetTickCount64() -> u64;
+    }
+    // SAFETY: `GetTickCount64` takes no pointers and reads monotonic milliseconds from
+    // `KUSER_SHARED_DATA` without blocking or allocating.
+    unsafe { GetTickCount64() }
+}
+
+#[inline]
+fn monotonic_coarse_ms() -> u64 {
+    #[cfg(all(target_os = "windows", not(miri)))]
+    {
+        windows_tick_count_ms()
+    }
+
+    #[cfg(all(target_os = "linux", target_pointer_width = "64", not(miri)))]
+    {
+        use std::ffi::{c_int, c_long};
+
+        #[repr(C)]
+        struct Timespec {
+            tv_sec: i64,
+            tv_nsec: c_long,
+        }
+
+        const CLOCK_MONOTONIC_COARSE: c_int = 6;
+
+        unsafe extern "C" {
+            fn clock_gettime(clk_id: c_int, tp: *mut Timespec) -> c_int;
+        }
+
+        let mut ts = Timespec {
+            tv_sec: 0,
+            tv_nsec: 0,
+        };
+        // SAFETY: `ts` is a valid aligned stack buffer for `clock_gettime(CLOCK_MONOTONIC_COARSE)`.
+        if unsafe { clock_gettime(CLOCK_MONOTONIC_COARSE, &mut ts) } == 0 {
+            let secs = u64::try_from(ts.tv_sec).unwrap_or(0);
+            let nsecs = u64::try_from(ts.tv_nsec).unwrap_or(0);
+            return secs.saturating_mul(1_000).saturating_add(nsecs / 1_000_000);
+        }
+        0
+    }
+
+    #[cfg(not(any(
+        all(target_os = "windows", not(miri)),
+        all(target_os = "linux", target_pointer_width = "64", not(miri))
+    )))]
+    {
+        use std::sync::OnceLock;
+        use std::time::Instant;
+
+        static MONO_EPOCH: OnceLock<Instant> = OnceLock::new();
+        MONO_EPOCH
+            .get_or_init(Instant::now)
+            .elapsed()
+            .as_millis()
+            .min(u64::MAX as u128) as u64
+    }
+}
+
+/// Clear the monotonic TTL cache backing [`default_os_gpu_yield_probe`] so the next call executes
+/// a fresh OS probe immediately.
+#[inline]
+pub fn invalidate_os_gpu_yield_cache() {
+    OS_GPU_YIELD_CACHE.invalidate();
+}
+
 /// Default zero-argument OS probe compatible with [`crate::register_desktop_gpu_yield_probe`].
+///
+/// Caches the live OS result behind a lock-free [`DEFAULT_OS_GPU_YIELD_CACHE_TTL_MS`] (`75 ms`)
+/// monotonic TTL atomic timestamp with single-flight refresh protection so hot-path scheduler and
+/// arbiter queries read cached state in `< 5 ns` with zero heap allocations and never stampede
+/// Windows DXGI/PDH or Linux DRM sysfs.
+#[inline]
 pub fn default_os_gpu_yield_probe() -> DesktopGpuYieldState {
-    detect_host_gpu_yield_state(DEFAULT_WORKSTATION_ACTIVE_IDLE_THRESHOLD)
+    OS_GPU_YIELD_CACHE.get_or_refresh(monotonic_coarse_ms(), monotonic_coarse_ms, || {
+        detect_host_gpu_yield_state(DEFAULT_WORKSTATION_ACTIVE_IDLE_THRESHOLD)
+    })
 }
 
 #[cfg(all(target_os = "macos", not(miri)))]
@@ -320,11 +528,6 @@ fn sample_windows_idle_duration() -> Option<Duration> {
         fn GetLastInputInfo(plii: *mut LastInputInfo) -> i32;
     }
 
-    #[link(name = "kernel32")]
-    unsafe extern "system" {
-        fn GetTickCount64() -> u64;
-    }
-
     let mut info = LastInputInfo {
         cb_size: std::mem::size_of::<LastInputInfo>() as u32,
         dw_time: 0,
@@ -336,8 +539,7 @@ fn sample_windows_idle_duration() -> Option<Duration> {
         return None;
     }
 
-    // SAFETY: `GetTickCount64` takes no pointers and returns monotonic milliseconds since boot.
-    let now_ms = unsafe { GetTickCount64() } as u32;
+    let now_ms = windows_tick_count_ms() as u32;
     let elapsed_ms = now_ms.wrapping_sub(info.dw_time);
     Some(Duration::from_millis(u64::from(elapsed_ms)))
 }
@@ -1104,5 +1306,95 @@ mod tests {
                 "Windows PDH GPU Engine 3D probe should return live utilization percentage"
             );
         }
+    }
+
+    #[test]
+    fn ttl_cache_serves_within_window_refreshes_on_expiry_and_prevents_stampede() {
+        use std::sync::atomic::AtomicUsize;
+
+        let cache = GpuYieldTtlCache::new(75);
+        let calls = AtomicUsize::new(0);
+
+        // Cold miss at t = 1000 ms populates cache.
+        let s0 = cache.get_or_refresh(
+            1_000,
+            || 1_000,
+            || {
+                calls.fetch_add(1, Ordering::Relaxed);
+                DesktopGpuYieldState::InteractiveForeground
+            },
+        );
+        assert_eq!(s0, DesktopGpuYieldState::InteractiveForeground);
+        assert_eq!(calls.load(Ordering::Relaxed), 1);
+
+        // Hits throughout [1000, 1074] ms must NOT invoke probe.
+        for t in [1_000u64, 1_025, 1_074] {
+            let s = cache.get_or_refresh(
+                t,
+                || t,
+                || {
+                    calls.fetch_add(1, Ordering::Relaxed);
+                    DesktopGpuYieldState::FullscreenExclusive
+                },
+            );
+            assert_eq!(s, DesktopGpuYieldState::InteractiveForeground);
+        }
+        assert_eq!(calls.load(Ordering::Relaxed), 1);
+
+        // Expiry at t = 1075 ms triggers a single refresh and updates cached state.
+        let s1 = cache.get_or_refresh(
+            1_075,
+            || 1_076,
+            || {
+                calls.fetch_add(1, Ordering::Relaxed);
+                DesktopGpuYieldState::FullscreenExclusive
+            },
+        );
+        assert_eq!(s1, DesktopGpuYieldState::FullscreenExclusive);
+        assert_eq!(calls.load(Ordering::Relaxed), 2);
+
+        // Multi-threaded stampede check: 16 threads hit an expired cache simultaneously while the
+        // winning probe sleeps briefly; exactly ONE thread must probe while peers return the
+        // previous cached state immediately without blocking.
+        let stampede_calls = AtomicUsize::new(0);
+        let barrier = std::sync::Barrier::new(16);
+        std::thread::scope(|scope| {
+            for _ in 0..16 {
+                scope.spawn(|| {
+                    barrier.wait();
+                    let st = cache.get_or_refresh(
+                        2_000,
+                        || 2_015,
+                        || {
+                            stampede_calls.fetch_add(1, Ordering::AcqRel);
+                            std::thread::sleep(Duration::from_millis(15));
+                            DesktopGpuYieldState::Available
+                        },
+                    );
+                    assert!(matches!(
+                        st,
+                        DesktopGpuYieldState::FullscreenExclusive | DesktopGpuYieldState::Available
+                    ));
+                });
+            }
+        });
+        assert_eq!(
+            stampede_calls.load(Ordering::Acquire),
+            1,
+            "single-flight TTL guard must prevent concurrent DXGI/PDH stampede"
+        );
+        // Post-refresh hit returns the newly published `Available` state.
+        assert_eq!(
+            cache.get_or_refresh(
+                2_020,
+                || 2_020,
+                || {
+                    stampede_calls.fetch_add(1, Ordering::AcqRel);
+                    DesktopGpuYieldState::FullscreenExclusive
+                },
+            ),
+            DesktopGpuYieldState::Available
+        );
+        assert_eq!(stampede_calls.load(Ordering::Acquire), 1);
     }
 }

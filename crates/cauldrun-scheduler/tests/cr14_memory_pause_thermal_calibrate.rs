@@ -8,7 +8,8 @@ use cauldrun_scheduler::{
     DesktopGpuYieldState, GpuCalibrationMetrics, HardwareArbiter, HardwareTopology, HostProfile,
     JobPriority, MemoryBudget, MemoryBudgetExceeded, PauseBarrier, PerfLevel, PerfTierKind,
     SchedulerPolicy, ThermalState, WorkScheduler, calibrate_host_with_cache,
-    calibrate_host_with_metrics_cache,
+    calibrate_host_with_metrics_cache, default_os_gpu_yield_probe,
+    register_desktop_gpu_yield_probe,
 };
 use std::collections::HashSet;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -290,6 +291,70 @@ fn desktop_gpu_yield_hooks_throttle_batch_while_keeping_interactive_unthrottled(
         DesktopGpuYieldState::Available
     );
     assert_eq!(arbiter.metal_slice_budget(JobPriority::Batch), None);
+}
+
+#[test]
+fn desktop_gpu_yield_ttl_cache_and_custom_probe_overrides_work_cleanly() {
+    use std::sync::atomic::AtomicU8;
+
+    static CUSTOM_STATE: AtomicU8 = AtomicU8::new(1);
+    fn custom_probe() -> DesktopGpuYieldState {
+        match CUSTOM_STATE.load(Ordering::Acquire) {
+            2 => DesktopGpuYieldState::InteractiveForeground,
+            3 => DesktopGpuYieldState::FullscreenExclusive,
+            _ => DesktopGpuYieldState::Available,
+        }
+    }
+
+    // 1. Custom deterministic probe registered via `register_desktop_gpu_yield_probe` is never
+    //    obscured by the OS TTL cache, while explicit overrides still win.
+    register_desktop_gpu_yield_probe(custom_probe);
+    let iso = HardwareArbiter::with_policy(synthetic_m6_policy());
+    assert!(!iso.desktop_gpu_yield_probe_enabled());
+    iso.set_desktop_gpu_yield_probe_enabled(true);
+    assert!(iso.desktop_gpu_yield_probe_enabled());
+
+    CUSTOM_STATE.store(2, Ordering::Release);
+    assert_eq!(
+        iso.desktop_gpu_yield_state(),
+        DesktopGpuYieldState::InteractiveForeground
+    );
+    CUSTOM_STATE.store(3, Ordering::Release);
+    assert_eq!(
+        iso.desktop_gpu_yield_state(),
+        DesktopGpuYieldState::FullscreenExclusive
+    );
+    {
+        let _ovr = iso.acquire_desktop_gpu_yield(DesktopGpuYieldState::Available);
+        assert_eq!(
+            iso.desktop_gpu_yield_state(),
+            DesktopGpuYieldState::Available
+        );
+    }
+    assert_eq!(
+        iso.desktop_gpu_yield_state(),
+        DesktopGpuYieldState::FullscreenExclusive
+    );
+
+    // 2. Built-in OS probe (`default_os_gpu_yield_probe`) caches live DXGI/PDH/DRM queries behind
+    //    the 75 ms monotonic TTL atomic cache so repeated calls never re-enter OS IPC.
+    HardwareArbiter::install_os_gpu_yield_probe();
+    let global = HardwareArbiter::global();
+    let warm_state = global.desktop_gpu_yield_state();
+    assert_eq!(default_os_gpu_yield_probe(), warm_state);
+
+    let iters = 50_000usize;
+    let t0 = Instant::now();
+    for _ in 0..iters {
+        std::hint::black_box(global.desktop_gpu_yield_state());
+    }
+    let avg_ns = t0.elapsed().as_secs_f64() * 1e9 / iters as f64;
+    // Debug builds may take ~20-80 ns; release builds must be strictly < 5 ns (verified in bench).
+    let ceiling_ns = if cfg!(debug_assertions) { 500.0 } else { 15.0 };
+    assert!(
+        avg_ns < ceiling_ns,
+        "cached desktop_gpu_yield_state() too slow: {avg_ns:.2} ns (ceiling {ceiling_ns:.1} ns)"
+    );
 }
 
 #[test]

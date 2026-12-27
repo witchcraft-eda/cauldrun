@@ -321,11 +321,13 @@ extern "C" __global__ void pipeline_affine_f32(
     }
 
     // 2. Triple-buffered 3-stream pipeline across 16 batches in strict FIFO order.
+    // Default constructor keeps GPU timing events disabled (`hipEventDisableTiming`) for throughput.
     let n = 32_768usize;
     let bytes = n * std::mem::size_of::<f32>();
     let batches = 16usize;
     let mut pipeline =
         HipTripleBufferedPipeline::for_elements::<f32, f32>(ctx, n, n).expect("create pipeline");
+    assert!(!pipeline.timing_enabled());
     assert_eq!(pipeline.slot_count(), 3);
     assert_eq!(pipeline.input_bytes(), bytes);
     assert_eq!(pipeline.output_bytes(), bytes);
@@ -341,11 +343,17 @@ extern "C" __global__ void pipeline_affine_f32(
     let grid = Dim3::grid_1d_for(n_u32, 256);
     let block = Dim3::new_1d(256);
     let mut seen_order = Vec::with_capacity(batches);
+    let consumed_count = std::sync::atomic::AtomicUsize::new(0);
+    let mut fill3_before_consume0 = false;
 
     let tel = pipeline
         .run_batches(
             batches,
             |batch_idx, pinned_in| {
+                if batch_idx == 3 && consumed_count.load(std::sync::atomic::Ordering::Relaxed) == 0
+                {
+                    fill3_before_consume0 = true;
+                }
                 let slice = pinned_in.as_mut_slice::<f32>(n);
                 let offset = (batch_idx as f32) * 0.5;
                 for (i, slot) in slice.iter_mut().enumerate() {
@@ -371,6 +379,7 @@ extern "C" __global__ void pipeline_affine_f32(
             },
             |batch_idx, pinned_out, out_bytes| {
                 assert_eq!(out_bytes, bytes);
+                consumed_count.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 seen_order.push(batch_idx);
                 let got = pinned_out.as_slice::<f32>(n);
                 let offset = (batch_idx as f32) * 0.5;
@@ -393,12 +402,72 @@ extern "C" __global__ void pipeline_affine_f32(
         )
         .expect("triple-buffered run_batches");
 
+    assert!(
+        fill3_before_consume0,
+        "decoupled pinned_in must start refilling batch 3 on h2d_done before batch 0 d2h_done/consume_output"
+    );
     assert_eq!(seen_order, (0..batches).collect::<Vec<_>>());
     assert_eq!(tel.batches, batches);
+    assert_eq!(tel.total_h2d_ms, 0.0);
+    assert_eq!(tel.total_compute_ms, 0.0);
+    assert_eq!(tel.total_d2h_ms, 0.0);
     assert_eq!(tel.total_h2d_bytes, (batches * bytes) as u64);
     assert_eq!(tel.total_d2h_bytes, (batches * bytes) as u64);
     assert!(tel.wall_ms > 0.0 && tel.wall_ms < 500.0);
     assert!(tel.effective_bandwidth_gbps() > 0.0);
+
+    // 2b. Opt-in timing events via `with_timing_events(true)` / `set_timing_events(false)` toggle.
+    let mut timed_pipe = HipTripleBufferedPipeline::for_elements::<f32, f32>(ctx, 4096, 4096)
+        .expect("create pipeline for opt-in timing")
+        .with_timing_events(true)
+        .expect("enable timing events");
+    assert!(timed_pipe.timing_enabled());
+    let timed_bytes = 4096 * std::mem::size_of::<f32>();
+    let timed_n_u32 = 4096u32;
+    let timed_tel = timed_pipe
+        .run_batches(
+            6,
+            |b, pin_in| {
+                pin_in.as_mut_slice::<f32>(4096).fill(1.0 + b as f32);
+                Ok(timed_bytes)
+            },
+            |_, comp, dev_in, dev_out| {
+                let scale = 2.0f32;
+                let bias = 0.5f32;
+                let mut args = HipKernelArgs::with_capacity(5);
+                args.push_buffer(dev_in)
+                    .push_buffer(dev_out)
+                    .push_pod(&timed_n_u32)
+                    .push_pod(&scale)
+                    .push_pod(&bias);
+                // SAFETY: Buffers belong to `timed_pipe` and stay alive through sync.
+                unsafe {
+                    comp.launch(
+                        &pipe,
+                        Dim3::grid_1d_for(timed_n_u32, 256),
+                        Dim3::new_1d(256),
+                        0,
+                        &args,
+                    )?;
+                }
+                Ok(timed_bytes)
+            },
+            |b, pin_out, out_bytes| {
+                assert_eq!(out_bytes, timed_bytes);
+                assert!(pin_out.as_slice::<f32>(4096)[0] > 2.0 + b as f32);
+                Ok(())
+            },
+        )
+        .expect("opt-in timed run_batches");
+    assert_eq!(timed_tel.batches, 6);
+    assert!(
+        timed_tel.total_h2d_ms + timed_tel.total_compute_ms + timed_tel.total_d2h_ms > 0.0,
+        "opt-in timed pipeline should collect non-zero GPU stage telemetry"
+    );
+    timed_pipe
+        .set_timing_events(false)
+        .expect("disable timing events in place");
+    assert!(!timed_pipe.timing_enabled());
 
     // 3. Verify clean error & panic cleanup leaves the pipeline reusable.
     let err = pipeline.run_batches(
@@ -530,6 +599,31 @@ fn hip_arena_slab_pooling_eliminates_steady_state_hip_malloc_stalls() {
     );
     assert_eq!(after.device_reuses, 200);
     assert_eq!(after.pinned_reuses, 200);
+
+    // 64-size multi-class churn: hold 64 sizes concurrently, drop to pool, then churn with 0 allocs.
+    let churn_arena = HipArena::new(ctx);
+    let churn_sizes: [usize; 64] = std::array::from_fn(|i| (i + 1) * 4096);
+    churn_arena
+        .prewarm_device_bytes(&churn_sizes)
+        .expect("prewarm 64 sizes");
+    let before_churn = churn_arena.stats();
+    assert_eq!(before_churn.pooled_device_buffers, 64);
+    for iter in 0..512usize {
+        let req = churn_sizes[iter & 63];
+        let lease = churn_arena.lease_device_bytes(req).expect("64-size lease");
+        assert_eq!(lease.logical_bytes(), req);
+        assert!(lease.byte_len() >= req);
+    }
+    let after_churn = churn_arena.stats();
+    assert_eq!(
+        after_churn.device_allocations,
+        before_churn.device_allocations
+    );
+    assert_eq!(after_churn.device_reuses, 512);
+    churn_arena.set_max_device_idle_bytes(256 * 1024);
+    let trimmed = churn_arena.stats();
+    assert!(trimmed.device_evictions > 0);
+    assert!(trimmed.pooled_device_bytes <= 256 * 1024);
 }
 
 #[test]
