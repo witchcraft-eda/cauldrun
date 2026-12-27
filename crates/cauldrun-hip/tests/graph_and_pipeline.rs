@@ -704,6 +704,7 @@ extern "C" __global__ void graph_param_scale_add(
     assert_eq!(graph.kernel_node_count(), 2);
     let mut exec = graph.instantiate().expect("instantiate 2-node graph");
     // Drop the source `HipGraph` immediately to verify `HipGraphExec` keeps node handles alive!
+    #[allow(clippy::drop_non_drop)]
     drop(graph);
 
     assert_eq!(exec.kernel_node_count(), 2);
