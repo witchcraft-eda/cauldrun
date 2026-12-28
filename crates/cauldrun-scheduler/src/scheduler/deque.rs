@@ -6,8 +6,8 @@ use super::autotune::{LocalityPolicy, report_autotune_sample, take_active_autotu
 use super::context::{
     AmbientContextGuard, CachePadded, CancelToken, Cancelled, DispatchOptions, JobPriority,
     ParallelDepthGuard, TaskContext, current_ambient_cancel, current_fission_budget,
-    current_lane_cap, ensure_arena_capacity, is_in_parallel_scope, with_ambient_context,
-    with_driver_arena, with_fission_budget,
+    current_lane_cap, ensure_arena_capacity, has_active_scoped_abort, is_in_parallel_scope,
+    with_ambient_context, with_driver_arena, with_fission_budget,
 };
 use super::worker::{
     CurrentSchedulerGuard, SchedulerCore, current_thread_lane_for, in_scheduler_scope,
@@ -148,6 +148,10 @@ pub(super) struct JobSlot {
     pub(super) use_range_deques: AtomicBool,
     /// Set to `true` when `ThroughputPool` E-cores are permitted to steal from this slot.
     pub(super) allow_ecores: AtomicBool,
+    /// Dynamic chunk size for `ThroughputPool` E-core steals (written before `allow_ecores` Release).
+    pub(super) ecore_chunk_size: AtomicUsize,
+    /// Tail reserve kept strictly for `FastPool` cores (written before `allow_ecores` Release).
+    pub(super) ecore_tail_reserve: AtomicUsize,
     /// Set to `true` only when a worker captures a panic in `panic_payload` (cold cache line).
     pub(super) has_panic: CachePadded<AtomicBool>,
     /// Set to `true` if cancellation caused unstarted items to be skipped.
@@ -164,6 +168,10 @@ pub(super) struct JobPayload {
     pub(super) total_items: usize,
     pub(super) dynamic_tasks: bool,
     pub(super) grain: usize,
+    /// When `true`, fast lanes ramp their local claim grain upward (`1 -> 16 -> 256 -> max`)
+    /// after probing early chunk duration, keeping heavy tasks at `grain` while cutting CAS and
+    /// trampoline overhead on micro-item loops.
+    pub(super) adaptive_grain: bool,
     pub(super) max_lanes: usize,
     pub(super) use_scratch_lanes: bool,
     /// When `true`, worker drains abort the slot on `cancel.is_cancelled()` and report `Cancelled`.
@@ -177,9 +185,6 @@ pub(super) struct JobPayload {
     pub(super) allowed_domain: Option<usize>,
     /// Optional hard NUMA-node restriction (`LocalityPolicy::LocalNuma`).
     pub(super) allowed_numa: Option<usize>,
-    /// Reserve the final `ecore_tail_reserve` items strictly for `FastPool` cores so an
-    /// Efficiency core never grabs the tail item of a batch sweep and stalls the barrier.
-    pub(super) ecore_tail_reserve: usize,
     pub(super) scratch_req: StackReq,
     pub(super) priority: JobPriority,
     pub(super) cancel: CancelToken,
@@ -231,6 +236,23 @@ struct RangeShape {
     allowed_numa: Option<usize>,
 }
 
+/// First-chunk runtime calibration gate that defers `ThroughputPool` E-core spawning and wakeups
+/// until measured per-item duration confirms remaining fast-pool work amortizes E-core wakeup.
+pub(super) struct DeferredEcoreGate<'a> {
+    scheduler_opt: Option<&'a WorkScheduler>,
+    slot_bit: u64,
+    total_items: usize,
+    base_grain: usize,
+    fast_lanes: usize,
+    fast_limit_for_job: usize,
+    eff_needed: usize,
+    adaptive_grain: bool,
+    amortize_us: u64,
+    probe_ns: u64,
+    probe_items: usize,
+    decided: bool,
+}
+
 impl JobSlot {
     pub(super) fn new(fast_lanes: usize, total_lanes: usize) -> Self {
         let driver_waiter = Mutex::new(None);
@@ -254,13 +276,13 @@ impl JobSlot {
                 total_items: 0,
                 dynamic_tasks: false,
                 grain: 1,
+                adaptive_grain: false,
                 max_lanes: usize::MAX,
                 use_scratch_lanes: false,
                 stop_on_cancel: true,
                 child_lane_budget: 1,
                 allowed_domain: None,
                 allowed_numa: None,
-                ecore_tail_reserve: 0,
                 scratch_req: StackReq::EMPTY,
                 priority: JobPriority::Batch,
                 cancel: CancelToken::None,
@@ -273,6 +295,8 @@ impl JobSlot {
                 .collect(),
             use_range_deques: AtomicBool::new(true),
             allow_ecores: AtomicBool::new(false),
+            ecore_chunk_size: AtomicUsize::new(1),
+            ecore_tail_reserve: AtomicUsize::new(0),
             has_panic: CachePadded::new(AtomicBool::new(false)),
             was_cancelled: AtomicBool::new(false),
             panic_payload: Mutex::new(None),
@@ -354,6 +378,7 @@ impl JobSlot {
             },
             arena,
             None,
+            None,
         )
     }
 
@@ -376,6 +401,7 @@ impl JobSlot {
             },
             arena,
             None,
+            None,
         )
     }
 
@@ -390,6 +416,7 @@ impl JobSlot {
         is_fast_core: bool,
         arena: &mut MemBuffer,
         measure_ns: Option<&mut u64>,
+        ecore_gate: Option<&mut DeferredEcoreGate<'_>>,
     ) -> (bool, usize) {
         self.try_run_chunks_inner(
             core,
@@ -401,6 +428,7 @@ impl JobSlot {
             },
             arena,
             measure_ns,
+            ecore_gate,
         )
     }
 
@@ -764,6 +792,7 @@ impl JobSlot {
         mode: DrainMode,
         arena: &mut MemBuffer,
         mut measure_ns: Option<&mut u64>,
+        mut ecore_gate: Option<&mut DeferredEcoreGate<'_>>,
     ) -> (bool, usize) {
         let DrainMode {
             lane_id,
@@ -826,14 +855,22 @@ impl JobSlot {
 
         let total = payload.total_items;
         let dynamic_tasks = payload.dynamic_tasks;
-        let grain = payload.grain;
+        let base_grain = if !is_driver && !is_fast_core {
+            self.ecore_chunk_size.load(Ordering::Relaxed).max(1)
+        } else {
+            payload.grain
+        };
         let func = payload.func.expect("active job slot has function");
         let arg = payload.arg;
         let scratch_req = payload.scratch_req;
         let priority = payload.priority;
         let cancel = &payload.cancel;
         let stop_on_cancel = payload.stop_on_cancel;
-        let ecore_tail_reserve = payload.ecore_tail_reserve;
+        let ecore_tail_reserve = if !is_driver && !is_fast_core {
+            self.ecore_tail_reserve.load(Ordering::Relaxed)
+        } else {
+            0
+        };
         let use_ranges = self.use_range_deques.load(Ordering::Acquire);
 
         if self.stop.load(Ordering::Acquire) {
@@ -877,14 +914,17 @@ impl JobSlot {
         let check_interactive_preempt =
             is_fast_core && priority == JobPriority::Batch && !payload.use_scratch_lanes;
 
-        let shape = RangeShape {
-            total,
-            grain,
-            ecore_tail_reserve,
-            allowed_domain: payload.allowed_domain,
-            allowed_numa: payload.allowed_numa,
-        };
-        let grain_u32 = (grain as u32).max(1);
+        let active_fast = payload.max_lanes.min(core.fast_lanes()).max(1);
+        let max_adaptive_grain =
+            (total / active_fast.saturating_mul(4).max(1)).clamp(base_grain, 512);
+        let use_adaptive = payload.adaptive_grain
+            && !dynamic_tasks
+            && use_ranges
+            && (is_fast_core || is_driver)
+            && !single_chunk_only
+            && total >= 64
+            && max_adaptive_grain > base_grain;
+
         let fast_home: Option<&AtomicU64> = if !dynamic_tasks
             && use_ranges
             && (is_fast_core || is_driver)
@@ -895,8 +935,18 @@ impl JobSlot {
         } else {
             None
         };
-        let claim_next = || {
+
+        let claim_with_grain = |cur_grain: usize| {
+            let shape = RangeShape {
+                total,
+                grain: cur_grain,
+                ecore_tail_reserve,
+                allowed_domain: payload.allowed_domain,
+                allowed_numa: payload.allowed_numa,
+            };
+
             if let Some(home) = fast_home {
+                let grain_u32 = (cur_grain as u32).max(1);
                 if let Some(chunk) = Self::try_pop_home_range(
                     home,
                     grain_u32,
@@ -905,28 +955,39 @@ impl JobSlot {
                 ) {
                     return Some(chunk);
                 }
+
                 if self.active_nonempty_lanes.load(Ordering::Acquire) == 0 {
                     self.exhausted.store(true, Ordering::Release);
                     return None;
                 }
+
                 return self.claim_range_steal(core, mode, shape);
             }
+
             if dynamic_tasks {
                 self.claim_dynamic_chunk()
             } else if use_ranges {
                 self.claim_range_chunk(core, mode, shape)
             } else {
-                self.claim_fallback_chunk(is_fast_core, is_driver, total, grain, ecore_tail_reserve)
+                self.claim_fallback_chunk(
+                    is_fast_core,
+                    is_driver,
+                    total,
+                    cur_grain,
+                    ecore_tail_reserve,
+                )
             }
         };
 
-        let Some((mut start, mut end)) = claim_next() else {
+        let mut cur_grain = base_grain;
+        let Some((mut start, mut end)) = claim_with_grain(cur_grain) else {
             return (false, 0);
         };
 
         ensure_arena_capacity(arena, scratch_req);
 
         let measure_work = measure_ns.is_some();
+        let mut adaptive_active = use_adaptive;
         let mut total_executed = 0usize;
 
         let mut run_drain_loop = || {
@@ -939,19 +1000,107 @@ impl JobSlot {
                         cancel,
                     };
 
-                    let chunk_t0 = measure_work.then(Instant::now);
+                    let need_ecore_probe = ecore_gate.as_deref().is_some_and(|g| !g.decided);
+                    let chunk_t0 =
+                        (measure_work || adaptive_active || need_ecore_probe).then(Instant::now);
 
                     // SAFETY: caller guarantees `func(arg, start, end, ctx)` is Sync and alive
                     // until `in_flight == 0`.
                     unsafe { func(arg, start, end, &mut ctx) };
 
-                    total_executed += end - start;
+                    let chunk_items = end - start;
+                    total_executed += chunk_items;
 
-                    if let Some(t0) = chunk_t0
-                        && let Some(acc) = measure_ns.as_deref_mut()
-                    {
+                    if let Some(t0) = chunk_t0 {
                         let chunk_ns = t0.elapsed().as_nanos().min(u64::MAX as u128) as u64;
-                        *acc = acc.saturating_add(chunk_ns);
+
+                        if let Some(acc) = measure_ns.as_deref_mut() {
+                            *acc = acc.saturating_add(chunk_ns);
+                        }
+
+                        if adaptive_active {
+                            if chunk_ns >= 8_000 {
+                                adaptive_active = false;
+                            } else if chunk_ns < 500 {
+                                cur_grain = cur_grain.saturating_mul(16).min(max_adaptive_grain);
+                                if cur_grain >= max_adaptive_grain {
+                                    adaptive_active = false;
+                                }
+                            } else {
+                                let target = ((chunk_items as u64).saturating_mul(16_000)
+                                    / chunk_ns)
+                                    .clamp(cur_grain as u64, max_adaptive_grain as u64)
+                                    as usize;
+                                cur_grain = target;
+                                adaptive_active = false;
+                            }
+                        }
+
+                        if let Some(gate) = ecore_gate.as_deref_mut()
+                            && !gate.decided
+                        {
+                            gate.probe_ns = gate.probe_ns.saturating_add(chunk_ns);
+                            gate.probe_items = gate.probe_items.saturating_add(chunk_items);
+
+                            if gate.probe_ns >= 4_000 || gate.probe_items >= 64 {
+                                gate.decided = true;
+
+                                if !self.exhausted.load(Ordering::Acquire)
+                                    && !self.stop.load(Ordering::Acquire)
+                                {
+                                    let est_ns_per_item =
+                                        gate.probe_ns / (gate.probe_items as u64).max(1);
+                                    let approx_done =
+                                        gate.probe_items.saturating_mul(gate.fast_limit_for_job);
+                                    let rem_items =
+                                        gate.total_items.saturating_sub(approx_done) as u64;
+                                    let denom = 1_000u64
+                                        .saturating_mul((gate.fast_limit_for_job as u64).max(1));
+                                    let est_fast_rem_us =
+                                        rem_items.saturating_mul(est_ns_per_item) / denom;
+
+                                    if est_fast_rem_us >= gate.amortize_us {
+                                        let can_wake = if let Some(scheduler) = gate.scheduler_opt {
+                                            scheduler.ensure_ecores_started();
+                                            true
+                                        } else {
+                                            core.ecore_wakers
+                                                .iter()
+                                                .all(|w| w.thread.get().is_some())
+                                        };
+
+                                        if can_wake {
+                                            let ecore_grain =
+                                                if gate.adaptive_grain && est_ns_per_item < 2_000 {
+                                                    let target = 4_000u64 / est_ns_per_item.max(1);
+                                                    (target as usize).clamp(gate.base_grain, 64)
+                                                } else {
+                                                    gate.base_grain
+                                                };
+
+                                            let tail_reserve = if gate.adaptive_grain
+                                                && ecore_grain > gate.base_grain
+                                            {
+                                                gate.fast_lanes
+                                                    .saturating_mul(ecore_grain)
+                                                    .saturating_mul(4)
+                                            } else {
+                                                gate.fast_lanes.saturating_mul(ecore_grain)
+                                            };
+
+                                            self.ecore_chunk_size
+                                                .store(ecore_grain, Ordering::Relaxed);
+                                            self.ecore_tail_reserve
+                                                .store(tail_reserve, Ordering::Relaxed);
+                                            self.allow_ecores.store(true, Ordering::Release);
+                                            core.ecore_batch_mask
+                                                .fetch_or(gate.slot_bit, Ordering::SeqCst);
+                                            core.wake_ecore_workers(gate.eff_needed);
+                                        }
+                                    }
+                                }
+                            }
+                        }
                     }
 
                     if single_chunk_only || self.stop.load(Ordering::Acquire) {
@@ -970,7 +1119,7 @@ impl JobSlot {
                         break;
                     }
 
-                    let Some((next_start, next_end)) = claim_next() else {
+                    let Some((next_start, next_end)) = claim_with_grain(cur_grain) else {
                         break;
                     };
                     start = next_start;
@@ -1030,7 +1179,7 @@ impl SlotGuard<'_> {
             }
             JobPriority::Batch => {
                 self.core.batch_mask.fetch_and(!bit, Ordering::AcqRel);
-                if self.use_ecores {
+                if self.use_ecores || self.slot.allow_ecores.load(Ordering::Acquire) {
                     self.core.ecore_batch_mask.fetch_and(!bit, Ordering::AcqRel);
                 }
             }
@@ -1062,7 +1211,9 @@ impl SlotGuard<'_> {
         // All workers have drained (`in_flight == 0` under `SLOT_DRAINING`), so reading status
         // and clearing panic/payload state is race-free.
         let was_cancelled = self.slot.was_cancelled.load(Ordering::Acquire);
-        let panic_err = if self.slot.has_panic.swap(false, Ordering::AcqRel) {
+        let panic_err = if self.slot.has_panic.load(Ordering::Acquire)
+            && self.slot.has_panic.swap(false, Ordering::AcqRel)
+        {
             self.slot
                 .panic_payload
                 .lock()
@@ -1155,6 +1306,7 @@ pub(super) fn par_for_each_core<F>(
     n: usize,
     opts: DispatchOptions,
     allow_budgeted_nesting: bool,
+    adaptive_grain: bool,
     f: F,
 ) -> Result<(), Cancelled>
 where
@@ -1167,17 +1319,28 @@ where
         opts,
         allow_budgeted_nesting,
         true,
+        adaptive_grain,
         |start, end, ctx| {
-            for i in start..end {
-                if ctx.is_cancelled() {
-                    break;
+            // Hoist non-cancellable check outside the inner range loop so micro-item loops
+            // never pay per-element TLS lookups when neither `CancelToken` nor scoped abort exists.
+            if matches!(ctx.cancel_token(), CancelToken::None) && !has_active_scoped_abort() {
+                for i in start..end {
+                    f(i, ctx);
                 }
-                f(i, ctx);
+            } else {
+                for i in start..end {
+                    if ctx.is_cancelled() {
+                        break;
+                    }
+
+                    f(i, ctx);
+                }
             }
         },
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn par_for_each_range_core<F>(
     core: &Arc<SchedulerCore>,
     scheduler_opt: Option<&WorkScheduler>,
@@ -1185,6 +1348,7 @@ pub(super) fn par_for_each_range_core<F>(
     mut opts: DispatchOptions,
     allow_budgeted_nesting: bool,
     stop_on_cancel: bool,
+    adaptive_grain: bool,
     f: F,
 ) -> Result<(), Cancelled>
 where
@@ -1288,19 +1452,13 @@ where
         );
     };
 
-    let mut use_ecores = opts.priority == JobPriority::Batch
+    let ecores_eligible = opts.priority == JobPriority::Batch
         && !opts.fast_cores_only
         && eff_bg > 0
         && max_lanes > fast_limit_for_job
         && num_chunks > fast_lanes
-        && core.policy.should_use_ecores(n, opts.est_task_us);
-    if use_ecores {
-        if let Some(scheduler) = scheduler_opt {
-            scheduler.ensure_ecores_started();
-        } else if core.ecore_wakers.iter().any(|w| w.thread.get().is_none()) {
-            use_ecores = false;
-        }
-    }
+        && core.policy.should_use_ecores(n, opts.est_task_us)
+        && (scheduler_opt.is_some() || core.ecore_wakers.iter().all(|w| w.thread.get().is_some()));
 
     let slots = match opts.priority {
         JobPriority::Interactive => &core.interactive_slots[..],
@@ -1452,16 +1610,21 @@ where
             .store(initial_nonempty, Ordering::Relaxed);
     }
 
-    if slot.has_panic.swap(false, Ordering::AcqRel) {
+    if slot.has_panic.load(Ordering::Acquire) && slot.has_panic.swap(false, Ordering::AcqRel) {
         let mut guard = slot
             .panic_payload
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         *guard = None;
     }
+
     slot.was_cancelled.store(false, Ordering::Relaxed);
-    slot.allow_ecores.store(use_ecores, Ordering::Relaxed);
-    let pool_cap = if use_ecores {
+    slot.allow_ecores.store(false, Ordering::Relaxed);
+    slot.ecore_chunk_size.store(grain, Ordering::Relaxed);
+    slot.ecore_tail_reserve
+        .store(fast_lanes.saturating_mul(grain), Ordering::Relaxed);
+
+    let pool_cap = if ecores_eligible {
         fast_limit_for_job + eff_bg
     } else {
         fast_limit_for_job
@@ -1481,17 +1644,13 @@ where
             total_items: n,
             dynamic_tasks: false,
             grain,
+            adaptive_grain,
             max_lanes,
             use_scratch_lanes: allow_budgeted_nesting,
             stop_on_cancel,
             child_lane_budget,
             allowed_domain,
             allowed_numa,
-            ecore_tail_reserve: if use_ecores {
-                fast_lanes.saturating_mul(grain)
-            } else {
-                0
-            },
             scratch_req: opts.scratch_req,
             priority: opts.priority,
             cancel: opts.cancel.clone(),
@@ -1503,15 +1662,13 @@ where
     let next_epoch = cur_ctrl.wrapping_add(EPOCH_ONE) & !((1u64 << EPOCH_SHIFT) - 1);
     slot.control
         .store(next_epoch | SLOT_ACTIVE, Ordering::Release);
+
     match opts.priority {
         JobPriority::Interactive => {
             core.interactive_mask.fetch_or(bit, Ordering::SeqCst);
         }
         JobPriority::Batch => {
             core.batch_mask.fetch_or(bit, Ordering::SeqCst);
-            if use_ecores {
-                core.ecore_batch_mask.fetch_or(bit, Ordering::SeqCst);
-            }
         }
     }
 
@@ -1526,7 +1683,7 @@ where
         slot,
         slot_idx,
         priority: opts.priority,
-        use_ecores,
+        use_ecores: false,
         released: false,
     };
 
@@ -1547,14 +1704,33 @@ where
         allowed_numa,
     );
 
-    if use_ecores {
+    let mut ecore_gate = ecores_eligible.then(|| {
+        let amortize_us = if core.policy.ecore_min_task_us < 100 {
+            core.policy.ecore_min_task_us
+        } else {
+            core.policy.ecore_min_task_us.saturating_mul(2)
+        };
         let eff_needed = num_chunks
             .saturating_sub(fast_limit_for_job)
             .min(max_lanes.saturating_sub(fast_limit_for_job));
-        core.wake_ecore_workers(eff_needed);
-    }
 
-    let _scheduler_scope = CurrentSchedulerGuard::enter_driver(Arc::clone(core));
+        DeferredEcoreGate {
+            scheduler_opt,
+            slot_bit: bit,
+            total_items: n,
+            base_grain: grain,
+            fast_lanes,
+            fast_limit_for_job,
+            eff_needed,
+            adaptive_grain,
+            amortize_us,
+            probe_ns: 0,
+            probe_items: 0,
+            decided: false,
+        }
+    });
+
+    let _scheduler_scope = CurrentSchedulerGuard::enter_driver(core);
     let min_driver_bytes = if allow_budgeted_nesting && opts.scratch_req.size_bytes() == 0 {
         0
     } else {
@@ -1593,6 +1769,7 @@ where
                 driver_is_fast,
                 arena,
                 record_autotune.then_some(&mut driver_slot_ns),
+                ecore_gate.as_mut(),
             );
             if worked {
                 driver_items += items as u64;
@@ -1684,7 +1861,15 @@ where
 {
     let priority = opts.priority;
     with_ambient_context(priority, CancelToken::None, || {
-        par_for_each_core(core, None, n, opts.with_cancel(CancelToken::None), true, f)
+        par_for_each_core(
+            core,
+            None,
+            n,
+            opts.with_cancel(CancelToken::None),
+            true,
+            false,
+            f,
+        )
     })
     .expect("non-cancellable Executor fission dispatch cannot be cancelled");
 }
@@ -2447,5 +2632,93 @@ mod tests {
         {
             assert_eq!(slot.active_nonempty_lanes.load(Ordering::Acquire), 0);
         }
+    }
+
+    #[test]
+    fn deferred_ecore_gate_skips_fast_micro_batch_and_activates_on_long_batch() {
+        let mut policy = test_policy(4, 2);
+        policy.ecore_min_batch_items = 8;
+        policy.ecore_min_task_us = 200;
+        let scheduler = WorkScheduler::with_policy(policy);
+
+        // Short micro-item batch passing a coarse `batch(500)` hint must NOT spawn or wake
+        // E-cores because first-chunk calibration observes sub-microsecond item duration.
+        let mut work: Vec<f64> = (0..4096).map(|i| i as f64 * 0.001).collect();
+
+        scheduler
+            .batch(500)
+            .for_each_mut(&mut work, |x, _| {
+                *x = (*x).sin() + 1.0;
+            })
+            .unwrap();
+
+        assert!(
+            !scheduler.ecores_spawned(),
+            "fast 4096-item micro-batch must not wake E-cores"
+        );
+        assert!((work[0] - 1.0).abs() < 1e-12);
+
+        // Genuinely heavy batch whose fast-pool remaining work exceeds the amortization window
+        // must spawn E-cores cleanly and execute every index exactly once.
+        let hits: Vec<AtomicUsize> = (0..32).map(|_| AtomicUsize::new(0)).collect();
+
+        scheduler
+            .batch(500)
+            .for_each_index(32, |i, ctx| {
+                hits[i].fetch_add(1, Ordering::Relaxed);
+                if ctx.is_fast_core {
+                    thread::sleep(Duration::from_micros(250));
+                }
+            })
+            .unwrap();
+
+        assert!(
+            scheduler.ecores_spawned(),
+            "genuinely heavy batch must activate E-cores after first-chunk calibration"
+        );
+        for (i, hit) in hits.iter().enumerate() {
+            assert_eq!(hit.load(Ordering::Acquire), 1, "index {i} hit count");
+        }
+    }
+
+    #[test]
+    fn adaptive_grain_covers_all_indices_and_preserves_local_domain() {
+        use crate::scheduler::LocalityPolicy;
+
+        let policy = test_policy(6, 2).with_fast_domains(vec![2, 4], vec![0, 0]);
+        let scheduler = WorkScheduler::with_policy(policy);
+
+        // Warm all domains first, then exercise both `AllDomains` and `LocalDomain` adaptive
+        // grain ramping across micro-item sweeps.
+        let mut all_buf: Vec<usize> = vec![0; 8192];
+
+        scheduler
+            .interactive()
+            .locality(LocalityPolicy::AllDomains)
+            .for_each_mut(&mut all_buf, |slot, _| {
+                *slot += 1;
+            })
+            .unwrap();
+
+        assert!(all_buf.iter().all(|&v| v == 1));
+
+        let mut local_buf: Vec<usize> = vec![0; 4096];
+        let max_local_lane = AtomicUsize::new(0);
+
+        scheduler
+            .interactive()
+            .locality(LocalityPolicy::LocalDomain)
+            .for_each_mut(&mut local_buf, |slot, ctx| {
+                max_local_lane.fetch_max(ctx.lane_id, Ordering::Relaxed);
+                *slot += 1;
+            })
+            .unwrap();
+
+        assert!(local_buf.iter().all(|&v| v == 1));
+        assert!(
+            max_local_lane.load(Ordering::Acquire) < 2,
+            "LocalDomain adaptive grain must stay inside domain 0 (lanes 0..2), saw lane {}",
+            max_local_lane.load(Ordering::Acquire)
+        );
     }
 }

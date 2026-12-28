@@ -186,8 +186,67 @@ mod apple {
         })
     }
 
+    /// Cached Objective-C class and selectors for hardware `MTLIndirectCommandBuffer` construction,
+    /// avoiding repeated `sel_registerName` and `objc_getClass` lookups on graph preparation.
+    struct IcbSelectors {
+        desc_cls: Class,
+        alloc: Sel,
+        init: Sel,
+        set_command_types: Sel,
+        set_inherit_pipeline_state: Sel,
+        set_inherit_buffers: Sel,
+        set_max_kernel_buffer_bind_count: Sel,
+        set_max_kernel_threadgroup_memory_bind_count: Sel,
+        new_icb: Sel,
+        cmd_at_index: Sel,
+        set_kernel_buffer: Sel,
+        set_barrier: Sel,
+        disp_groups: Sel,
+        disp_threads: Sel,
+    }
+
+    // SAFETY: Objective-C `Class` and `SEL` pointers are immutable process-wide interned pointers.
+    unsafe impl Send for IcbSelectors {}
+    unsafe impl Sync for IcbSelectors {}
+
+    static ICB_SEL: OnceLock<IcbSelectors> = OnceLock::new();
+
+    #[inline]
+    fn icb_sel() -> &'static IcbSelectors {
+        ICB_SEL.get_or_init(|| {
+            // SAFETY: Every literal is a static NUL-terminated ASCII Objective-C class/selector.
+            unsafe {
+                IcbSelectors {
+                    desc_cls: objc_getClass(c"MTLIndirectCommandBufferDescriptor".as_ptr()),
+                    alloc: sel(b"alloc\0"),
+                    init: sel(b"init\0"),
+                    set_command_types: sel(b"setCommandTypes:\0"),
+                    set_inherit_pipeline_state: sel(b"setInheritPipelineState:\0"),
+                    set_inherit_buffers: sel(b"setInheritBuffers:\0"),
+                    set_max_kernel_buffer_bind_count: sel(b"setMaxKernelBufferBindCount:\0"),
+                    set_max_kernel_threadgroup_memory_bind_count: sel(
+                        b"setMaxKernelThreadgroupMemoryBindCount:\0",
+                    ),
+                    new_icb: sel(
+                        b"newIndirectCommandBufferWithDescriptor:maxCommandCount:options:\0",
+                    ),
+                    cmd_at_index: sel(b"indirectComputeCommandAtIndex:\0"),
+                    set_kernel_buffer: sel(b"setKernelBuffer:offset:atIndex:\0"),
+                    set_barrier: sel(b"setBarrier\0"),
+                    disp_groups: sel(b"concurrentDispatchThreadgroups:threadsPerThreadgroup:\0"),
+                    disp_threads: sel(b"concurrentDispatchThreads:threadsPerThreadgroup:\0"),
+                }
+            }
+        })
+    }
+
     static SUPPORTS_GPU_TIMESTAMPS: OnceLock<bool> = OnceLock::new();
     static SUPPORTS_MEMORY_BARRIER: OnceLock<bool> = OnceLock::new();
+    static SUPPORTS_NEW_ICB: OnceLock<bool> = OnceLock::new();
+    static SUPPORTS_MAX_KBUF_BIND: OnceLock<bool> = OnceLock::new();
+    static SUPPORTS_MAX_TGMEM_BIND: OnceLock<bool> = OnceLock::new();
+    static SUPPORTS_CMD_AT_INDEX: OnceLock<bool> = OnceLock::new();
+    static SUPPORTS_OPTIMIZE_ICB: OnceLock<bool> = OnceLock::new();
 
     #[inline]
     unsafe fn sel(name: &[u8]) -> Sel {
@@ -1579,16 +1638,14 @@ mod apple {
             }
 
             let _pool = AutoreleasePool::push();
+            let icb_s = icb_sel();
+            let desc_cls = icb_s.desc_cls;
 
-            // SAFETY: Probes `MTLIndirectCommandBufferDescriptor` and device ICB factory method.
-            let (desc_cls, supported) = unsafe {
-                let desc_cls = objc_getClass(c"MTLIndirectCommandBufferDescriptor".as_ptr());
-                let has_new_icb = responds_to_selector(
-                    self.device,
-                    sel(b"newIndirectCommandBufferWithDescriptor:maxCommandCount:options:\0"),
-                );
-                (desc_cls, !desc_cls.is_null() && has_new_icb)
-            };
+            let supported = !desc_cls.is_null()
+                && *SUPPORTS_NEW_ICB.get_or_init(|| {
+                    // SAFETY: Probes optional device ICB factory selector once per process.
+                    unsafe { responds_to_selector(self.device, icb_s.new_icb) }
+                });
             if !supported {
                 return None;
             }
@@ -1596,11 +1653,11 @@ mod apple {
             // SAFETY: Allocates descriptor, creates `MTLIndirectCommandBuffer`, and pre-encodes
             // each pass into its indexed `MTLIndirectComputeCommand`.
             let icb = unsafe {
-                let allocd = msg_id(desc_cls, sel(b"alloc\0"));
+                let allocd = msg_id(desc_cls, icb_s.alloc);
                 let desc = OwnedId(if allocd.is_null() {
                     std::ptr::null_mut()
                 } else {
-                    msg_id(allocd, sel(b"init\0"))
+                    msg_id(allocd, icb_s.init)
                 });
                 if desc.as_raw().is_null() {
                     return None;
@@ -1613,23 +1670,40 @@ mod apple {
                 let fn_new_icb: unsafe extern "C" fn(Id, Sel, Id, usize, usize) -> Id =
                     std::mem::transmute(objc_msgSend as *const ());
 
-                fn_set_usize(desc.as_raw(), sel(b"setCommandTypes:\0"), cmd_types);
-                fn_set_bool(desc.as_raw(), sel(b"setInheritPipelineState:\0"), 0);
-                fn_set_bool(desc.as_raw(), sel(b"setInheritBuffers:\0"), 0);
+                fn_set_usize(desc.as_raw(), icb_s.set_command_types, cmd_types);
+                fn_set_bool(desc.as_raw(), icb_s.set_inherit_pipeline_state, 0);
+                fn_set_bool(desc.as_raw(), icb_s.set_inherit_buffers, 0);
 
-                let sel_max_kbuf = sel(b"setMaxKernelBufferBindCount:\0");
-                if responds_to_selector(desc.as_raw(), sel_max_kbuf) {
-                    fn_set_usize(desc.as_raw(), sel_max_kbuf, max_buf_bind.clamp(1, 31));
+                let has_max_kbuf = *SUPPORTS_MAX_KBUF_BIND.get_or_init(|| {
+                    responds_to_selector(desc.as_raw(), icb_s.set_max_kernel_buffer_bind_count)
+                });
+                if has_max_kbuf {
+                    fn_set_usize(
+                        desc.as_raw(),
+                        icb_s.set_max_kernel_buffer_bind_count,
+                        max_buf_bind.clamp(1, 31),
+                    );
                 }
 
-                let sel_max_tg = sel(b"setMaxKernelThreadgroupMemoryBindCount:\0");
-                if max_tgmem_bind > 0 && responds_to_selector(desc.as_raw(), sel_max_tg) {
-                    fn_set_usize(desc.as_raw(), sel_max_tg, max_tgmem_bind.min(31));
+                if max_tgmem_bind > 0 {
+                    let has_max_tg = *SUPPORTS_MAX_TGMEM_BIND.get_or_init(|| {
+                        responds_to_selector(
+                            desc.as_raw(),
+                            icb_s.set_max_kernel_threadgroup_memory_bind_count,
+                        )
+                    });
+                    if has_max_tg {
+                        fn_set_usize(
+                            desc.as_raw(),
+                            icb_s.set_max_kernel_threadgroup_memory_bind_count,
+                            max_tgmem_bind.min(31),
+                        );
+                    }
                 }
 
                 let raw_icb = fn_new_icb(
                     self.device,
-                    sel(b"newIndirectCommandBufferWithDescriptor:maxCommandCount:options:\0"),
+                    icb_s.new_icb,
                     desc.as_raw(),
                     passes.len(),
                     MTL_RESOURCE_STORAGE_MODE_SHARED,
@@ -1637,6 +1711,7 @@ mod apple {
                 if raw_icb.is_null() {
                     return None;
                 }
+
                 OwnedId(raw_icb)
             };
 
@@ -1654,30 +1729,24 @@ mod apple {
                     std::mem::transmute(objc_msgSend as *const ());
 
                 let s = hot_sel();
-                let sel_cmd_at = sel(b"indirectComputeCommandAtIndex:\0");
-                if !responds_to_selector(icb.as_raw(), sel_cmd_at) {
+                let has_cmd_at = *SUPPORTS_CMD_AT_INDEX
+                    .get_or_init(|| responds_to_selector(icb.as_raw(), icb_s.cmd_at_index));
+                if !has_cmd_at {
                     return None;
                 }
-                let sel_set_pso = s.set_pso;
-                let sel_set_kbuf = sel(b"setKernelBuffer:offset:atIndex:\0");
-                let sel_set_tgmem = s.set_tgmem;
-                let sel_set_barrier = sel(b"setBarrier\0");
-                let sel_disp_groups =
-                    sel(b"concurrentDispatchThreadgroups:threadsPerThreadgroup:\0");
-                let sel_disp_threads = sel(b"concurrentDispatchThreads:threadsPerThreadgroup:\0");
 
                 for (idx, pass) in passes.iter().enumerate() {
-                    let cmd = fn_cmd_at(icb.as_raw(), sel_cmd_at, idx);
+                    let cmd = fn_cmd_at(icb.as_raw(), icb_s.cmd_at_index, idx);
                     if cmd.is_null() {
                         return None;
                     }
 
-                    fn_set_pso(cmd, sel_set_pso, pass.pipeline.raw_pipeline().raw);
+                    fn_set_pso(cmd, s.set_pso, pass.pipeline.raw_pipeline().raw);
 
                     for b in pass.buffers {
                         fn_set_kbuf(
                             cmd,
-                            sel_set_kbuf,
+                            icb_s.set_kernel_buffer,
                             b.buffer.raw_buffer().raw,
                             b.offset,
                             b.index,
@@ -1685,17 +1754,17 @@ mod apple {
                     }
 
                     for &(tg_idx, tg_len) in pass.threadgroup_mem {
-                        fn_set_tgmem(cmd, sel_set_tgmem, tg_len, tg_idx);
+                        fn_set_tgmem(cmd, s.set_tgmem, tg_len, tg_idx);
                     }
 
                     if pass.memory_barrier {
-                        msg_void(cmd, sel_set_barrier);
+                        msg_void(cmd, icb_s.set_barrier);
                     }
 
                     let disp_sel = if pass.dispatch_by_threadgroups {
-                        sel_disp_groups
+                        icb_s.disp_groups
                     } else {
-                        sel_disp_threads
+                        icb_s.disp_threads
                     };
                     fn_dispatch(cmd, disp_sel, pass.grid, pass.threadgroup);
                 }
@@ -1708,23 +1777,27 @@ mod apple {
                 let opt_cmd = msg_id(self.queue, s.cmd_buf_unretained);
                 if !opt_cmd.is_null() {
                     let blit = msg_id(opt_cmd, s.blit_encoder);
-                    if !blit.is_null() && responds_to_selector(blit, s.optimize_icb) {
-                        let fn_opt: unsafe extern "C" fn(Id, Sel, Id, NsRange) =
-                            std::mem::transmute(objc_msgSend as *const ());
-                        fn_opt(
-                            blit,
-                            s.optimize_icb,
-                            icb.as_raw(),
-                            NsRange {
-                                location: 0,
-                                length: passes.len(),
-                            },
-                        );
-                        msg_void(blit, s.end_encoding);
-                        msg_void(opt_cmd, s.commit);
-                        msg_void(opt_cmd, s.wait_until_completed);
-                    } else if !blit.is_null() {
-                        msg_void(blit, s.end_encoding);
+                    if !blit.is_null() {
+                        let has_opt = *SUPPORTS_OPTIMIZE_ICB
+                            .get_or_init(|| responds_to_selector(blit, s.optimize_icb));
+                        if has_opt {
+                            let fn_opt: unsafe extern "C" fn(Id, Sel, Id, NsRange) =
+                                std::mem::transmute(objc_msgSend as *const ());
+                            fn_opt(
+                                blit,
+                                s.optimize_icb,
+                                icb.as_raw(),
+                                NsRange {
+                                    location: 0,
+                                    length: passes.len(),
+                                },
+                            );
+                            msg_void(blit, s.end_encoding);
+                            msg_void(opt_cmd, s.commit);
+                            msg_void(opt_cmd, s.wait_until_completed);
+                        } else {
+                            msg_void(blit, s.end_encoding);
+                        }
                     }
                 }
             }

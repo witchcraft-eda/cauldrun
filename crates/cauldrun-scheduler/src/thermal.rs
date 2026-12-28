@@ -3,9 +3,11 @@
 #![deny(unsafe_op_in_unsafe_fn)]
 
 #[cfg(not(miri))]
+use crate::scheduler::CachePadded;
+#[cfg(not(miri))]
 use std::sync::OnceLock;
 #[cfg(not(miri))]
-use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 #[cfg(not(miri))]
 use std::time::Instant;
 
@@ -75,13 +77,18 @@ pub const fn parse_linux_thermal_millic(temp_millic: i64) -> ThermalState {
 
 #[cfg(not(miri))]
 const THERMAL_CACHE_TTL_NS: u64 = 250_000_000; // 250 ms
+#[cfg(not(miri))]
+const THERMAL_STATE_MASK: u64 = 0b111;
+#[cfg(not(miri))]
+const THERMAL_TS_SHIFT: u32 = 3;
+#[cfg(not(miri))]
+const THERMAL_MAX_TS: u64 = (1u64 << (64 - THERMAL_TS_SHIFT)) - 1;
 
 #[cfg(not(miri))]
 static THERMAL_EPOCH: OnceLock<Instant> = OnceLock::new();
+/// Packed cache-line-isolated `(timestamp_ns << 3) | state_u8` (`0` = uninitialized).
 #[cfg(not(miri))]
-static CACHED_THERMAL_NS: AtomicU64 = AtomicU64::new(0);
-#[cfg(not(miri))]
-static CACHED_THERMAL_STATE: AtomicU8 = AtomicU8::new(1);
+static CACHED_THERMAL: CachePadded<AtomicU64> = CachePadded::new(AtomicU64::new(0));
 
 /// Query the host's current [`ThermalState`] (cached for `250 ms` for lock-free hot-path reads).
 ///
@@ -98,17 +105,18 @@ pub fn detect_thermal_state() -> ThermalState {
     #[cfg(not(miri))]
     {
         let base = THERMAL_EPOCH.get_or_init(Instant::now);
-        let now_ns = base.elapsed().as_nanos().min(u64::MAX as u128) as u64;
-        let last_ns = CACHED_THERMAL_NS.load(Ordering::Acquire);
+        let now_ns = base.elapsed().as_nanos().min(THERMAL_MAX_TS as u128) as u64;
+        let cached = CACHED_THERMAL.load(Ordering::Acquire);
+        let last_ns = cached >> THERMAL_TS_SHIFT;
 
         if last_ns != 0 && now_ns.saturating_sub(last_ns) < THERMAL_CACHE_TTL_NS {
-            return ThermalState::from_u8(CACHED_THERMAL_STATE.load(Ordering::Relaxed))
+            return ThermalState::from_u8((cached & THERMAL_STATE_MASK) as u8)
                 .unwrap_or(ThermalState::Nominal);
         }
 
         let sampled = sample_os_thermal_state();
-        CACHED_THERMAL_STATE.store(sampled.to_u8(), Ordering::Relaxed);
-        CACHED_THERMAL_NS.store(now_ns.max(1), Ordering::Release);
+        let packed = (now_ns.max(1) << THERMAL_TS_SHIFT) | u64::from(sampled.to_u8());
+        CACHED_THERMAL.store(packed, Ordering::Release);
         sampled
     }
 }

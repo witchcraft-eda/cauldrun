@@ -368,7 +368,7 @@ impl WorkScheduler {
         slot.was_cancelled.store(false, Ordering::Relaxed);
         slot.allow_ecores.store(false, Ordering::Relaxed);
 
-        if slot.has_panic.swap(false, Ordering::AcqRel) {
+        if slot.has_panic.load(Ordering::Acquire) && slot.has_panic.swap(false, Ordering::AcqRel) {
             let mut guard = slot
                 .panic_payload
                 .lock()
@@ -384,13 +384,13 @@ impl WorkScheduler {
                 total_items: usize::MAX,
                 dynamic_tasks: true,
                 grain: 1,
+                adaptive_grain: false,
                 max_lanes,
                 use_scratch_lanes: false,
                 stop_on_cancel: false,
                 child_lane_budget: 1,
                 allowed_domain,
                 allowed_numa,
-                ecore_tail_reserve: 0,
                 scratch_req: opts.scratch_req,
                 priority: opts.priority,
                 cancel: CancelToken::None,
@@ -421,7 +421,7 @@ impl WorkScheduler {
             released: false,
         };
 
-        let _scheduler_scope = CurrentSchedulerGuard::enter_driver(Arc::clone(&self.core));
+        let _scheduler_scope = CurrentSchedulerGuard::enter_driver(&self.core);
 
         let scope = Scope {
             core: &self.core,
@@ -462,6 +462,7 @@ impl WorkScheduler {
                         driver_lane_id,
                         driver_is_fast,
                         arena,
+                        None,
                         None,
                     );
                     if worked {

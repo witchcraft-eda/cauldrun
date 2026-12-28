@@ -452,9 +452,24 @@ fn monotonic_coarse_ms() -> u64 {
         0
     }
 
+    #[cfg(all(target_os = "macos", not(miri)))]
+    {
+        // `CLOCK_UPTIME_RAW_APPROX` (`9` in macOS `<time.h>`) reads the XNU commpage cached
+        // monotonic uptime in ~2–3 ns without a `cntvct_el0` serializing stall or `u128` division.
+        const CLOCK_UPTIME_RAW_APPROX: std::ffi::c_int = 9;
+
+        unsafe extern "C" {
+            fn clock_gettime_nsec_np(clock_id: std::ffi::c_int) -> u64;
+        }
+
+        // SAFETY: `clock_gettime_nsec_np` takes a scalar clock ID and returns monotonic nanoseconds.
+        unsafe { clock_gettime_nsec_np(CLOCK_UPTIME_RAW_APPROX) / 1_000_000 }
+    }
+
     #[cfg(not(any(
         all(target_os = "windows", not(miri)),
-        all(target_os = "linux", target_pointer_width = "64", not(miri))
+        all(target_os = "linux", target_pointer_width = "64", not(miri)),
+        all(target_os = "macos", not(miri))
     )))]
     {
         use std::sync::OnceLock;

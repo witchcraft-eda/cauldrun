@@ -41,10 +41,13 @@ impl WorkerWakeSlot {
 
     #[inline]
     pub(super) fn wake(&self) -> bool {
-        if self.parked.swap(false, Ordering::SeqCst) {
+        // Dekker-sound read-before-swap: pairs with worker's `parked.store(true, SeqCst)` +
+        // `fence(SeqCst)` + mask load, avoiding exclusive RMW cache-line bouncing on warm workers.
+        if self.parked.load(Ordering::SeqCst) && self.parked.swap(false, Ordering::SeqCst) {
             if let Some(t) = self.thread.get() {
                 t.unpark();
             }
+
             true
         } else {
             false
@@ -241,6 +244,16 @@ impl SchedulerCore {
                     }
                 }
             } else {
+                // Skip remote tree-wakeup fan-out writes completely when all workers in this
+                // domain are already awake (Dekker-sound after driver's `SeqCst` mask publish).
+                let any_parked = self.fast_wakers[lo..hi]
+                    .iter()
+                    .any(|w| w.parked.load(Ordering::SeqCst));
+                if !any_parked {
+                    remaining = remaining.saturating_sub(want);
+                    continue;
+                }
+
                 let fanout = want - 1;
                 dom.pending_tree_wake.fetch_max(fanout, Ordering::SeqCst);
                 std::sync::atomic::fence(Ordering::SeqCst);
@@ -519,7 +532,10 @@ pub(super) fn current_thread_lane_for(core: &Arc<SchedulerCore>) -> (usize, bool
     })
 }
 
-pub(super) struct CurrentSchedulerGuard(Option<CurrentSchedulerContext>);
+pub(super) struct CurrentSchedulerGuard {
+    prev: Option<CurrentSchedulerContext>,
+    active: bool,
+}
 
 impl CurrentSchedulerGuard {
     #[inline]
@@ -531,21 +547,43 @@ impl CurrentSchedulerGuard {
                 is_fast_core,
             })
         });
-        Self(prev)
+
+        Self { prev, active: true }
     }
 
     /// Enter a driver scope for `core`, preserving the thread's real `(lane_id, is_fast_core)`
-    /// if this thread is already a worker belonging to `core`.
+    /// without cloning `Arc<SchedulerCore>` when this thread is already inside `core`.
     #[inline]
-    pub(super) fn enter_driver(core: Arc<SchedulerCore>) -> Self {
-        let (lane_id, is_fast_core) = current_thread_lane_for(&core);
-        Self::enter(core, lane_id, is_fast_core)
+    pub(super) fn enter_driver(core: &Arc<SchedulerCore>) -> Self {
+        CURRENT_SCHEDULER.with(|c| {
+            let mut slot = c.borrow_mut();
+
+            if slot
+                .as_ref()
+                .is_some_and(|active| Arc::ptr_eq(&active.core, core))
+            {
+                return Self {
+                    prev: None,
+                    active: false,
+                };
+            }
+
+            let prev = slot.replace(CurrentSchedulerContext {
+                core: Arc::clone(core),
+                lane_id: 0,
+                is_fast_core: true,
+            });
+
+            Self { prev, active: true }
+        })
     }
 }
 
 impl Drop for CurrentSchedulerGuard {
     fn drop(&mut self) {
-        CURRENT_SCHEDULER.with(|c| *c.borrow_mut() = self.0.take());
+        if self.active {
+            CURRENT_SCHEDULER.with(|c| *c.borrow_mut() = self.prev.take());
+        }
     }
 }
 

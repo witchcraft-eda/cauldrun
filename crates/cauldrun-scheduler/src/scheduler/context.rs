@@ -537,6 +537,11 @@ thread_local! {
 }
 
 #[inline]
+pub(super) fn has_active_scoped_abort() -> bool {
+    !ACTIVE_SCOPED_ABORT.get().is_null()
+}
+
+#[inline]
 pub(super) fn is_scoped_abort_active() -> bool {
     let mut cur = ACTIVE_SCOPED_ABORT.get();
     while !cur.is_null() {

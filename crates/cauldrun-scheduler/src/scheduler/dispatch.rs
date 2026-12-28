@@ -433,6 +433,11 @@ impl<'s, C> Dispatch<'s, C> {
     }
 
     #[inline]
+    fn uses_adaptive_grain(&self) -> bool {
+        !self.explicit_grain && self.auto_tune_site.is_none()
+    }
+
+    #[inline]
     fn effective_cancel(&self) -> CancelToken {
         if matches!(self.opts.cancel, CancelToken::None) {
             current_ambient_cancel()
@@ -531,6 +536,8 @@ impl<'s, C> Dispatch<'s, C> {
             ..opts
         };
 
+        let adaptive_grain = self.uses_adaptive_grain();
+
         // Pass `effective_cancel` into the `JobSlot` payload with `stop_on_cancel = false` so
         // ambient priority/cancel TLS is installed once per worker drain instead of per index.
         let _ = par_for_each_range_core(
@@ -540,6 +547,7 @@ impl<'s, C> Dispatch<'s, C> {
             inner_opts,
             false,
             false,
+            adaptive_grain,
             |start, end, ctx| {
                 if start >= first_err_idx.load(Ordering::Acquire) {
                     return;
@@ -1162,10 +1170,13 @@ impl<'s> Dispatch<'s, NoCancel> {
     where
         F: Fn(usize, &mut TaskContext<'_>) + Sync,
     {
+        let adaptive_grain = self.uses_adaptive_grain();
         let opts = self.resolve_opts(n);
         let timer = AutoTuneTimer::start(self.scheduler, self.auto_tune_site, n);
 
-        let res = self.scheduler.par_for_each_with_options(n, opts, f);
+        let res = self
+            .scheduler
+            .par_for_each_with_options_inner(n, opts, adaptive_grain, f);
         if res.is_ok() {
             timer.finish_ok();
         }
@@ -1257,10 +1268,13 @@ impl<'s> Dispatch<'s, NoCancel> {
         R: Send,
         F: Fn(usize, &mut TaskContext<'_>) -> R + Sync,
     {
+        let adaptive_grain = self.uses_adaptive_grain();
         let opts = self.resolve_opts(n);
         let timer = AutoTuneTimer::start(self.scheduler, self.auto_tune_site, n);
 
-        let res = self.scheduler.par_map_indexed_cancellable(n, opts, f);
+        let res = self
+            .scheduler
+            .par_map_indexed_cancellable_inner(n, opts, adaptive_grain, f);
         if res.is_ok() {
             timer.finish_ok();
         }
@@ -1914,6 +1928,8 @@ impl<'s, Init, C> LaneDispatch<'s, Init, C> {
             ..opts
         };
 
+        let adaptive_grain = self.dispatch.uses_adaptive_grain();
+
         let _ = par_for_each_range_core(
             &self.dispatch.scheduler.core,
             Some(self.dispatch.scheduler),
@@ -1921,6 +1937,7 @@ impl<'s, Init, C> LaneDispatch<'s, Init, C> {
             inner_opts,
             false,
             false,
+            adaptive_grain,
             |start, end, ctx| {
                 if start >= first_err_idx.load(Ordering::Acquire) {
                     return;

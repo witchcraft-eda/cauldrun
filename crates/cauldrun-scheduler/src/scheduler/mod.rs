@@ -689,7 +689,7 @@ impl WorkScheduler {
             ..DispatchOptions::default()
         };
         with_ambient_context(priority, CancelToken::None, || {
-            self.par_for_each_with_options(n, opts, f)
+            self.par_for_each_with_options_inner(n, opts, true, f)
         })
         .expect("non-cancellable par_for_each_indexed cannot be cancelled");
     }
@@ -709,7 +709,21 @@ impl WorkScheduler {
     where
         F: Fn(usize, &mut TaskContext<'_>) + Sync,
     {
-        par_for_each_core(&self.core, Some(self), n, opts, false, f)
+        self.par_for_each_with_options_inner(n, opts, false, f)
+    }
+
+    #[inline]
+    pub(super) fn par_for_each_with_options_inner<F>(
+        &self,
+        n: usize,
+        opts: DispatchOptions,
+        adaptive_grain: bool,
+        f: F,
+    ) -> Result<(), Cancelled>
+    where
+        F: Fn(usize, &mut TaskContext<'_>) + Sync,
+    {
+        par_for_each_core(&self.core, Some(self), n, opts, false, adaptive_grain, f)
     }
 
     /// Deterministically evaluate `f(i, &mut ctx) -> R` for `i in 0..n` in canonical `0..n` order.
@@ -723,7 +737,7 @@ impl WorkScheduler {
             ..DispatchOptions::default()
         };
         with_ambient_context(priority, CancelToken::None, || {
-            self.par_map_indexed_cancellable(n, opts, f)
+            self.par_map_indexed_cancellable_inner(n, opts, true, f)
         })
         .expect("non-cancellable par_map_indexed cannot be cancelled")
     }
@@ -738,6 +752,20 @@ impl WorkScheduler {
         &self,
         n: usize,
         opts: DispatchOptions,
+        f: F,
+    ) -> Result<Vec<R>, Cancelled>
+    where
+        R: Send,
+        F: Fn(usize, &mut TaskContext<'_>) -> R + Sync,
+    {
+        self.par_map_indexed_cancellable_inner(n, opts, false, f)
+    }
+
+    pub(super) fn par_map_indexed_cancellable_inner<R, F>(
+        &self,
+        n: usize,
+        opts: DispatchOptions,
+        adaptive_grain: bool,
         f: F,
     ) -> Result<Vec<R>, Cancelled>
     where
@@ -781,7 +809,7 @@ impl WorkScheduler {
             armed: true,
         };
 
-        let res = self.par_for_each_with_options(n, opts, |i, ctx| {
+        let res = self.par_for_each_with_options_inner(n, opts, adaptive_grain, |i, ctx| {
             let val = f(i, ctx);
             // SAFETY: each index `i` in `0..n` is claimed at most once across all workers,
             // and `Cleanup` holds only a raw pointer rather than a conflicting `&mut` slice.
@@ -866,6 +894,7 @@ impl WorkScheduler {
             Some(self),
             n,
             inner_opts,
+            false,
             false,
             false,
             |start, end, ctx| {
@@ -999,6 +1028,7 @@ impl WorkScheduler {
                 Some(self),
                 n,
                 inner_opts,
+                false,
                 false,
                 false,
                 |start, end, ctx| {

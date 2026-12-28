@@ -23,10 +23,13 @@ use std::time::Duration;
 /// leading `/` within macOS's `PSHMNAMLEN = 31` limit).
 pub const MAX_SHM_NAME_LEN: usize = 28;
 
-/// Minimum mapping size (`2 MiB`) at which `ShmBulkArena` / `ShmRegion` requests OS 2 MiB huge
-/// pages (`MADV_HUGEPAGE` on Linux; best-effort `SEC_LARGE_PAGES` / `FILE_MAP_LARGE_PAGES`
-/// fallback on Windows) to eliminate L2 DTLB page-table walks.
-#[cfg(all(any(target_os = "linux", target_os = "windows"), not(miri)))]
+/// Minimum mapping size (`2 MiB`) at which `ShmBulkArena` / `ShmRegion` requests OS huge-page
+/// or prefault VM advice (`MADV_HUGEPAGE` on Linux; best-effort `MADV_WILLNEED` prefault on
+/// macOS; best-effort `SEC_LARGE_PAGES` / `FILE_MAP_LARGE_PAGES` fallback on Windows).
+#[cfg(all(
+    any(target_os = "linux", target_os = "macos", target_os = "windows"),
+    not(miri)
+))]
 const SHM_HUGE_PAGE_BYTES: usize = 2 * 1024 * 1024;
 
 /// Default ring capacity / bulk transfer threshold (`48 MiB`, matching `L3 / 2` on 96 MiB 3D
@@ -283,7 +286,9 @@ impl ShmRegion {
 
     /// Return `true` if OS `2 MiB` huge pages were applied or advised for this mapping
     /// (`MADV_HUGEPAGE` succeeded on Linux, or `SEC_LARGE_PAGES` / `FILE_MAP_LARGE_PAGES`
-    /// succeeded on Windows).
+    /// succeeded on Windows). On macOS, `>= 2 MiB` mappings still apply best-effort
+    /// `madvise(..., MADV_WILLNEED)` prefaulting while reporting `false` because XNU `shm_open`
+    /// `MAP_SHARED` mappings do not back with 2 MiB superpages.
     #[inline]
     pub const fn uses_huge_pages(&self) -> bool {
         self.inner.uses_huge_pages()
@@ -712,7 +717,8 @@ impl ShmBulkArena {
     }
 
     /// Return `true` if `2 MiB` huge pages were applied or advised on this arena's OS mapping
-    /// (`MADV_HUGEPAGE` on Linux when `>= 2 MiB`; best-effort `SEC_LARGE_PAGES` on Windows).
+    /// (`MADV_HUGEPAGE` on Linux when `>= 2 MiB`; best-effort `SEC_LARGE_PAGES` on Windows;
+    /// macOS applies best-effort `MADV_WILLNEED` prefaulting while reporting `false`).
     #[inline]
     pub const fn uses_huge_pages(&self) -> bool {
         self.region.uses_huge_pages()
@@ -1106,10 +1112,11 @@ struct PlatformShm {
 }
 
 #[cfg(all(target_os = "linux", not(miri)))]
-fn advise_linux_huge_pages(ptr: *mut std::ffi::c_void, byte_len: usize) -> bool {
+fn advise_unix_bulk_pages(ptr: *mut std::ffi::c_void, byte_len: usize) -> bool {
     if byte_len < SHM_HUGE_PAGE_BYTES {
         return false;
     }
+
     const MADV_HUGEPAGE: std::ffi::c_int = 14;
     unsafe extern "C" {
         fn madvise(
@@ -1118,14 +1125,39 @@ fn advise_linux_huge_pages(ptr: *mut std::ffi::c_void, byte_len: usize) -> bool 
             advice: std::ffi::c_int,
         ) -> std::ffi::c_int;
     }
+
     // SAFETY: `ptr` was returned page-aligned by `mmap` with mapped length `byte_len`;
     // `MADV_HUGEPAGE` is strictly advisory and never invalidates the mapping on failure.
     unsafe { madvise(ptr, byte_len, MADV_HUGEPAGE) == 0 }
 }
 
-#[cfg(all(unix, not(target_os = "linux"), not(miri)))]
+#[cfg(all(target_os = "macos", not(miri)))]
+fn advise_unix_bulk_pages(ptr: *mut std::ffi::c_void, byte_len: usize) -> bool {
+    if byte_len < SHM_HUGE_PAGE_BYTES {
+        return false;
+    }
+
+    // XNU restricts `VM_FLAGS_SUPERPAGE_SIZE_2MB` to `MAP_ANON` (not `MAP_SHARED` `shm_open`
+    // file-backed descriptors, and unsupported on arm64). Best-effort `MADV_WILLNEED` prefaults
+    // and advises keeping `>= 2 MiB` bulk arenas resident without failing mapping creation.
+    const MADV_WILLNEED: std::ffi::c_int = 3;
+    unsafe extern "C" {
+        fn madvise(
+            addr: *mut std::ffi::c_void,
+            length: usize,
+            advice: std::ffi::c_int,
+        ) -> std::ffi::c_int;
+    }
+
+    // SAFETY: `ptr` was returned page-aligned by `mmap` with mapped length `byte_len`;
+    // `MADV_WILLNEED` is strictly advisory and never invalidates the mapping on failure.
+    let _ = unsafe { madvise(ptr, byte_len, MADV_WILLNEED) };
+    false
+}
+
+#[cfg(all(unix, not(any(target_os = "linux", target_os = "macos")), not(miri)))]
 #[inline]
-fn advise_linux_huge_pages(_ptr: *mut std::ffi::c_void, _byte_len: usize) -> bool {
+fn advise_unix_bulk_pages(_ptr: *mut std::ffi::c_void, _byte_len: usize) -> bool {
     false
 }
 
@@ -1241,7 +1273,7 @@ impl PlatformShm {
             });
         }
 
-        let huge_pages = advise_linux_huge_pages(mapped, byte_len);
+        let huge_pages = advise_unix_bulk_pages(mapped, byte_len);
 
         Ok(Self {
             ptr: mapped.cast::<u8>(),
@@ -1377,7 +1409,7 @@ impl PlatformShm {
             });
         }
 
-        let huge_pages = advise_linux_huge_pages(mapped, byte_len);
+        let huge_pages = advise_unix_bulk_pages(mapped, byte_len);
 
         Ok(Self {
             ptr: mapped.cast::<u8>(),
