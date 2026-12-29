@@ -6,6 +6,13 @@
 //! [`BlobStoreBackend`] trait seam.
 #![forbid(unsafe_code)]
 
+pub mod fastcdc;
+
+pub use fastcdc::{
+    CHUNKED_MANIFEST_MAGIC, ChunkRef, ChunkedBlobManifest, DeltaSyncReport, FastCdcConfig,
+    chunk_slice, compress_chunk, decompress_chunk, diff_missing_chunks, reassemble_from_chunks,
+};
+
 use crate::blob::STREAM_CHUNK_BYTES;
 use crate::crypto::{EncryptedEnvelope, EnvelopeKey, aead_open, aead_seal};
 use crate::policy::RetentionPolicy;
@@ -274,6 +281,8 @@ pub struct LocalCas {
     persistent: Arc<BlobStore>,
     ephemeral: Arc<BlobStore>,
     target_index: RwLock<HashMap<BlobDigest, BlobDigest>>,
+    manifest_deps: RwLock<HashMap<BlobDigest, Vec<BlobDigest>>>,
+    compressed_index: RwLock<HashMap<BlobDigest, (BlobDigest, u32, bool)>>,
     pins: RwLock<BTreeMap<String, BTreeSet<BlobDigest>>>,
     lru_ticks: RwLock<HashMap<BlobDigest, AtomicU64>>,
     access_clock: AtomicU64,
@@ -287,6 +296,8 @@ impl LocalCas {
             persistent: Arc::new(BlobStore::in_memory()),
             ephemeral: Arc::new(BlobStore::in_memory()),
             target_index: RwLock::new(HashMap::new()),
+            manifest_deps: RwLock::new(HashMap::new()),
+            compressed_index: RwLock::new(HashMap::new()),
             pins: RwLock::new(BTreeMap::new()),
             lru_ticks: RwLock::new(HashMap::new()),
             access_clock: AtomicU64::new(1),
@@ -304,6 +315,8 @@ impl LocalCas {
             persistent: Arc::new(BlobStore::with_disk_dir(dir)),
             ephemeral: Arc::new(BlobStore::in_memory()),
             target_index: RwLock::new(HashMap::new()),
+            manifest_deps: RwLock::new(HashMap::new()),
+            compressed_index: RwLock::new(HashMap::new()),
             pins: RwLock::new(loaded_pins),
             lru_ticks: RwLock::new(HashMap::new()),
             access_clock: AtomicU64::new(1),
@@ -396,10 +409,26 @@ impl LocalCas {
         Ok(removed)
     }
 
-    /// Return `true` if `digest` is currently protected by at least one named retention pin tag.
+    /// Return `true` if `digest` is currently protected by at least one named retention pin tag
+    /// (directly or transitively through a pinned [`ChunkedBlobManifest`]).
     pub fn is_pinned(&self, digest: &BlobDigest) -> bool {
-        let guard = self.pins.read().unwrap_or_else(|e| e.into_inner());
-        guard.values().any(|set| set.contains(digest))
+        let roots: Vec<BlobDigest> = {
+            let guard = self.pins.read().unwrap_or_else(|e| e.into_inner());
+            if guard.values().any(|set| set.contains(digest)) {
+                return true;
+            }
+            guard.values().flat_map(|s| s.iter().copied()).collect()
+        };
+
+        for root in roots {
+            if let Some(deps) = self.chunked_manifest_deps(&root)
+                && deps.contains(digest)
+            {
+                return true;
+            }
+        }
+
+        false
     }
 
     /// Snapshot all active named retention pin tags and their protected digests.
@@ -437,11 +466,21 @@ impl LocalCas {
     }
 
     fn gc_with_target_quota(&self, target_quota: Option<u64>) -> Result<CasGcReport, ClusterError> {
-        // Mark phase: collect all pinned roots.
-        let pinned_set: HashSet<BlobDigest> = {
+        // Mark phase: collect all pinned roots and expand transitive chunk dependencies of any
+        // pinned `ChunkedBlobManifest` so GC never reclaims live FastCDC chunks.
+        let mut pinned_set: HashSet<BlobDigest> = {
             let guard = self.pins.read().unwrap_or_else(|e| e.into_inner());
             guard.values().flat_map(|s| s.iter().copied()).collect()
         };
+
+        let roots: Vec<BlobDigest> = pinned_set.iter().copied().collect();
+        for root in roots {
+            if let Some(deps) = self.chunked_manifest_deps(&root) {
+                for dep in deps {
+                    pinned_set.insert(dep);
+                }
+            }
+        }
 
         let all_blobs = self.persistent.list_digests_with_sizes();
         let lru_snapshot: HashMap<BlobDigest, u64> = {
@@ -1001,6 +1040,279 @@ impl LocalCas {
         };
         self.touch_lru(bin_digest);
         self.persistent.get(&bin_digest)
+    }
+
+    /// Partition `data` with normalized Gear-hash `FastCDC`, optionally compress compressible
+    /// chunks with automatic passthrough for incompressible chunks, store all chunks and the
+    /// canonical [`ChunkedBlobManifest`] under `retention`, and return
+    /// `(manifest_digest, manifest)`.
+    ///
+    /// Pinning `manifest_digest` via [`Self::pin_tag`] (or [`Self::pin_chunked_blob`])
+    /// automatically protects both the manifest and every chunk it references during garbage
+    /// collection.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ClusterError::Protocol`] if `config` is invalid.
+    pub fn put_chunked_blob(
+        &self,
+        data: &[u8],
+        config: &FastCdcConfig,
+        retention: RetentionPolicy,
+    ) -> Result<(BlobDigest, ChunkedBlobManifest), ClusterError> {
+        let mut manifest = chunk_slice(data, config)?;
+        let mut processed: HashMap<BlobDigest, (BlobDigest, u32, bool)> =
+            HashMap::with_capacity(manifest.chunks.len());
+
+        for chunk in &mut manifest.chunks {
+            if let Some(&(stored_digest, stored_len, compressed)) = processed.get(&chunk.digest) {
+                chunk.stored_digest = stored_digest;
+                chunk.stored_len = stored_len;
+                chunk.compressed = compressed;
+                continue;
+            }
+
+            let slice = chunk.slice(data).ok_or_else(|| ClusterError::Protocol {
+                message: "FastCDC chunk bounds out of range".into(),
+            })?;
+
+            if config.compress_chunks {
+                let cached = {
+                    let guard = self
+                        .compressed_index
+                        .read()
+                        .unwrap_or_else(|e| e.into_inner());
+                    guard.get(&chunk.digest).copied()
+                };
+
+                if let Some((stored_digest, stored_len, compressed)) = cached
+                    && self.contains(&stored_digest)
+                {
+                    self.touch_lru(stored_digest);
+                    chunk.stored_digest = stored_digest;
+                    chunk.stored_len = stored_len;
+                    chunk.compressed = compressed;
+                } else {
+                    let encoded = compress_chunk(slice);
+                    if encoded.len() < slice.len() {
+                        let stored_len =
+                            u32::try_from(encoded.len()).map_err(|_| ClusterError::Protocol {
+                                message: "compressed chunk length exceeds u32".into(),
+                            })?;
+                        let stored_digest = self.put_with_retention(encoded, retention);
+                        chunk.stored_digest = stored_digest;
+                        chunk.stored_len = stored_len;
+                        chunk.compressed = true;
+                    } else {
+                        if !self.contains(&chunk.digest) {
+                            let _ = self.put_with_retention(slice.to_vec(), retention);
+                        } else {
+                            self.touch_lru(chunk.digest);
+                        }
+                        chunk.stored_digest = chunk.digest;
+                        chunk.stored_len = chunk.raw_len;
+                        chunk.compressed = false;
+                    }
+
+                    let mut guard = self
+                        .compressed_index
+                        .write()
+                        .unwrap_or_else(|e| e.into_inner());
+                    guard.insert(
+                        chunk.digest,
+                        (chunk.stored_digest, chunk.stored_len, chunk.compressed),
+                    );
+                }
+            } else {
+                if !self.contains(&chunk.digest) {
+                    let _ = self.put_with_retention(slice.to_vec(), retention);
+                } else {
+                    self.touch_lru(chunk.digest);
+                }
+                chunk.stored_digest = chunk.digest;
+                chunk.stored_len = chunk.raw_len;
+                chunk.compressed = false;
+            }
+
+            processed.insert(
+                chunk.digest,
+                (chunk.stored_digest, chunk.stored_len, chunk.compressed),
+            );
+        }
+
+        let manifest_bytes = manifest.to_bytes();
+        let manifest_digest = self.put_with_retention(manifest_bytes, retention);
+        self.register_manifest_deps(manifest_digest, manifest.unique_stored_digests());
+
+        Ok((manifest_digest, manifest))
+    }
+
+    /// Retrieve and decode a stored [`ChunkedBlobManifest`] by `manifest_digest`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ClusterError::Protocol`] if the stored bytes are not a valid manifest.
+    pub fn get_chunked_manifest(
+        &self,
+        manifest_digest: &BlobDigest,
+    ) -> Result<Option<ChunkedBlobManifest>, ClusterError> {
+        let Some(raw) = self.get_plain(manifest_digest) else {
+            return Ok(None);
+        };
+
+        let manifest = ChunkedBlobManifest::from_bytes(&raw)?;
+        self.register_manifest_deps(*manifest_digest, manifest.unique_stored_digests());
+        Ok(Some(manifest))
+    }
+
+    /// Reconstruct a chunked blob from its stored [`ChunkedBlobManifest`] and chunks, verifying
+    /// every chunk's `SHA-256` and the full reassembled blob's `SHA-256`.
+    ///
+    /// Returns `Ok(None)` if `manifest_digest` is not present in this store.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ClusterError::Protocol`] if the manifest or any referenced chunk is missing or
+    /// malformed, or [`ClusterError::DigestMismatch`] on integrity failure.
+    pub fn get_chunked_blob(
+        &self,
+        manifest_digest: &BlobDigest,
+    ) -> Result<Option<Vec<u8>>, ClusterError> {
+        let Some(manifest) = self.get_chunked_manifest(manifest_digest)? else {
+            return Ok(None);
+        };
+
+        let rebuilt = reassemble_from_chunks(&manifest, |chunk| {
+            self.get_plain(&chunk.stored_digest)
+                .ok_or_else(|| ClusterError::Protocol {
+                    message: format!(
+                        "missing FastCDC chunk {} (stored {}) in LocalCas",
+                        chunk.digest, chunk.stored_digest
+                    ),
+                })
+        })?;
+
+        Ok(Some(rebuilt))
+    }
+
+    /// Return the unique CAS chunk `stored_digest`s referenced by `manifest` that are absent from
+    /// this [`LocalCas`].
+    pub fn missing_chunk_digests(&self, manifest: &ChunkedBlobManifest) -> Vec<BlobDigest> {
+        let mut seen = HashSet::new();
+        let mut missing = Vec::new();
+
+        for chunk in &manifest.chunks {
+            if !self.contains(&chunk.stored_digest) && seen.insert(chunk.stored_digest) {
+                missing.push(chunk.stored_digest);
+            }
+        }
+
+        missing
+    }
+
+    /// Synchronize only the missing chunks (and manifest if absent) of `manifest` from `peer` into
+    /// `self` under `retention`, verifying every transferred chunk's `SHA-256` and returning a
+    /// [`DeltaSyncReport`] with exact wire-byte transfer telemetry.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ClusterError::Protocol`] if `peer` is missing a required chunk,
+    /// [`ClusterError::DigestMismatch`] if a transferred chunk fails `SHA-256` verification, or
+    /// [`ClusterError::Io`] on storage failure.
+    pub fn sync_delta_from_peer<B: BlobStoreBackend + ?Sized>(
+        &self,
+        peer: &B,
+        manifest: &ChunkedBlobManifest,
+        retention: RetentionPolicy,
+    ) -> Result<DeltaSyncReport, ClusterError> {
+        let missing = self.missing_chunk_digests(manifest);
+        let mut bytes_transferred = 0u64;
+
+        for digest in &missing {
+            let payload = peer.get(digest)?.ok_or_else(|| ClusterError::Protocol {
+                message: format!("peer missing FastCDC chunk {digest}"),
+            })?;
+
+            let actual = BlobDigest::compute(&payload);
+            if actual != *digest {
+                return Err(ClusterError::DigestMismatch {
+                    expected: *digest,
+                    actual,
+                });
+            }
+
+            bytes_transferred = bytes_transferred.saturating_add(payload.len() as u64);
+            let _ = self.put_with_retention(payload.to_vec(), retention);
+        }
+
+        let manifest_bytes = manifest.to_bytes();
+        let manifest_digest = BlobDigest::compute(&manifest_bytes);
+
+        if !self.contains(&manifest_digest) {
+            bytes_transferred = bytes_transferred.saturating_add(manifest_bytes.len() as u64);
+            let _ = self.put_with_retention(manifest_bytes, retention);
+        } else {
+            self.touch_lru(manifest_digest);
+        }
+
+        self.register_manifest_deps(manifest_digest, manifest.unique_stored_digests());
+
+        let chunks_transferred = missing.len();
+        let total_chunks = manifest.chunks.len();
+        let chunks_reused = total_chunks.saturating_sub(chunks_transferred);
+
+        Ok(DeltaSyncReport {
+            blob_digest: manifest.blob_digest,
+            manifest_digest,
+            total_chunks,
+            chunks_transferred,
+            chunks_reused,
+            bytes_transferred,
+            total_logical_bytes: manifest.total_bytes,
+        })
+    }
+
+    /// Pin a chunked blob's manifest and every chunk it references under retention tag `tag`.
+    ///
+    /// # Errors
+    ///
+    /// Propagates errors from [`Self::pin_tag`].
+    pub fn pin_chunked_blob(
+        &self,
+        tag: impl Into<String>,
+        manifest: &ChunkedBlobManifest,
+    ) -> Result<(), ClusterError> {
+        let all = manifest.all_cas_digests();
+        let manifest_digest = all[0];
+        self.register_manifest_deps(manifest_digest, all[1..].to_vec());
+        self.pin_tag(tag, &all)
+    }
+
+    fn register_manifest_deps(&self, manifest_digest: BlobDigest, deps: Vec<BlobDigest>) {
+        let mut guard = self
+            .manifest_deps
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
+        guard.insert(manifest_digest, deps);
+    }
+
+    fn chunked_manifest_deps(&self, digest: &BlobDigest) -> Option<Vec<BlobDigest>> {
+        {
+            let guard = self.manifest_deps.read().unwrap_or_else(|e| e.into_inner());
+            if let Some(deps) = guard.get(digest) {
+                return Some(deps.clone());
+            }
+        }
+
+        let raw = self.persistent.get(digest)?;
+        if !ChunkedBlobManifest::is_manifest_bytes(&raw) {
+            return None;
+        }
+
+        let manifest = ChunkedBlobManifest::from_bytes(&raw).ok()?;
+        let deps = manifest.unique_stored_digests();
+        self.register_manifest_deps(*digest, deps.clone());
+        Some(deps)
     }
 
     /// Immediately wipe all [`RetentionPolicy::RamOnly`] blobs (e.g. on `ttl_job_end`).

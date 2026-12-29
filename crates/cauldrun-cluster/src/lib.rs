@@ -19,6 +19,7 @@ mod fuzz_hooks;
 mod http_cas;
 mod mdns;
 mod pairing;
+mod panel_cache;
 mod policy;
 mod protocol;
 mod pull;
@@ -27,7 +28,10 @@ mod worker;
 
 pub use blob::{BlobDigest, BlobStore, BlobStoreStats, STREAM_CHUNK_BYTES};
 pub use cas::{
-    BlobStoreBackend, CasGcReport, LocalCas, ResumableUpload, TargetArtifactKey, host_target_triple,
+    BlobStoreBackend, CHUNKED_MANIFEST_MAGIC, CasGcReport, ChunkRef, ChunkedBlobManifest,
+    DeltaSyncReport, FastCdcConfig, LocalCas, ResumableUpload, TargetArtifactKey, chunk_slice,
+    compress_chunk, decompress_chunk, diff_missing_chunks, host_target_triple,
+    reassemble_from_chunks,
 };
 pub use client::{ClusterCancelToken, ClusterClient, ClusterJob, ClusterJobReport};
 pub use crypto::{
@@ -57,6 +61,7 @@ pub use pairing::{
     PairingClient, PairingGrant, PairingServer, PairingSession, Spake2CoordinatorExchange,
     Spake2WorkerHandshake, validate_six_digit_pin,
 };
+pub use panel_cache::{PanelCacheStats, PanelKey, PanelLease, SingleTransferPanelBuffer};
 pub use policy::{
     ArtifactPolicy, AttestedClaims, AttestedIdentity, DefaultPolicyEngine, LabelSelector,
     NodeProvisioner, PolicyEngine, ProvisionRequest, ProvisionedNode, RetentionPolicy,
