@@ -24,6 +24,7 @@ pub mod memory;
 pub mod scratch;
 pub mod shm;
 pub mod trace;
+pub mod wisdom;
 
 #[cfg(feature = "alloc")]
 pub use dyn_stack::MemBuffer;
@@ -69,6 +70,7 @@ pub use shm::{
     decode_frame_header, encode_frame_header, ring_read_bytes, ring_wrap_segments,
     ring_write_bytes,
 };
+pub use wisdom::{HARDWARE_WISDOM_SCHEMA_VERSION, HardwareWisdom, HostFingerprint, WisdomStr};
 
 #[cfg(all(doctest, feature = "alloc"))]
 #[doc = include_str!("../README.md")]

@@ -17,6 +17,7 @@ pub mod sme2;
 pub mod thermal;
 pub mod topology;
 pub mod trace;
+pub mod wisdom;
 
 pub use arbiter::{
     ArbiterMode, ArbiterStatsSnapshot, BatchDispatchLimits, DEFAULT_INTERACTIVE_LEASE_TTL_MS,
@@ -31,8 +32,9 @@ pub use calibrate::{
 };
 pub use cauldrun_core::{
     CoprocessorThresholds, DeterministicBackend, DeterministicFold, Executor, Fission,
-    KernelPreference, LANE_ALIGN, MatrixUnitGovernor, MatrixUnitLease, MemBuffer, MemStack,
-    MemoryBudget, MemoryBudgetExceeded, MemoryReservation, ParallelBackend, ScratchMode, StackReq,
+    HARDWARE_WISDOM_SCHEMA_VERSION, HardwareWisdom, HostFingerprint, KernelPreference, LANE_ALIGN,
+    MatrixUnitGovernor, MatrixUnitLease, MemBuffer, MemStack, MemoryBudget, MemoryBudgetExceeded,
+    MemoryReservation, ParallelBackend, ScratchMode, StackReq, WisdomStr,
     fission_scratch_req_for_lanes,
 };
 pub use checkpoint::{ActiveWorkerGuard, CheckpointHook, PauseBarrier};
@@ -75,6 +77,11 @@ pub use topology::{
 pub use trace::{
     HardwareUnit, RooflineBound, RooflineConfig, RooflineKernelSummary, RooflineRecorder,
     RooflineReport, RooflineSample, RooflineSampleMetrics, RooflineScope,
+};
+pub use wisdom::{
+    calibrate_hardware_wisdom, calibrate_hardware_wisdom_with_gpu, default_hardware_wisdom_path,
+    detect_host_fingerprint, load_hardware_wisdom, load_or_calibrate_hardware_wisdom,
+    load_or_calibrate_hardware_wisdom_with_gpu, save_hardware_wisdom_atomic,
 };
 
 #[cfg(doctest)]

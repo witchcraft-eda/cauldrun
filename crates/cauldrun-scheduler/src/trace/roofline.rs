@@ -146,6 +146,16 @@ impl RooflineConfig {
         )
     }
 
+    /// Derive a calibrated [`RooflineConfig`] directly from an empirically measured
+    /// [`cauldrun_core::HardwareWisdom`] profile.
+    pub fn from_wisdom(wisdom: &cauldrun_core::HardwareWisdom) -> Self {
+        Self::new(
+            wisdom.simd_peak_gflops,
+            wisdom.matrix_peak_gflops,
+            wisdom.stream_triad_gbps,
+        )
+    }
+
     /// Attach a GPU compute peak ceiling in GFLOP/s.
     #[must_use]
     #[inline]

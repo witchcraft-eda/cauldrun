@@ -14,6 +14,7 @@ pub use cauldrun_core::ds;
 pub use cauldrun_core::hash;
 pub use cauldrun_core::shm as shm_layout;
 pub use cauldrun_core::trace;
+pub use cauldrun_core::wisdom;
 
 #[cfg(feature = "scheduler")]
 pub use cauldrun_scheduler as scheduler;
@@ -33,14 +34,15 @@ pub use cauldrun_core::{
     Cancelled, ComputeArena, ComputeBackendKind, ComputeBuffer, ComputeDevice, ComputeDeviceInfo,
     ComputeDispatchReceipt, ComputeError, ComputeFlight, ComputeGraph, ComputeGrid,
     ComputePipeline, CoprocessorThresholds, DeterministicBackend, DeterministicFold,
-    DeviceScheduler, Executor, Fission, GpuDeviceSlot, GpuDispatchRequest, HeterogeneousProfile,
-    HeterogeneousSplit, HeterogeneousSplitter, HeterogeneousWorkload, JobPriority,
-    KernelPreference, LANE_ALIGN, MatrixUnitGovernor, MatrixUnitLease, MemBuffer, MemStack,
-    MemoryArchitecture, MemoryBudget, MemoryBudgetExceeded, MemoryReservation, MultiGpuBalancer,
-    ParallelBackend, SHM_ARBITER_MAGIC, SHM_ARBITER_PAGE_BYTES, SHM_ARBITER_VERSION,
-    SHM_FRAME_HEADER_BYTES, SHM_HEADER_ALIGN, SHM_HEADER_BYTES, SHM_KIND_BULK, SHM_KIND_RING,
-    SHM_MIN_CAPACITY_BYTES, SHM_RING_MAGIC, SHM_RING_VERSION, Scratch, ScratchError, ScratchMode,
-    Sha256, ShmArbiterPage, ShmArbiterSnapshot, ShmError, ShmRingHeader, StackReq, c64_to_dsc,
+    DeviceScheduler, Executor, Fission, GpuDeviceSlot, GpuDispatchRequest,
+    HARDWARE_WISDOM_SCHEMA_VERSION, HardwareWisdom, HeterogeneousProfile, HeterogeneousSplit,
+    HeterogeneousSplitter, HeterogeneousWorkload, HostFingerprint, JobPriority, KernelPreference,
+    LANE_ALIGN, MatrixUnitGovernor, MatrixUnitLease, MemBuffer, MemStack, MemoryArchitecture,
+    MemoryBudget, MemoryBudgetExceeded, MemoryReservation, MultiGpuBalancer, ParallelBackend,
+    SHM_ARBITER_MAGIC, SHM_ARBITER_PAGE_BYTES, SHM_ARBITER_VERSION, SHM_FRAME_HEADER_BYTES,
+    SHM_HEADER_ALIGN, SHM_HEADER_BYTES, SHM_KIND_BULK, SHM_KIND_RING, SHM_MIN_CAPACITY_BYTES,
+    SHM_RING_MAGIC, SHM_RING_VERSION, Scratch, ScratchError, ScratchMode, Sha256, ShmArbiterPage,
+    ShmArbiterSnapshot, ShmError, ShmRingHeader, StackReq, WisdomStr, c64_to_dsc,
     checked_c64_to_dsc, checked_f64_to_ds, ds_to_f64, dsc_to_c64, f64_to_ds,
     fission_scratch_req_for_lanes,
 };
@@ -68,20 +70,22 @@ pub use cauldrun_scheduler::{
     RooflineSampleMetrics, RooflineScope, SchedulerPartition, SchedulerPolicy,
     SchedulerStatsSnapshot, Scope, ShmArbiter, ShmBulkArena, ShmRegion, ShmRing, Sme2Governor,
     Sme2Permit, Sme2StatsSnapshot, TaskContext, ThermalState, ThreadPool, ThreadQos, WorkScheduler,
-    available_system_memory_bytes, calibrate_host_cpu, calibrate_host_fresh_with_gpu,
-    calibrate_host_fresh_with_metrics, calibrate_host_with_cache,
-    calibrate_host_with_metrics_cache, classify_gpu_yield_state, current_ambient_cancel,
-    current_ambient_priority, current_lane_cap, current_nested_lane_budget,
-    current_thread_allowed_cpus, default_host_profile_cache_path, default_os_gpu_yield_probe,
-    detect_gpu_busy_percent, detect_host_gpu_yield_state, detect_linux_rapl_power_limit_uw,
-    detect_power_source, detect_thermal_state, first_touch_chunk_bytes, global_lane_cap,
-    is_ambient_cancelled, is_in_parallel_scope, os_page_size, parse_linux_gpu_busy_percent,
+    available_system_memory_bytes, calibrate_hardware_wisdom, calibrate_hardware_wisdom_with_gpu,
+    calibrate_host_cpu, calibrate_host_fresh_with_gpu, calibrate_host_fresh_with_metrics,
+    calibrate_host_with_cache, calibrate_host_with_metrics_cache, classify_gpu_yield_state,
+    current_ambient_cancel, current_ambient_priority, current_lane_cap, current_nested_lane_budget,
+    current_thread_allowed_cpus, default_hardware_wisdom_path, default_host_profile_cache_path,
+    default_os_gpu_yield_probe, detect_gpu_busy_percent, detect_host_fingerprint,
+    detect_host_gpu_yield_state, detect_linux_rapl_power_limit_uw, detect_power_source,
+    detect_thermal_state, first_touch_chunk_bytes, global_lane_cap, is_ambient_cancelled,
+    is_in_parallel_scope, load_hardware_wisdom, load_or_calibrate_hardware_wisdom,
+    load_or_calibrate_hardware_wisdom_with_gpu, os_page_size, parse_linux_gpu_busy_percent,
     parse_linux_meminfo_available_bytes, parse_linux_power_supply, parse_linux_rapl_uw,
     parse_linux_thermal_millic, parse_windows_gpu_engine_busy_pct, pin_current_thread_to_cpus,
     recommended_performance_lanes, register_desktop_gpu_yield_probe, sample_host_idle_telemetry,
-    set_current_thread_qos, set_global_lane_cap, shared_clock_now_ns, system_idle_duration,
-    system_memory_budget, try_yield_one_pending_task, with_ambient_context, with_lane_cap,
-    with_serial_scope,
+    save_hardware_wisdom_atomic, set_current_thread_qos, set_global_lane_cap, shared_clock_now_ns,
+    system_idle_duration, system_memory_budget, try_yield_one_pending_task, with_ambient_context,
+    with_lane_cap, with_serial_scope,
 };
 
 /// Calibrate (or load from `~/.cache/cauldrun/host_profile.json`) the host's empirical
@@ -186,6 +190,38 @@ fn detected_primary_gpu_name() -> alloc::string::String {
     }
 
     alloc::string::String::from("none")
+}
+
+#[cfg(feature = "scheduler")]
+fn detected_primary_gpu_is_uma() -> bool {
+    #[cfg(feature = "metal")]
+    if cauldrun_metal::MetalContext::global().is_some() {
+        return true;
+    }
+
+    #[cfg(feature = "hip")]
+    if let Some(ctx) = cauldrun_hip::HipContext::global() {
+        return ctx.device_info().unified_memory;
+    }
+
+    cfg!(target_vendor = "apple")
+}
+
+/// Load or calibrate the host's unified [`HardwareWisdom`] profile at `~/.witchcraft/hw_wisdom.json`
+/// (or `CAULDRUN_HW_WISDOM_PATH`), probing the live Metal or HIP GPU identity automatically.
+///
+/// Cache hits return in `< 1 ms`; cold calibration completes in `< 300 ms`.
+#[cfg(feature = "scheduler")]
+pub fn load_or_calibrate_host_wisdom() -> HardwareWisdom {
+    let sched = WorkScheduler::global();
+    let gpu_name = detected_primary_gpu_name();
+    let gpu_is_uma = detected_primary_gpu_is_uma();
+
+    if let Some(path) = default_hardware_wisdom_path() {
+        load_or_calibrate_hardware_wisdom_with_gpu(sched, &path, &gpu_name, gpu_is_uma).0
+    } else {
+        calibrate_hardware_wisdom_with_gpu(sched, &gpu_name, gpu_is_uma)
+    }
 }
 
 #[cfg(feature = "metal")]
@@ -293,5 +329,36 @@ mod tests {
             .expect("reduction completes");
 
         assert_eq!(sum, (0..128).sum::<usize>());
+
+        let wisdom = calibrate_hardware_wisdom(sched);
+        let cfg = RooflineConfig::from_wisdom(&wisdom);
+        let recorder = RooflineRecorder::with_capacity(cfg, 16);
+        recorder.record(RooflineSample::new(
+            "facade_smoke",
+            1_000,
+            1_000,
+            100,
+            HardwareUnit::CpuSimd,
+        ));
+        assert_eq!(recorder.report().sample_count, 1);
+    }
+
+    #[cfg(feature = "cluster")]
+    #[test]
+    fn facade_cluster_cr23_cr25_reexports_work() {
+        let cfg = FastCdcConfig::fine_grained();
+        let manifest = chunk_slice(b"cauldrun-facade-fastcdc-check", &cfg).expect("chunk_slice");
+        assert_eq!(manifest.total_bytes, 29);
+
+        let panel_buf = SingleTransferPanelBuffer::with_capacity(4);
+        let lease = panel_buf
+            .get_or_fetch(PanelKey::new(1, 1), 1, || Ok::<_, ()>(std::vec![1u8, 2, 3]))
+            .expect("panel lease");
+        assert_eq!(lease.as_slice(), &[1, 2, 3]);
+        drop(lease);
+        assert_eq!(panel_buf.resident_panels(), 0);
+
+        let probe = SimulatedPowerThermalProbe::new(PowerThermalSnapshot::ac_nominal(0));
+        assert_eq!(probe.sample().power_source, PowerSource::AcLine);
     }
 }
