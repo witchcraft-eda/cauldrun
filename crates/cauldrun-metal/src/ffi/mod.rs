@@ -29,4 +29,13 @@ mod resources;
 #[cfg(all(target_vendor = "apple", not(miri)))]
 pub(super) use device::{DeviceInfo, RawDevice};
 #[cfg(all(target_vendor = "apple", not(miri)))]
-pub(super) use resources::{RawFlight, RawIndirectGraph, RawPipeline, RawSharedBuffer, RawTiming};
+pub(super) use objc::{
+    MTL_PURGEABLE_STATE_EMPTY, MTL_PURGEABLE_STATE_KEEP_CURRENT, MTL_PURGEABLE_STATE_NON_VOLATILE,
+    MTL_PURGEABLE_STATE_VOLATILE, MTL_RESOURCE_HAZARD_TRACKING_MODE_DEFAULT,
+    MTL_RESOURCE_HAZARD_TRACKING_MODE_TRACKED, MTL_RESOURCE_HAZARD_TRACKING_MODE_UNTRACKED,
+    MTL_RESOURCE_STORAGE_MODE_PRIVATE, MTL_RESOURCE_STORAGE_MODE_SHARED,
+};
+#[cfg(all(target_vendor = "apple", not(miri)))]
+pub(super) use resources::{
+    RawEvent, RawFlight, RawIndirectGraph, RawPipeline, RawSharedBuffer, RawTiming,
+};

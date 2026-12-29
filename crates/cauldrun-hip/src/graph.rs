@@ -2,7 +2,8 @@
 //! ([`HipGraphExec`]) eliminating per-kernel CPU dispatch overhead across iterative GPU loops.
 #![deny(unsafe_op_in_unsafe_fn)]
 
-use crate::{Dim3, HipError, HipFlight, HipKernelArgs};
+use crate::{Dim3, HipContext, HipError, HipFlight, HipKernelArgs};
+use std::fmt;
 
 #[cfg(all(any(target_os = "windows", target_os = "linux"), not(miri)))]
 mod imp {
@@ -432,3 +433,171 @@ mod imp {
 pub use imp::{HipGraph, HipGraphExec};
 #[cfg(all(any(target_os = "windows", target_os = "linux"), not(miri)))]
 pub(crate) use imp::{capture_on_flight, is_capture_recording_for, record_captured_kernel_launch};
+
+/// Replayable HIP compute command graph backed by a live [`HipGraphExec`] + dedicated
+/// [`HipFlight`], implementing [`cauldrun_core::compute::ComputeGraph`].
+///
+/// Construct an empty placeholder via [`Self::empty`], or wire a live captured graph via
+/// [`Self::from_graph`], [`Self::from_exec`], or [`Self::capture`]. On non-HIP targets (macOS,
+/// Miri) or when `CAULDRUN_DISABLE_HIP=1` is set, live constructors cleanly return
+/// [`HipError::Unavailable`].
+pub struct HipComputeGraph {
+    pass_count: usize,
+    live: Option<LiveHipComputeGraph>,
+}
+
+struct LiveHipComputeGraph {
+    exec: HipGraphExec,
+    flight: HipFlight,
+}
+
+impl fmt::Debug for HipComputeGraph {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("HipComputeGraph")
+            .field("pass_count", &self.pass_count)
+            .field("live", &self.live.is_some())
+            .field("device_id", &self.live.as_ref().map(|g| g.exec.device_id()))
+            .finish()
+    }
+}
+
+impl HipComputeGraph {
+    /// Construct an empty placeholder [`HipComputeGraph`] (calling `launch` returns
+    /// [`cauldrun_core::compute::ComputeError::Unavailable`]).
+    #[inline]
+    pub const fn empty() -> Self {
+        Self {
+            pass_count: 0,
+            live: None,
+        }
+    }
+
+    /// Instantiate and pre-upload a captured [`HipGraph`] on `ctx`, returning a live replayable
+    /// [`HipComputeGraph`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`HipError::Unavailable`] on non-HIP targets or runtimes without HIP Graphs,
+    /// [`HipError::InvalidArgument`] if `graph` belongs to a different device than `ctx`, or
+    /// [`HipError::ExecutionFailed`] if instantiation, stream creation, or upload fails.
+    ///
+    /// # Safety
+    /// Every device buffer, pinned/mapped host buffer, and compiled pipeline referenced when
+    /// `graph` was captured (or subsequently updated via [`Self::update_kernel_node_params`])
+    /// must remain alive and free of data races across every subsequent `launch` call until this
+    /// [`HipComputeGraph`] is dropped.
+    pub unsafe fn from_graph(ctx: &HipContext, graph: &HipGraph) -> Result<Self, HipError> {
+        if graph.device_id() != ctx.device_id() {
+            return Err(HipError::InvalidArgument {
+                message: "cannot build HipComputeGraph from a HipGraph on a different device"
+                    .into(),
+            });
+        }
+
+        let exec = graph.instantiate()?;
+        let flight = ctx.create_flight()?;
+        exec.upload(&flight)?;
+        flight.synchronize()?;
+
+        // SAFETY: Caller guarantees lifetime and race-freedom of captured resources until drop.
+        unsafe { Self::from_exec(exec, flight) }
+    }
+
+    /// Wrap an already-instantiated [`HipGraphExec`] and dedicated [`HipFlight`] into a live
+    /// [`HipComputeGraph`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`HipError::InvalidArgument`] if `exec` and `flight` target different devices.
+    ///
+    /// # Safety
+    /// Every device buffer, pinned/mapped host buffer, and compiled pipeline referenced by `exec`
+    /// must remain alive and free of data races across every subsequent `launch` call until this
+    /// [`HipComputeGraph`] is dropped.
+    pub unsafe fn from_exec(exec: HipGraphExec, flight: HipFlight) -> Result<Self, HipError> {
+        if exec.device_id() != flight.device_id() {
+            return Err(HipError::InvalidArgument {
+                message: "HipGraphExec and HipFlight must belong to the same HIP device".into(),
+            });
+        }
+
+        let pass_count = exec.node_count();
+
+        Ok(Self {
+            pass_count,
+            live: Some(LiveHipComputeGraph { exec, flight }),
+        })
+    }
+
+    /// Capture a sequence of asynchronous operations on `ctx`, instantiate them into a
+    /// [`HipGraphExec`], pre-upload to the GPU, and return a live [`HipComputeGraph`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`HipError::Unavailable`] on non-HIP targets, propagates any error returned by `f`,
+    /// or returns [`HipError::ExecutionFailed`] if capture, instantiation, or upload fails.
+    ///
+    /// # Safety
+    /// Every buffer and pipeline referenced inside `f` must remain alive and free of data races
+    /// across every subsequent `launch` call until the returned [`HipComputeGraph`] is dropped.
+    pub unsafe fn capture<F>(ctx: &HipContext, f: F) -> Result<Self, HipError>
+    where
+        F: FnOnce(&HipFlight) -> Result<(), HipError>,
+    {
+        let graph = ctx.capture_graph(f)?;
+        // SAFETY: Caller guarantees captured resources outlive all graph replays.
+        unsafe { Self::from_graph(ctx, &graph) }
+    }
+
+    /// Number of compute / memory nodes recorded in this graph.
+    #[inline]
+    pub const fn pass_count(&self) -> usize {
+        self.pass_count
+    }
+
+    /// Number of GPU kernel nodes recorded in this graph (`0` when empty).
+    #[inline]
+    pub fn kernel_node_count(&self) -> usize {
+        self.live
+            .as_ref()
+            .map_or(0, |live| live.exec.kernel_node_count())
+    }
+
+    /// Return `true` when backed by a live instantiated [`HipGraphExec`].
+    #[inline]
+    pub const fn is_live(&self) -> bool {
+        self.live.is_some()
+    }
+
+    /// Update the kernel arguments of captured kernel node `kernel_node_index` in place via
+    /// `hipGraphExecKernelNodeSetParams` without re-instantiating the graph.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`HipError::Unavailable`] if this graph is empty or the runtime lacks
+    /// `hipGraphExecKernelNodeSetParams`, [`HipError::InvalidArgument`] if the node index or
+    /// argument signature is invalid, or [`HipError::ExecutionFailed`] if the runtime rejects it.
+    pub fn update_kernel_node_params(
+        &mut self,
+        kernel_node_index: usize,
+        args: &HipKernelArgs,
+    ) -> Result<(), HipError> {
+        let Some(ref mut live) = self.live else {
+            return Err(HipError::Unavailable);
+        };
+
+        live.exec.update_kernel_node_params(kernel_node_index, args)
+    }
+
+    /// Replay the live [`HipGraphExec`] synchronously on its dedicated [`HipFlight`] and return
+    /// GPU elapsed execution time in milliseconds.
+    pub(crate) fn launch_live(&self) -> Result<f32, HipError> {
+        let Some(ref live) = self.live else {
+            return Err(HipError::Unavailable);
+        };
+
+        // SAFETY: The `unsafe` constructors (`from_graph`, `from_exec`, `capture`) require the
+        // caller to keep all referenced resources alive and race-free until `self` is dropped.
+        unsafe { live.exec.launch_and_sync(&live.flight) }
+    }
+}

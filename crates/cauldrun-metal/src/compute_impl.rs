@@ -50,14 +50,15 @@ impl ComputeBuffer for SharedMetalBuffer {
 
     #[inline]
     fn is_unified_memory(&self) -> bool {
-        cfg!(all(target_vendor = "apple", not(miri)))
+        cfg!(all(target_vendor = "apple", not(miri))) && self.is_cpu_accessible()
     }
 
     #[inline]
     fn as_unified_bytes(&self) -> Option<&[u8]> {
         #[cfg(all(target_vendor = "apple", not(miri)))]
         {
-            Some(self.as_slice::<u8>(self.logical_bytes()))
+            self.is_cpu_accessible()
+                .then(|| self.as_slice::<u8>(self.logical_bytes()))
         }
 
         #[cfg(not(all(target_vendor = "apple", not(miri))))]
@@ -70,6 +71,9 @@ impl ComputeBuffer for SharedMetalBuffer {
     fn as_unified_bytes_mut(&mut self) -> Option<&mut [u8]> {
         #[cfg(all(target_vendor = "apple", not(miri)))]
         {
+            if !self.is_cpu_accessible() {
+                return None;
+            }
             let len = self.logical_bytes();
             Some(self.as_mut_slice::<u8>(len))
         }
@@ -83,6 +87,12 @@ impl ComputeBuffer for SharedMetalBuffer {
     fn read_bytes(&self, dst: &mut [u8]) -> Result<(), ComputeError> {
         #[cfg(all(target_vendor = "apple", not(miri)))]
         {
+            if !self.is_cpu_accessible() {
+                return Err(ComputeError::InvalidArgument {
+                    message: "cannot read CPU bytes directly from StorageModePrivate buffer".into(),
+                });
+            }
+
             if dst.len() > self.logical_bytes() {
                 return Err(ComputeError::InvalidArgument {
                     message: format!(
@@ -225,8 +235,8 @@ impl ComputeDevice for MetalContext {
             unified_memory: unified,
             native_fp64: false,
             native_fp64_ratio: 0.0,
-            fp16_wmma: true,
-            bf16_wmma: false,
+            fp16_wmma: self.supports_fp16_wmma(),
+            bf16_wmma: self.supports_bf16_wmma(),
             wave_size: 32,
             lds_bytes_per_group: self.max_threadgroup_memory_bytes(),
             vram_bytes: ws,

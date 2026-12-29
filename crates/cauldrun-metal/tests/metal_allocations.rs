@@ -2,11 +2,13 @@
 //! `dispatch_empty_noop`, `execute_batch`, `execute_batch_timed` (with and without intra-encoder
 //! memory barriers), `dispatch_batch_async` + `wait`, `MetalComputeGraph` ICB replay
 //! (`launch_timed` and `launch_async`), and warm `SharedMetalArena` buffer leases.
+use cauldrun_core::MemoryBudget;
 use cauldrun_metal::{
-    MetalBufferBinding, MetalComputeGraph, MetalContext, MetalDispatchSpec, MtlSize,
-    SharedMetalArena,
+    METAL_PAGE_ALIGN, MetalBufferBinding, MetalComputeGraph, MetalContext, MetalDispatchSpec,
+    MetalDispatchType, MtlSize, SharedMetalArena,
 };
 use std::alloc::{GlobalAlloc, Layout, System};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst};
 
 struct Counter;
@@ -111,7 +113,15 @@ kernel void alloc_audit_bump(
     let graph = unsafe { MetalComputeGraph::new(ctx, &passes_with_barrier) }
         .expect("build MetalComputeGraph");
 
-    // Pre-warm all `OnceLock` selector/capability caches, Metal runtime pools, and arena slab.
+    // Pre-warm all `OnceLock` selector/capability caches, Metal runtime pools, and arena slabs.
+    let budget = Arc::new(MemoryBudget::new(4 * 1024 * 1024));
+    let budgeted_arena = SharedMetalArena::with_memory_budget(ctx, 1024 * 1024, budget);
+    let warm_b = budgeted_arena
+        .lease::<f32>(1024)
+        .expect("warm budgeted lease");
+    drop(warm_b);
+
+    let event = ctx.create_event().expect("create event");
     let warm_lease = arena.lease::<f32>(1024).expect("warm arena lease");
     drop(warm_lease);
     ctx.dispatch_empty_noop().expect("warm noop");
@@ -121,11 +131,24 @@ kernel void alloc_audit_bump(
         let _ = ctx
             .execute_batch_timed(&passes_with_barrier)
             .expect("warm barrier batch");
+        let _ = ctx
+            .execute_batch_concurrent(&passes_with_barrier)
+            .expect("warm concurrent batch");
         let flight = ctx
             .dispatch_batch_async(&passes_with_barrier)
             .expect("warm async batch");
         let _ = flight.is_complete();
         let _ = flight.wait().expect("warm async wait");
+        let ev_val = event.next_signal_value();
+        let ev_flight = ctx
+            .dispatch_batch_async_with_events(
+                &pass_plain,
+                None,
+                Some((&event, ev_val)),
+                MetalDispatchType::Concurrent,
+            )
+            .expect("warm event flight");
+        let _ = ev_flight.wait().expect("warm event wait");
     }
     let _ = graph.launch_timed().expect("warm graph timed");
     let g_flight = graph.launch_async().expect("warm graph async");
@@ -147,11 +170,24 @@ kernel void alloc_audit_bump(
             let _ = ctx
                 .execute_batch_timed(&passes_with_barrier)
                 .expect("steady barrier batch");
+            let _ = ctx
+                .execute_batch_concurrent(&passes_with_barrier)
+                .expect("steady concurrent batch");
             let flight = ctx
                 .dispatch_batch_async(&passes_with_barrier)
                 .expect("steady async batch");
             let _ = flight.is_complete();
             let _ = flight.wait().expect("steady async wait");
+            let ev_val = event.next_signal_value();
+            let ev_flight = ctx
+                .dispatch_batch_async_with_events(
+                    &pass_plain,
+                    None,
+                    Some((&event, ev_val)),
+                    MetalDispatchType::Concurrent,
+                )
+                .expect("steady event flight");
+            let _ = ev_flight.wait().expect("steady event wait");
         }
 
         let _ = graph.launch_timed().expect("steady graph timed");
@@ -160,6 +196,11 @@ kernel void alloc_audit_bump(
 
         let lease = arena.lease::<f32>(1024).expect("steady arena lease");
         drop(lease);
+
+        let b_lease = budgeted_arena
+            .lease_bytes(METAL_PAGE_ALIGN)
+            .expect("steady budgeted lease");
+        drop(b_lease);
     }
 
     TRACK.store(false, SeqCst);
@@ -172,8 +213,8 @@ kernel void alloc_audit_bump(
         FIRST_ALIGN.load(SeqCst)
     );
 
-    // Each of the 8 rounds executes 1 + 2 + 2 + 2 + 2 = 9 kernel passes -> +72.0 per element.
-    let expected = before + 72.0;
+    // Each of the 8 rounds executes 1 + 2 + 2 + 2 + 1 + 2 + 2 = 12 kernel passes -> +96.0 per element.
+    let expected = before + 96.0;
     let vals = buf.as_slice::<f32>(64);
     assert!(vals.iter().all(|&v| (v - expected).abs() < 1e-4));
 }

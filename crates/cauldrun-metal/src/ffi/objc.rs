@@ -7,7 +7,19 @@ pub(super) type Id = *mut c_void;
 pub(super) type Sel = *mut c_void;
 pub(super) type Class = *mut c_void;
 
-pub(super) const MTL_RESOURCE_STORAGE_MODE_SHARED: usize = 0;
+pub(crate) const MTL_RESOURCE_STORAGE_MODE_SHARED: usize = 0;
+pub(crate) const MTL_RESOURCE_STORAGE_MODE_PRIVATE: usize = 2 << 4;
+pub(crate) const MTL_RESOURCE_HAZARD_TRACKING_MODE_DEFAULT: usize = 0;
+pub(crate) const MTL_RESOURCE_HAZARD_TRACKING_MODE_UNTRACKED: usize = 1 << 8;
+pub(crate) const MTL_RESOURCE_HAZARD_TRACKING_MODE_TRACKED: usize = 2 << 8;
+pub(crate) const MTL_PURGEABLE_STATE_KEEP_CURRENT: usize = 1;
+pub(crate) const MTL_PURGEABLE_STATE_NON_VOLATILE: usize = 2;
+pub(crate) const MTL_PURGEABLE_STATE_VOLATILE: usize = 3;
+pub(crate) const MTL_PURGEABLE_STATE_EMPTY: usize = 4;
+pub(super) const MTL_DISPATCH_TYPE_SERIAL: usize = 0;
+pub(super) const MTL_DISPATCH_TYPE_CONCURRENT: usize = 1;
+pub(super) const MTL_GPU_FAMILY_APPLE_7: isize = 1007;
+pub(super) const MTL_GPU_FAMILY_APPLE_9: isize = 1009;
 pub(super) const MTL_COMMAND_BUFFER_STATUS_COMPLETED: usize = 4;
 pub(super) const MTL_COMMAND_BUFFER_STATUS_ERROR: usize = 5;
 pub(super) const MTL_BARRIER_SCOPE_BUFFERS: usize = 1;
@@ -97,7 +109,9 @@ pub(super) struct HotSelectors {
     pub(super) cmd_buf_unretained: Sel,
     pub(super) cmd_buf_retained: Sel,
     pub(super) compute_encoder: Sel,
+    pub(super) compute_encoder_with_dispatch_type: Sel,
     pub(super) blit_encoder: Sel,
+    pub(super) copy_from_buffer: Sel,
     pub(super) use_resources: Sel,
     pub(super) exec_icb: Sel,
     pub(super) optimize_icb: Sel,
@@ -120,6 +134,11 @@ pub(super) struct HotSelectors {
     pub(super) responds_to_selector: Sel,
     pub(super) new_buffer_with_length_options: Sel,
     pub(super) contents: Sel,
+    pub(super) set_purgeable_state: Sel,
+    pub(super) new_event: Sel,
+    pub(super) encode_signal_event: Sel,
+    pub(super) encode_wait_for_event: Sel,
+    pub(super) supports_family: Sel,
 }
 
 // SAFETY: Objective-C `SEL` pointers are immutable process-wide interned pointers.
@@ -137,7 +156,13 @@ pub(super) fn hot_sel() -> &'static HotSelectors {
                 cmd_buf_unretained: sel(b"commandBufferWithUnretainedReferences\0"),
                 cmd_buf_retained: sel(b"commandBuffer\0"),
                 compute_encoder: sel(b"computeCommandEncoder\0"),
+                compute_encoder_with_dispatch_type: sel(
+                    b"computeCommandEncoderWithDispatchType:\0",
+                ),
                 blit_encoder: sel(b"blitCommandEncoder\0"),
+                copy_from_buffer: sel(
+                    b"copyFromBuffer:sourceOffset:toBuffer:destinationOffset:size:\0",
+                ),
                 use_resources: sel(b"useResources:count:usage:\0"),
                 exec_icb: sel(b"executeCommandsInBuffer:withRange:\0"),
                 optimize_icb: sel(b"optimizeIndirectCommandBuffer:withRange:\0"),
@@ -160,6 +185,11 @@ pub(super) fn hot_sel() -> &'static HotSelectors {
                 responds_to_selector: sel(b"respondsToSelector:\0"),
                 new_buffer_with_length_options: sel(b"newBufferWithLength:options:\0"),
                 contents: sel(b"contents\0"),
+                set_purgeable_state: sel(b"setPurgeableState:\0"),
+                new_event: sel(b"newEvent\0"),
+                encode_signal_event: sel(b"encodeSignalEvent:value:\0"),
+                encode_wait_for_event: sel(b"encodeWaitForEvent:value:\0"),
+                supports_family: sel(b"supportsFamily:\0"),
             }
         }
     })

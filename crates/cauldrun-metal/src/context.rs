@@ -2,7 +2,7 @@
 //! `MTLBinaryArchive`), precompiled `.metallib` loader, and [`MetalPipeline`] handles.
 #![deny(unsafe_op_in_unsafe_fn)]
 
-use super::{MetalError, MetalPod, SharedMetalBuffer};
+use super::{MetalBufferOptions, MetalError, MetalEvent, MetalPod, SharedMetalBuffer};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -152,6 +152,19 @@ mod imp {
             self.info.recommended_max_working_set_bytes
         }
 
+        /// Whether the device supports hardware `FP16` simdgroup matrix (`WMMA`) operations.
+        #[inline]
+        pub fn supports_fp16_wmma(&self) -> bool {
+            self.info.supports_fp16_wmma
+        }
+
+        /// Whether the device supports hardware `BF16` simdgroup matrix (`WMMA`) operations
+        /// (`MTLGPUFamilyApple9` / Apple M3+ silicon).
+        #[inline]
+        pub fn supports_bf16_wmma(&self) -> bool {
+            self.info.supports_bf16_wmma
+        }
+
         #[inline]
         pub(crate) fn max_threadgroup_memory_bytes(&self) -> usize {
             self.info.max_threadgroup_memory_bytes
@@ -225,9 +238,132 @@ mod imp {
             &self,
             min_bytes: usize,
         ) -> Result<SharedMetalBuffer, MetalError> {
+            self.alloc_buffer_with_options(min_bytes, MetalBufferOptions::shared())
+        }
+
+        /// Allocate a `16 KiB`-page-aligned Metal buffer with explicit [`MetalBufferOptions`]
+        /// (`StorageModeShared` or `StorageModePrivate`, and `Default` / `Untracked` / `Tracked`
+        /// hazard tracking).
+        ///
+        /// # Errors
+        ///
+        /// Returns [`MetalError::InvalidArgument`] on size overflow or
+        /// [`MetalError::AllocationFailed`] if Metal fails to allocate the buffer.
+        pub fn alloc_buffer_with_options(
+            &self,
+            min_bytes: usize,
+            options: MetalBufferOptions,
+        ) -> Result<SharedMetalBuffer, MetalError> {
             let aligned = allocation_size(min_bytes)?;
-            let raw_buf = self.raw.alloc_shared_buffer(aligned)?;
-            Ok(SharedMetalBuffer::from_raw(raw_buf, min_bytes))
+            let is_private = matches!(options.storage_mode, crate::MetalStorageMode::Private);
+            let raw_buf = self.raw.alloc_buffer_with_options(
+                aligned,
+                options.to_raw_options(),
+                is_private,
+            )?;
+            Ok(SharedMetalBuffer::from_raw(raw_buf, min_bytes, options))
+        }
+
+        /// Allocate a `16 KiB`-page-aligned `StorageModeShared` buffer with
+        /// `MTLResourceHazardTrackingModeUntracked`.
+        ///
+        /// # Errors
+        ///
+        /// Returns [`MetalError::InvalidArgument`] on size overflow or
+        /// [`MetalError::AllocationFailed`] if allocation fails.
+        pub fn alloc_shared_untracked_bytes(
+            &self,
+            min_bytes: usize,
+        ) -> Result<SharedMetalBuffer, MetalError> {
+            self.alloc_buffer_with_options(min_bytes, MetalBufferOptions::shared_untracked())
+        }
+
+        /// Allocate a `16 KiB`-page-aligned `MTLResourceStorageModePrivate` GPU-only buffer.
+        ///
+        /// # Errors
+        ///
+        /// Returns [`MetalError::InvalidArgument`] on size overflow or
+        /// [`MetalError::AllocationFailed`] if allocation fails.
+        pub fn alloc_private_bytes(
+            &self,
+            min_bytes: usize,
+        ) -> Result<SharedMetalBuffer, MetalError> {
+            self.alloc_buffer_with_options(min_bytes, MetalBufferOptions::private())
+        }
+
+        /// Allocate a `16 KiB`-page-aligned `MTLResourceStorageModePrivate` GPU-only buffer
+        /// sized for at least `len` elements of `T`.
+        ///
+        /// # Errors
+        ///
+        /// Returns [`MetalError::InvalidArgument`] on byte-length overflow or
+        /// [`MetalError::AllocationFailed`] if allocation fails.
+        pub fn alloc_private<T: Copy>(&self, len: usize) -> Result<SharedMetalBuffer, MetalError> {
+            let bytes = len.checked_mul(std::mem::size_of::<T>()).ok_or_else(|| {
+                MetalError::InvalidArgument {
+                    message: "private allocation element count overflow".into(),
+                }
+            })?;
+            self.alloc_private_bytes(bytes)
+        }
+
+        /// Create a new [`MetalEvent`] (`id<MTLEvent>`) for GPU-side cross-command-buffer
+        /// synchronization without CPU roundtrips.
+        ///
+        /// # Errors
+        ///
+        /// Returns [`MetalError::Unavailable`] if `MTLEvent` is unsupported or
+        /// [`MetalError::ExecutionFailed`] if event creation fails.
+        pub fn create_event(&self) -> Result<MetalEvent, MetalError> {
+            let raw = self.raw.create_event()?;
+            Ok(MetalEvent::from_raw(raw))
+        }
+
+        /// Copy `byte_len` bytes between any two Metal buffers (including `Shared <-> Private`)
+        /// via a synchronous `MTLBlitCommandEncoder` command buffer.
+        ///
+        /// # Errors
+        ///
+        /// Returns [`MetalError::InvalidArgument`] if the source or destination ranges exceed
+        /// buffer capacity, or [`MetalError::ExecutionFailed`] if the blit command buffer fails.
+        pub fn blit_copy(
+            &self,
+            src: &SharedMetalBuffer,
+            src_offset: usize,
+            dst: &SharedMetalBuffer,
+            dst_offset: usize,
+            byte_len: usize,
+        ) -> Result<(), MetalError> {
+            let src_end =
+                src_offset
+                    .checked_add(byte_len)
+                    .ok_or_else(|| MetalError::InvalidArgument {
+                        message: "blit_copy source range overflow".into(),
+                    })?;
+            let dst_end =
+                dst_offset
+                    .checked_add(byte_len)
+                    .ok_or_else(|| MetalError::InvalidArgument {
+                        message: "blit_copy destination range overflow".into(),
+                    })?;
+
+            if src_end > src.byte_len() || dst_end > dst.byte_len() {
+                return Err(MetalError::InvalidArgument {
+                    message: format!(
+                        "blit_copy range out of bounds (src_end={src_end}/{} dst_end={dst_end}/{})",
+                        src.byte_len(),
+                        dst.byte_len()
+                    ),
+                });
+            }
+
+            self.raw.blit_copy_buffer(
+                src.raw_buffer(),
+                src_offset,
+                dst.raw_buffer(),
+                dst_offset,
+                byte_len,
+            )
         }
 
         /// Allocate a `16 KiB`-page-aligned shared buffer sized for at least `len` elements of `T`.
@@ -571,6 +707,18 @@ mod imp {
             0
         }
 
+        /// Return `false` on targets without Metal.
+        #[inline]
+        pub fn supports_fp16_wmma(&self) -> bool {
+            false
+        }
+
+        /// Return `false` on targets without Metal.
+        #[inline]
+        pub fn supports_bf16_wmma(&self) -> bool {
+            false
+        }
+
         #[inline]
         pub(crate) fn max_threadgroup_memory_bytes(&self) -> usize {
             0
@@ -605,6 +753,77 @@ mod imp {
             &self,
             _min_bytes: usize,
         ) -> Result<SharedMetalBuffer, MetalError> {
+            Err(MetalError::Unavailable)
+        }
+
+        /// Option-configured buffer allocation is unavailable on this target.
+        ///
+        /// # Errors
+        ///
+        /// Always returns [`MetalError::Unavailable`].
+        pub fn alloc_buffer_with_options(
+            &self,
+            _min_bytes: usize,
+            _options: MetalBufferOptions,
+        ) -> Result<SharedMetalBuffer, MetalError> {
+            Err(MetalError::Unavailable)
+        }
+
+        /// Untracked shared buffer allocation is unavailable on this target.
+        ///
+        /// # Errors
+        ///
+        /// Always returns [`MetalError::Unavailable`].
+        pub fn alloc_shared_untracked_bytes(
+            &self,
+            _min_bytes: usize,
+        ) -> Result<SharedMetalBuffer, MetalError> {
+            Err(MetalError::Unavailable)
+        }
+
+        /// Private buffer allocation is unavailable on this target.
+        ///
+        /// # Errors
+        ///
+        /// Always returns [`MetalError::Unavailable`].
+        pub fn alloc_private_bytes(
+            &self,
+            _min_bytes: usize,
+        ) -> Result<SharedMetalBuffer, MetalError> {
+            Err(MetalError::Unavailable)
+        }
+
+        /// Typed private buffer allocation is unavailable on this target.
+        ///
+        /// # Errors
+        ///
+        /// Always returns [`MetalError::Unavailable`].
+        pub fn alloc_private<T: Copy>(&self, _len: usize) -> Result<SharedMetalBuffer, MetalError> {
+            Err(MetalError::Unavailable)
+        }
+
+        /// Event creation is unavailable on this target.
+        ///
+        /// # Errors
+        ///
+        /// Always returns [`MetalError::Unavailable`].
+        pub fn create_event(&self) -> Result<MetalEvent, MetalError> {
+            Err(MetalError::Unavailable)
+        }
+
+        /// Blit copy is unavailable on this target.
+        ///
+        /// # Errors
+        ///
+        /// Always returns [`MetalError::Unavailable`].
+        pub fn blit_copy(
+            &self,
+            _src: &SharedMetalBuffer,
+            _src_offset: usize,
+            _dst: &SharedMetalBuffer,
+            _dst_offset: usize,
+            _byte_len: usize,
+        ) -> Result<(), MetalError> {
             Err(MetalError::Unavailable)
         }
 

@@ -1,6 +1,7 @@
 //! [`cauldrun_core::compute`] zero-overhead trait implementations for AMD HIP/ROCm.
 #![forbid(unsafe_code)]
 
+pub use crate::graph::HipComputeGraph;
 use crate::{
     HipArchFamily, HipArena, HipBuffer, HipBufferLease, HipContext, HipDeviceInfo, HipError,
     HipFlight, HipPipeline,
@@ -12,34 +13,28 @@ use cauldrun_core::compute::{
 };
 use std::time::Instant;
 
-/// Replayable HIP compute command graph handle (seam for `hipStreamBeginCapture` / `hipGraphLaunch`).
-#[derive(Debug)]
-pub struct HipComputeGraph {
-    pass_count: usize,
-}
-
-impl HipComputeGraph {
-    /// Construct an empty placeholder [`HipComputeGraph`] (populated by live HIP stream capture).
-    #[inline]
-    pub const fn empty() -> Self {
-        Self { pass_count: 0 }
-    }
-
-    /// Number of compute passes recorded in this graph.
-    #[inline]
-    pub const fn pass_count(&self) -> usize {
-        self.pass_count
-    }
-}
-
 impl ComputeGraph for HipComputeGraph {
     #[inline]
     fn pass_count(&self) -> usize {
-        self.pass_count
+        HipComputeGraph::pass_count(self)
     }
 
     fn launch(&self) -> Result<ComputeDispatchReceipt, ComputeError> {
-        Err(ComputeError::Unavailable)
+        let t0 = Instant::now();
+        let gpu_ms = self.launch_live().map_err(ComputeError::from)?;
+        let wall_elapsed_us = t0.elapsed().as_micros().min(u64::MAX as u128) as u64;
+
+        let gpu_end_s = if gpu_ms.is_finite() && gpu_ms >= 0.0 {
+            f64::from(gpu_ms) * 1e-3
+        } else {
+            0.0
+        };
+
+        Ok(ComputeDispatchReceipt {
+            gpu_start_s: 0.0,
+            gpu_end_s,
+            wall_elapsed_us,
+        })
     }
 }
 
@@ -449,7 +444,11 @@ mod tests {
         assert_compute_pipeline::<HipPipeline>();
         assert_compute_flight::<HipFlight>();
         assert_compute_graph::<HipComputeGraph>();
-        assert!(HipComputeGraph::empty().is_empty());
+        let empty = HipComputeGraph::empty();
+        assert!(empty.is_empty());
+        assert!(!empty.is_live());
+        assert_eq!(empty.kernel_node_count(), 0);
+        assert_eq!(empty.launch(), Err(ComputeError::Unavailable));
 
         assert_eq!(
             ComputeError::from(HipError::Unavailable),

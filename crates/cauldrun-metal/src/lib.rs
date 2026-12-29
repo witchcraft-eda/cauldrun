@@ -18,11 +18,15 @@ pub mod ds;
 mod ffi;
 
 pub use arena::{MetalArenaStats, SharedBufferLease, SharedMetalArena};
-pub use buffer::{MetalBufferBinding, MetalBytesBinding, MetalPod, SharedMetalBuffer};
+pub use buffer::{
+    MetalBufferBinding, MetalBufferOptions, MetalBytesBinding, MetalHazardTrackingMode, MetalPod,
+    MetalPurgeableState, MetalStorageMode, SharedMetalBuffer,
+};
 pub use cauldrun_core::accelerator::metal_disabled_by_env;
 pub use context::{MetalContext, MetalPipeline};
 pub use dispatch::{
-    MetalComputeGraph, MetalDispatchReceipt, MetalDispatchSpec, MetalFlight, MtlSize,
+    MetalComputeGraph, MetalDispatchReceipt, MetalDispatchSpec, MetalDispatchType, MetalEvent,
+    MetalFlight, MtlSize,
 };
 pub use ds::{
     DS_FLOAT2_MSL_HEADER, c64_to_dsc, checked_c64_to_dsc, checked_f64_to_ds, ds_to_f64, dsc_to_c64,

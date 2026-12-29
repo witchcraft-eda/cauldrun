@@ -33,7 +33,8 @@ pub use cauldrun_core::{
     Cancelled, ComputeArena, ComputeBackendKind, ComputeBuffer, ComputeDevice, ComputeDeviceInfo,
     ComputeDispatchReceipt, ComputeError, ComputeFlight, ComputeGraph, ComputeGrid,
     ComputePipeline, CoprocessorThresholds, DeterministicBackend, DeterministicFold,
-    DeviceScheduler, Executor, Fission, GpuDeviceSlot, GpuDispatchRequest, JobPriority,
+    DeviceScheduler, Executor, Fission, GpuDeviceSlot, GpuDispatchRequest, HeterogeneousProfile,
+    HeterogeneousSplit, HeterogeneousSplitter, HeterogeneousWorkload, JobPriority,
     KernelPreference, LANE_ALIGN, MatrixUnitGovernor, MatrixUnitLease, MemBuffer, MemStack,
     MemoryArchitecture, MemoryBudget, MemoryBudgetExceeded, MemoryReservation, MultiGpuBalancer,
     ParallelBackend, SHM_ARBITER_MAGIC, SHM_ARBITER_PAGE_BYTES, SHM_ARBITER_VERSION,
@@ -186,10 +187,12 @@ fn detected_primary_gpu_name() -> alloc::string::String {
 
 #[cfg(feature = "metal")]
 pub use cauldrun_metal::{
-    DS_FLOAT2_MSL_HEADER, METAL_PAGE_ALIGN, MetalArenaStats, MetalBufferBinding, MetalBytesBinding,
-    MetalComputeGraph, MetalContext, MetalDispatchReceipt, MetalDispatchSpec, MetalError,
-    MetalFlight, MetalPipeline, MetalPod, MtlSize, SharedBufferLease, SharedMetalArena,
-    SharedMetalBuffer, align_metal_bytes, checked_align_metal_bytes,
+    DS_FLOAT2_MSL_HEADER, METAL_PAGE_ALIGN, MetalArenaStats, MetalBufferBinding,
+    MetalBufferOptions, MetalBytesBinding, MetalComputeGraph, MetalContext, MetalDispatchReceipt,
+    MetalDispatchSpec, MetalDispatchType, MetalError, MetalEvent, MetalFlight,
+    MetalHazardTrackingMode, MetalPipeline, MetalPod, MetalPurgeableState, MetalStorageMode,
+    MtlSize, SharedBufferLease, SharedMetalArena, SharedMetalBuffer, align_metal_bytes,
+    checked_align_metal_bytes,
 };
 
 #[cfg(feature = "hip")]

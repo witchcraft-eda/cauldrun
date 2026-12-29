@@ -40,7 +40,8 @@ pub use accelerator::{
 pub use compute::{
     ComputeArena, ComputeBackendKind, ComputeBuffer, ComputeDevice, ComputeDeviceInfo,
     ComputeDispatchReceipt, ComputeError, ComputeFlight, ComputeGraph, ComputeGrid,
-    ComputePipeline, GpuDeviceSlot, GpuDispatchRequest, MemoryArchitecture, MultiGpuBalancer,
+    ComputePipeline, GpuDeviceSlot, GpuDispatchRequest, HeterogeneousProfile, HeterogeneousSplit,
+    HeterogeneousSplitter, HeterogeneousWorkload, MemoryArchitecture, MultiGpuBalancer,
 };
 
 pub use coprocessor::{

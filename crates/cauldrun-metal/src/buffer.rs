@@ -1,13 +1,156 @@
-//! Typed zero-copy Unified-Memory [`SharedMetalBuffer`], [`MetalPod`] plain-data trait,
-//! and compute buffer/bytes binding descriptors.
+//! Typed zero-copy Unified-Memory [`SharedMetalBuffer`], storage/hazard/purgeable options,
+//! [`MetalPod`] plain-data trait, and compute buffer/bytes binding descriptors.
 #![deny(unsafe_op_in_unsafe_fn)]
+
+/// Backing memory storage mode for Metal compute buffers (`MTLStorageMode`).
+#[non_exhaustive]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum MetalStorageMode {
+    /// Coherent CPU+GPU Unified Memory (`MTLResourceStorageModeShared`).
+    #[default]
+    Shared,
+    /// GPU-private memory (`MTLResourceStorageModePrivate`, no CPU pointer; transfer via blit).
+    Private,
+}
+
+/// GPU command-encoder hazard-tracking mode (`MTLHazardTrackingMode`).
+#[non_exhaustive]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum MetalHazardTrackingMode {
+    /// Runtime default hazard tracking (`MTLResourceHazardTrackingModeDefault`).
+    #[default]
+    Default,
+    /// Explicit synchronization via memory barriers / `MetalEvent` (`MTLResourceHazardTrackingModeUntracked`).
+    Untracked,
+    /// Forced runtime hazard tracking (`MTLResourceHazardTrackingModeTracked`).
+    Tracked,
+}
+
+/// Buffer creation options combining [`MetalStorageMode`] and [`MetalHazardTrackingMode`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub struct MetalBufferOptions {
+    /// Storage mode (`Shared` vs. `Private`).
+    pub storage_mode: MetalStorageMode,
+    /// Hazard tracking mode (`Default`, `Untracked`, or `Tracked`).
+    pub hazard_tracking: MetalHazardTrackingMode,
+}
+
+impl MetalBufferOptions {
+    /// Default coherent Unified-Memory shared buffer with default hazard tracking.
+    #[inline]
+    pub const fn shared() -> Self {
+        Self {
+            storage_mode: MetalStorageMode::Shared,
+            hazard_tracking: MetalHazardTrackingMode::Default,
+        }
+    }
+
+    /// Unified-Memory shared buffer with `MTLResourceHazardTrackingModeUntracked` for explicit
+    /// barrier / event synchronization.
+    #[inline]
+    pub const fn shared_untracked() -> Self {
+        Self {
+            storage_mode: MetalStorageMode::Shared,
+            hazard_tracking: MetalHazardTrackingMode::Untracked,
+        }
+    }
+
+    /// GPU-private buffer (`MTLResourceStorageModePrivate`) with default hazard tracking.
+    #[inline]
+    pub const fn private() -> Self {
+        Self {
+            storage_mode: MetalStorageMode::Private,
+            hazard_tracking: MetalHazardTrackingMode::Default,
+        }
+    }
+
+    /// GPU-private buffer with `MTLResourceHazardTrackingModeUntracked`.
+    #[inline]
+    pub const fn private_untracked() -> Self {
+        Self {
+            storage_mode: MetalStorageMode::Private,
+            hazard_tracking: MetalHazardTrackingMode::Untracked,
+        }
+    }
+
+    #[cfg(all(target_vendor = "apple", not(miri)))]
+    #[inline]
+    pub(crate) const fn to_raw_options(self) -> usize {
+        use crate::ffi::{
+            MTL_RESOURCE_HAZARD_TRACKING_MODE_DEFAULT, MTL_RESOURCE_HAZARD_TRACKING_MODE_TRACKED,
+            MTL_RESOURCE_HAZARD_TRACKING_MODE_UNTRACKED, MTL_RESOURCE_STORAGE_MODE_PRIVATE,
+            MTL_RESOURCE_STORAGE_MODE_SHARED,
+        };
+
+        let storage = match self.storage_mode {
+            MetalStorageMode::Shared => MTL_RESOURCE_STORAGE_MODE_SHARED,
+            MetalStorageMode::Private => MTL_RESOURCE_STORAGE_MODE_PRIVATE,
+        };
+        let hazard = match self.hazard_tracking {
+            MetalHazardTrackingMode::Default => MTL_RESOURCE_HAZARD_TRACKING_MODE_DEFAULT,
+            MetalHazardTrackingMode::Untracked => MTL_RESOURCE_HAZARD_TRACKING_MODE_UNTRACKED,
+            MetalHazardTrackingMode::Tracked => MTL_RESOURCE_HAZARD_TRACKING_MODE_TRACKED,
+        };
+
+        storage | hazard
+    }
+}
+
+/// Purgeable memory residency state (`MTLPurgeableState`) for idle pooled Metal buffers.
+#[non_exhaustive]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum MetalPurgeableState {
+    /// Query current purgeable state without modifying it (`MTLPurgeableStateKeepCurrent`).
+    KeepCurrent,
+    /// Backing memory is pinned and must not be discarded (`MTLPurgeableStateNonVolatile`).
+    NonVolatile,
+    /// Backing memory may be discarded by the OS under memory pressure (`MTLPurgeableStateVolatile`).
+    Volatile,
+    /// Backing memory was discarded by the OS and must be reallocated (`MTLPurgeableStateEmpty`).
+    Empty,
+}
+
+impl MetalPurgeableState {
+    #[cfg(all(target_vendor = "apple", not(miri)))]
+    #[inline]
+    pub(crate) const fn to_raw(self) -> usize {
+        use crate::ffi::{
+            MTL_PURGEABLE_STATE_EMPTY, MTL_PURGEABLE_STATE_KEEP_CURRENT,
+            MTL_PURGEABLE_STATE_NON_VOLATILE, MTL_PURGEABLE_STATE_VOLATILE,
+        };
+
+        match self {
+            Self::KeepCurrent => MTL_PURGEABLE_STATE_KEEP_CURRENT,
+            Self::NonVolatile => MTL_PURGEABLE_STATE_NON_VOLATILE,
+            Self::Volatile => MTL_PURGEABLE_STATE_VOLATILE,
+            Self::Empty => MTL_PURGEABLE_STATE_EMPTY,
+        }
+    }
+
+    #[cfg(all(target_vendor = "apple", not(miri)))]
+    #[inline]
+    pub(crate) const fn from_raw(raw: usize) -> Self {
+        use crate::ffi::{
+            MTL_PURGEABLE_STATE_EMPTY, MTL_PURGEABLE_STATE_KEEP_CURRENT,
+            MTL_PURGEABLE_STATE_NON_VOLATILE, MTL_PURGEABLE_STATE_VOLATILE,
+        };
+
+        match raw {
+            MTL_PURGEABLE_STATE_NON_VOLATILE => Self::NonVolatile,
+            MTL_PURGEABLE_STATE_VOLATILE => Self::Volatile,
+            MTL_PURGEABLE_STATE_EMPTY => Self::Empty,
+            MTL_PURGEABLE_STATE_KEEP_CURRENT => Self::KeepCurrent,
+            _ => Self::NonVolatile,
+        }
+    }
+}
 
 /// Buffer binding argument for a single Metal compute dispatch.
 #[derive(Clone, Copy)]
 pub struct MetalBufferBinding<'a> {
     /// Argument index in the Metal kernel signature.
     pub index: usize,
-    /// Shared storage bound for this dispatch.
+    /// Metal buffer storage bound for this dispatch.
     pub buffer: &'a SharedMetalBuffer,
     /// Byte offset to the start of the bound region.
     pub offset: usize,
@@ -103,22 +246,31 @@ impl<'a> MetalBytesBinding<'a> {
 
 #[cfg(all(target_vendor = "apple", not(miri)))]
 mod imp {
-    use super::MetalPod;
+    use super::{
+        MetalBufferOptions, MetalHazardTrackingMode, MetalPod, MetalPurgeableState,
+        MetalStorageMode,
+    };
     use crate::ffi::RawSharedBuffer;
 
-    /// Page-aligned (`16 KiB`) zero-copy Unified-Memory `MTLBuffer` (`MTLResourceStorageModeShared`).
+    /// Page-aligned (`16 KiB`) Metal compute buffer (`StorageModeShared` or `StorageModePrivate`).
     pub struct SharedMetalBuffer {
         inner: RawSharedBuffer,
         logical_bytes: usize,
+        options: MetalBufferOptions,
     }
 
     impl SharedMetalBuffer {
         #[inline]
-        pub(crate) fn from_raw(inner: RawSharedBuffer, logical_bytes: usize) -> Self {
+        pub(crate) fn from_raw(
+            inner: RawSharedBuffer,
+            logical_bytes: usize,
+            options: MetalBufferOptions,
+        ) -> Self {
             assert!(logical_bytes <= inner.byte_len());
             Self {
                 inner,
                 logical_bytes,
+                options,
             }
         }
 
@@ -139,27 +291,67 @@ mod imp {
             self.logical_bytes
         }
 
+        /// Storage mode (`Shared` vs. `Private`) configured at allocation time.
+        #[inline]
+        pub const fn storage_mode(&self) -> MetalStorageMode {
+            self.options.storage_mode
+        }
+
+        /// Hazard tracking mode (`Default`, `Untracked`, or `Tracked`) configured at allocation.
+        #[inline]
+        pub const fn hazard_tracking(&self) -> MetalHazardTrackingMode {
+            self.options.hazard_tracking
+        }
+
+        /// Buffer creation options used for this allocation.
+        #[inline]
+        pub const fn options(&self) -> MetalBufferOptions {
+            self.options
+        }
+
+        /// Return `true` when this buffer is CPU-accessible (`MetalStorageMode::Shared`).
+        #[inline]
+        pub fn is_cpu_accessible(&self) -> bool {
+            !self.inner.is_private()
+        }
+
+        /// Transition this buffer's Metal purgeable state (`-[MTLResource setPurgeableState:]`),
+        /// returning the previous [`MetalPurgeableState`].
+        #[inline]
+        pub fn set_purgeable_state(&self, state: MetalPurgeableState) -> MetalPurgeableState {
+            let prev = self.inner.set_purgeable_state(state.to_raw());
+            MetalPurgeableState::from_raw(prev)
+        }
+
         #[inline]
         pub(crate) fn set_logical_bytes(&mut self, logical_bytes: usize) {
             assert!(logical_bytes <= self.inner.byte_len());
             self.logical_bytes = logical_bytes;
         }
 
-        /// Raw pointer to the Unified-Memory page-aligned backing storage.
+        /// Raw pointer to the Unified-Memory page-aligned backing storage (`null` for `Private`).
         #[inline]
         pub fn as_ptr(&self) -> *const u8 {
             self.inner.as_ptr()
         }
 
-        /// Mutable raw pointer to the Unified-Memory page-aligned backing storage.
+        /// Mutable raw pointer to the Unified-Memory page-aligned backing storage (`null` for `Private`).
         #[inline]
         pub fn as_mut_ptr(&mut self) -> *mut u8 {
             self.inner.as_mut_ptr()
         }
 
         /// Borrow the first `count` elements of type `T` directly from Unified Memory (zero copy).
+        ///
+        /// # Panics
+        ///
+        /// Panics if the buffer is `StorageModePrivate`, out of bounds, or misaligned for `T`.
         #[inline]
         pub fn as_slice<T: MetalPod>(&self, count: usize) -> &[T] {
+            assert!(
+                self.is_cpu_accessible(),
+                "SharedMetalBuffer::as_slice is invalid on StorageModePrivate buffers"
+            );
             let need = count
                 .checked_mul(std::mem::size_of::<T>())
                 .expect("SharedMetalBuffer slice size overflow");
@@ -179,8 +371,16 @@ mod imp {
         }
 
         /// Mutably borrow the first `count` elements of type `T` directly in Unified Memory (zero copy).
+        ///
+        /// # Panics
+        ///
+        /// Panics if the buffer is `StorageModePrivate`, out of bounds, or misaligned for `T`.
         #[inline]
         pub fn as_mut_slice<T: MetalPod>(&mut self, count: usize) -> &mut [T] {
+            assert!(
+                self.is_cpu_accessible(),
+                "SharedMetalBuffer::as_mut_slice is invalid on StorageModePrivate buffers"
+            );
             let need = count
                 .checked_mul(std::mem::size_of::<T>())
                 .expect("SharedMetalBuffer slice size overflow");
@@ -198,20 +398,29 @@ mod imp {
             unsafe { std::slice::from_raw_parts_mut(ptr.cast::<T>(), count) }
         }
 
-        /// Copy `data` into the prefix of this buffer after checking byte capacity and alignment.
+        /// Copy `data` into the prefix of this buffer after checking storage mode, byte capacity,
+        /// and alignment.
         ///
         /// # Errors
         ///
-        /// Returns [`crate::MetalError::InvalidArgument`] if `data` exceeds `logical_bytes` or
-        /// the buffer pointer is not aligned for `T`.
+        /// Returns [`crate::MetalError::InvalidArgument`] if the buffer is `StorageModePrivate`,
+        /// `data` exceeds `logical_bytes`, or the buffer pointer is not aligned for `T`.
         #[inline]
         pub fn write_slice<T: MetalPod>(&mut self, data: &[T]) -> Result<(), crate::MetalError> {
+            if !self.is_cpu_accessible() {
+                return Err(crate::MetalError::InvalidArgument {
+                    message: "cannot write CPU slice directly into StorageModePrivate buffer"
+                        .into(),
+                });
+            }
+
             let need = data
                 .len()
                 .checked_mul(std::mem::size_of::<T>())
                 .ok_or_else(|| crate::MetalError::InvalidArgument {
                     message: "SharedMetalBuffer::write_slice byte length overflow".into(),
                 })?;
+
             if need > self.logical_bytes {
                 return Err(crate::MetalError::InvalidArgument {
                     message: format!(
@@ -220,14 +429,17 @@ mod imp {
                     ),
                 });
             }
+
             if !(self.inner.as_mut_ptr() as usize).is_multiple_of(std::mem::align_of::<T>()) {
                 return Err(crate::MetalError::InvalidArgument {
                     message: "SharedMetalBuffer pointer not aligned for T".into(),
                 });
             }
+
             if !data.is_empty() {
                 self.as_mut_slice::<T>(data.len()).copy_from_slice(data);
             }
+
             Ok(())
         }
     }
@@ -235,12 +447,16 @@ mod imp {
 
 #[cfg(not(all(target_vendor = "apple", not(miri))))]
 mod imp {
-    use super::MetalPod;
+    use super::{
+        MetalBufferOptions, MetalHazardTrackingMode, MetalPod, MetalPurgeableState,
+        MetalStorageMode,
+    };
 
     /// Cross-platform fallback stub for [`SharedMetalBuffer`] on non-Apple or Miri targets.
     pub struct SharedMetalBuffer {
         buf: Vec<u8>,
         logical_bytes: usize,
+        options: MetalBufferOptions,
     }
 
     impl SharedMetalBuffer {
@@ -254,6 +470,39 @@ mod imp {
         #[inline]
         pub fn logical_bytes(&self) -> usize {
             self.logical_bytes
+        }
+
+        /// Storage mode configured at allocation.
+        #[inline]
+        pub const fn storage_mode(&self) -> MetalStorageMode {
+            self.options.storage_mode
+        }
+
+        /// Hazard tracking mode configured at allocation.
+        #[inline]
+        pub const fn hazard_tracking(&self) -> MetalHazardTrackingMode {
+            self.options.hazard_tracking
+        }
+
+        /// Buffer options configured at allocation.
+        #[inline]
+        pub const fn options(&self) -> MetalBufferOptions {
+            self.options
+        }
+
+        /// Return `false` on targets without Metal.
+        #[inline]
+        pub const fn is_cpu_accessible(&self) -> bool {
+            false
+        }
+
+        /// No-op purgeable state query on stub targets.
+        #[inline]
+        pub const fn set_purgeable_state(
+            &self,
+            _state: MetalPurgeableState,
+        ) -> MetalPurgeableState {
+            MetalPurgeableState::NonVolatile
         }
 
         #[inline]

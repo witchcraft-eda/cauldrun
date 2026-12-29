@@ -1,7 +1,7 @@
 use super::objc::{
     AutoreleasePool, Id, MTL_COMMAND_BUFFER_STATUS_COMPLETED, MTL_COMMAND_BUFFER_STATUS_ERROR,
-    OwnedId, hot_sel, msg_bool, msg_id, msg_usize, nserror_description, objc_release,
-    query_gpu_timestamps, responds_to_selector, sel, wait_command_buffer_cooperative,
+    OwnedId, Sel, hot_sel, msg_bool, msg_id, msg_usize, nserror_description, objc_msgSend,
+    objc_release, query_gpu_timestamps, responds_to_selector, sel, wait_command_buffer_cooperative,
 };
 use crate::MetalError;
 use std::time::Instant;
@@ -169,15 +169,34 @@ impl Drop for RawPipeline {
     }
 }
 
-/// Retained `MTLBuffer` (`MTLResourceStorageModeShared`) handle and Unified-Memory pointer.
+/// Retained `MTLEvent` handle for cross-command-buffer GPU synchronization.
+pub(crate) struct RawEvent {
+    pub(super) raw: Id,
+}
+
+// SAFETY: `MTLEvent` is thread-safe for signaling and waiting across Metal command buffers.
+unsafe impl Send for RawEvent {}
+unsafe impl Sync for RawEvent {}
+
+impl Drop for RawEvent {
+    fn drop(&mut self) {
+        let _pool = AutoreleasePool::push();
+        // SAFETY: Releases the `+1` retained `MTLEvent`.
+        unsafe { objc_release(self.raw) };
+    }
+}
+
+/// Retained `MTLBuffer` (`StorageModeShared` or `StorageModePrivate`) handle and optional
+/// Unified-Memory CPU pointer (`null` for `StorageModePrivate`).
 pub(crate) struct RawSharedBuffer {
     pub(super) raw: Id,
     pub(super) ptr: *mut u8,
     pub(super) byte_len: usize,
+    pub(super) is_private: bool,
 }
 
 // SAFETY: `RawSharedBuffer` owns a unique retained `MTLBuffer` whose Unified-Memory pages
-// are accessible across CPU threads under Rust's `&` / `&mut` aliasing discipline.
+// (when shared) are accessible across CPU threads under Rust's `&` / `&mut` aliasing discipline.
 unsafe impl Send for RawSharedBuffer {}
 unsafe impl Sync for RawSharedBuffer {}
 
@@ -188,6 +207,11 @@ impl RawSharedBuffer {
     }
 
     #[inline]
+    pub(crate) fn is_private(&self) -> bool {
+        self.is_private
+    }
+
+    #[inline]
     pub(crate) fn as_ptr(&self) -> *const u8 {
         self.ptr
     }
@@ -195,6 +219,17 @@ impl RawSharedBuffer {
     #[inline]
     pub(crate) fn as_mut_ptr(&mut self) -> *mut u8 {
         self.ptr
+    }
+
+    /// Transition this buffer's Metal purgeable state (`-[MTLResource setPurgeableState:]`),
+    /// returning the prior `MTLPurgeableState` raw value.
+    #[inline]
+    pub(crate) fn set_purgeable_state(&self, state: usize) -> usize {
+        // SAFETY: `-[MTLResource setPurgeableState:]` takes `(Id, Sel, NSUInteger) -> NSUInteger`
+        // and does not allocate autoreleased Objective-C objects.
+        let fn_set: unsafe extern "C" fn(Id, Sel, usize) -> usize =
+            unsafe { std::mem::transmute(objc_msgSend as *const ()) };
+        unsafe { fn_set(self.raw, hot_sel().set_purgeable_state, state) }
     }
 }
 

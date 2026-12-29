@@ -19,7 +19,7 @@ use cauldrun::metal::{
 use cauldrun::{
     HardwareArbiter, HardwareTopology, JobPriority, LANE_ALIGN, LocalityPolicy, MemBuffer,
     MemStack, SchedulerPolicy, ShmArbiter, ShmBulkArena, ShmRing, Sme2Governor, StackReq,
-    WorkScheduler, default_os_gpu_yield_probe,
+    WorkScheduler, default_os_gpu_yield_probe, is_sme2_streaming_active,
 };
 use std::hint::black_box;
 use std::sync::Arc;
@@ -126,9 +126,114 @@ fn bench_fission(sched: &WorkScheduler) {
         });
     }
     let us = t0.elapsed().as_secs_f64() * 1e6 / iters as f64;
+
+    let mut fallback = MemBuffer::new(per_lane);
+    sched.prewarm_driver_arena(per_lane);
+    exec.fission_for_each_local(
+        exec.lanes(),
+        per_lane,
+        MemStack::new(&mut fallback),
+        |_, _, _| {},
+    );
+
+    let t_local = Instant::now();
+    for _ in 0..iters {
+        exec.fission_for_each_local(
+            exec.lanes(),
+            per_lane,
+            MemStack::new(&mut fallback),
+            |lane, _, sub_stack| {
+                let (slice, _) = sub_stack.make_aligned_uninit::<f64>(64, LANE_ALIGN);
+                slice[0].write(lane as f64);
+                black_box(slice.as_ptr());
+            },
+        );
+    }
+    let us_local = t_local.elapsed().as_secs_f64() * 1e6 / iters as f64;
+
     println!(
-        "MemStack lane fission ({} lanes): {us:.2} us / barrier",
+        "MemStack lane fission ({} lanes): caller={us:.2} us | worker_local={us_local:.2} us / barrier",
         exec.lanes()
+    );
+
+    // CR28: Zero-alloc SIMD-leaf `reduce_deterministic_ranges` vs `reduce_deterministic_index`.
+    let n_red = 65_536usize;
+    let red_data: Vec<f64> = (0..n_red).map(|i| (i as f64) * 0.125 + 1.0).collect();
+    let red_iters = 200usize;
+    let leaf = 256usize;
+
+    let _ = sched
+        .interactive()
+        .reduce_deterministic_ranges(
+            n_red,
+            leaf,
+            || 0.0_f64,
+            |r, _| red_data[r].iter().copied().sum::<f64>(),
+            |a, b| a + b,
+        )
+        .unwrap();
+
+    let t_idx = Instant::now();
+    for _ in 0..red_iters {
+        let s = sched
+            .interactive()
+            .reduce_deterministic_index(
+                n_red,
+                leaf,
+                || 0.0_f64,
+                |acc, i, _| acc + red_data[i],
+                |a, b| a + b,
+            )
+            .unwrap();
+        black_box(s);
+    }
+    let us_red_idx = t_idx.elapsed().as_secs_f64() * 1e6 / red_iters as f64;
+
+    let t_rng = Instant::now();
+    for _ in 0..red_iters {
+        let s = sched
+            .interactive()
+            .reduce_deterministic_ranges(
+                n_red,
+                leaf,
+                || 0.0_f64,
+                |r, _| red_data[r].iter().copied().sum::<f64>(),
+                |a, b| a + b,
+            )
+            .unwrap();
+        black_box(s);
+    }
+    let us_red_rng = t_rng.elapsed().as_secs_f64() * 1e6 / red_iters as f64;
+
+    println!(
+        "Deterministic reduce 64K  : index={us_red_idx:.2} us | ranges(0-alloc)={us_red_rng:.2} us ({:.2}x)",
+        us_red_idx / us_red_rng.max(1e-6)
+    );
+
+    // CR26: Lock-free Chase-Lev `Scope::spawn` throughput (1024 recursive tasks).
+    let scope_iters = 50usize;
+    let t_scope = Instant::now();
+    for _ in 0..scope_iters {
+        let sum = AtomicUsize::new(0);
+        sched.scope(|s| {
+            let sum_ref = &sum;
+            for i in 0..256usize {
+                s.spawn(move |_| {
+                    sum_ref.fetch_add(i, Ordering::Relaxed);
+                    for j in 0..3usize {
+                        s.spawn(move |_| {
+                            sum_ref.fetch_add(j, Ordering::Relaxed);
+                        });
+                    }
+                });
+            }
+        });
+        black_box(sum.load(Ordering::Relaxed));
+    }
+    let us_scope = t_scope.elapsed().as_secs_f64() * 1e6 / scope_iters as f64;
+    println!(
+        "Scope::spawn 1024 tasks   : {us_scope:.1} us / scope ({:.1} ns / task)",
+        us_scope * 1e3 / 1024.0
     );
 }
 
@@ -174,7 +279,56 @@ fn bench_sme2_governor() {
     let ns_global_ui = t_global_ui.elapsed().as_secs_f64() * 1e9 / iters as f64;
 
     println!(
-        "Sme2Governor::global()    : batch={ns_global_batch:.1} ns | interactive={ns_global_ui:.1} ns"
+        "Sme2Governor::global()    : batch={ns_global_batch:.1} ns | interactive={ns_global_ui:.1} ns (clusters={})",
+        global_gov.cluster_count()
+    );
+
+    // CR29: Sme2StreamingRegion outer vs nested + 4-thread single-word vs 4-cluster sharded.
+    let t_sr_outer = Instant::now();
+    for _ in 0..iters {
+        let r = gov.enter_streaming_region();
+        black_box(is_sme2_streaming_active());
+        drop(r);
+    }
+    let ns_sr_outer = t_sr_outer.elapsed().as_secs_f64() * 1e9 / iters as f64;
+
+    let outer_sr = gov.enter_streaming_region();
+    let t_sr_nested = Instant::now();
+    for _ in 0..iters {
+        let r = gov.enter_streaming_region();
+        black_box(is_sme2_streaming_active());
+        drop(r);
+    }
+    let ns_sr_nested = t_sr_nested.elapsed().as_secs_f64() * 1e9 / iters as f64;
+    drop(outer_sr);
+
+    let single_4 = Arc::new(Sme2Governor::with_limit(4));
+    let sharded_4 = Arc::new(Sme2Governor::with_cluster_limits(&[1, 1, 1, 1]));
+    let cont_iters = 50_000usize;
+
+    let run_4t = |g: &Arc<Sme2Governor>| -> f64 {
+        let t0 = Instant::now();
+        std::thread::scope(|s| {
+            for _ in 0..4 {
+                let gg = Arc::clone(g);
+                s.spawn(move || {
+                    for _ in 0..cont_iters {
+                        if let Some(p) = gg.try_acquire() {
+                            black_box(&p);
+                        }
+                    }
+                });
+            }
+        });
+        t0.elapsed().as_secs_f64() * 1e9 / (4 * cont_iters) as f64
+    };
+
+    let ns_single_4t = run_4t(&single_4);
+    let ns_sharded_4t = run_4t(&sharded_4);
+
+    println!(
+        "Sme2StreamingRegion       : outer={ns_sr_outer:.1} ns | nested={ns_sr_nested:.1} ns | 4T single={ns_single_4t:.1} ns/op vs sharded(4x1)={ns_sharded_4t:.1} ns/op ({:.2}x)",
+        ns_single_4t / ns_sharded_4t.max(1e-6)
     );
 }
 
@@ -291,21 +445,49 @@ fn bench_metal() {
     }
     let us_noop = t_noop.elapsed().as_secs_f64() * 1e6 / iters as f64;
 
-    let arena = SharedMetalArena::new(ctx);
-    let _warm = arena.lease::<f32>(4096).expect("warm lease");
-    drop(_warm);
+    let pinned_arena = SharedMetalArena::new(ctx).with_purgeable_idle(false);
+    let _warm_p = pinned_arena.lease::<f32>(4096).expect("warm pinned lease");
+    drop(_warm_p);
 
     let lease_iters = 50_000usize;
-    let t_lease = Instant::now();
+    let t_pinned = Instant::now();
     for _ in 0..lease_iters {
-        let lease = arena.lease::<f32>(4096).expect("pooled lease");
+        let lease = pinned_arena.lease::<f32>(4096).expect("pinned lease");
         black_box(lease.as_ptr());
     }
-    let ns_lease = t_lease.elapsed().as_secs_f64() * 1e9 / lease_iters as f64;
+    let ns_pinned = t_pinned.elapsed().as_secs_f64() * 1e9 / lease_iters as f64;
+
+    // Measure O(1) size-class lookup when 32 distinct buffers sit idle in the arena.
+    {
+        let mut held = Vec::with_capacity(32);
+        for k in 1..=32usize {
+            held.push(pinned_arena.lease_bytes(k * 16_384).expect("pool fill"));
+        }
+    }
+    let t_pinned_32 = Instant::now();
+    for _ in 0..lease_iters {
+        let lease = pinned_arena
+            .lease::<f32>(4096)
+            .expect("O(1) 32-class lease");
+        black_box(lease.as_ptr());
+    }
+    let ns_pinned_32 = t_pinned_32.elapsed().as_secs_f64() * 1e9 / lease_iters as f64;
+
+    let vol_arena = SharedMetalArena::new(ctx);
+    let _warm_v = vol_arena.lease::<f32>(4096).expect("warm volatile lease");
+    drop(_warm_v);
+
+    let t_vol = Instant::now();
+    for _ in 0..lease_iters {
+        let lease = vol_arena.lease::<f32>(4096).expect("volatile lease");
+        black_box(lease.as_ptr());
+    }
+    let ns_vol = t_vol.elapsed().as_secs_f64() * 1e9 / lease_iters as f64;
 
     println!(
-        "Metal ({}) : empty_noop={us_noop:.1} us | SharedMetalArena warm lease={ns_lease:.1} ns",
-        ctx.device_name()
+        "Metal ({}) : empty_noop={us_noop:.1} us | bf16_wmma={} | SharedMetalArena O(1) pinned={ns_pinned:.1} ns (32-pooled={ns_pinned_32:.1} ns) | purgeable_volatile={ns_vol:.1} ns",
+        ctx.device_name(),
+        ctx.supports_bf16_wmma(),
     );
 
     // Measure MetalComputeGraph (ICB) replay vs direct serial batch across 16 passes.

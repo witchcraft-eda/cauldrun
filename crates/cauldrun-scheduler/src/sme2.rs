@@ -60,10 +60,14 @@ struct ReentrantEntry {
 }
 
 thread_local! {
+    /// Count of active re-entrant entries in [`REENTRANT_SLOTS`] for a 1-byte fast-path check
+    /// when a thread holds no `SME2` permits (`0` overhead on uncontended acquire).
+    static REENTRANT_ACTIVE: Cell<u8> = const { Cell::new(0) };
+
     /// Fixed-size `Copy` table tracking `(governor_address, nested_depth, shard_idx)` on this
     /// thread (`no Drop`, zero macOS TLS destructor heap allocation).
-    static REENTRANT_SLOTS: Cell<[ReentrantEntry; MAX_REENTRANT_GOVERNORS]> =
-        const { Cell::new([ReentrantEntry { gov_id: 0, depth: 0, shard_idx: 0 }; MAX_REENTRANT_GOVERNORS]) };
+    static REENTRANT_SLOTS: [Cell<ReentrantEntry>; MAX_REENTRANT_GOVERNORS] =
+        const { [const { Cell::new(ReentrantEntry { gov_id: 0, depth: 0, shard_idx: 0 }) }; MAX_REENTRANT_GOVERNORS] };
 
     /// Round-robin home cluster hint for threads outside `WorkScheduler::worker_loop`.
     static EXTERNAL_SHARD_HINT: Cell<usize> = const { Cell::new(UNASSIGNED_SHARD_HINT) };
@@ -83,58 +87,69 @@ fn external_thread_shard_hint() -> usize {
 
 #[inline]
 fn reentrant_try_enter(gov_id: usize) -> Option<usize> {
-    let mut slots = REENTRANT_SLOTS.with(Cell::get);
-
-    for entry in &mut slots {
-        if entry.gov_id == gov_id && entry.depth > 0 {
-            entry.depth = entry.depth.saturating_add(1);
-            let shard_idx = entry.shard_idx as usize;
-            REENTRANT_SLOTS.with(|c| c.set(slots));
-            return Some(shard_idx);
-        }
+    if REENTRANT_ACTIVE.with(Cell::get) == 0 {
+        return None;
     }
 
-    None
+    REENTRANT_SLOTS.with(|slots| {
+        for slot in slots {
+            let mut entry = slot.get();
+            if entry.gov_id == gov_id && entry.depth > 0 {
+                entry.depth = entry.depth.saturating_add(1);
+                let shard_idx = entry.shard_idx as usize;
+                slot.set(entry);
+                return Some(shard_idx);
+            }
+        }
+
+        None
+    })
 }
 
 #[inline]
 fn reentrant_record_first(gov_id: usize, shard_idx: usize) {
-    let mut slots = REENTRANT_SLOTS.with(Cell::get);
-
-    for entry in &mut slots {
-        if entry.depth == 0 {
-            *entry = ReentrantEntry {
-                gov_id,
-                depth: 1,
-                shard_idx: shard_idx as u16,
-            };
-            REENTRANT_SLOTS.with(|c| c.set(slots));
-            return;
+    REENTRANT_SLOTS.with(|slots| {
+        for slot in slots {
+            let entry = slot.get();
+            if entry.depth == 0 {
+                slot.set(ReentrantEntry {
+                    gov_id,
+                    depth: 1,
+                    shard_idx: shard_idx as u16,
+                });
+                REENTRANT_ACTIVE.with(|c| c.set(c.get().saturating_add(1)));
+                return;
+            }
         }
-    }
+    });
 }
 
 #[inline]
 fn reentrant_release(gov_id: usize) -> Option<(bool, usize)> {
-    let mut slots = REENTRANT_SLOTS.with(Cell::get);
-
-    for entry in &mut slots {
-        if entry.gov_id == gov_id && entry.depth > 0 {
-            let shard_idx = entry.shard_idx as usize;
-
-            if entry.depth > 1 {
-                entry.depth -= 1;
-                REENTRANT_SLOTS.with(|c| c.set(slots));
-                return Some((true, shard_idx));
-            }
-
-            *entry = ReentrantEntry::default();
-            REENTRANT_SLOTS.with(|c| c.set(slots));
-            return Some((false, shard_idx));
-        }
+    if REENTRANT_ACTIVE.with(Cell::get) == 0 {
+        return None;
     }
 
-    None
+    REENTRANT_SLOTS.with(|slots| {
+        for slot in slots {
+            let mut entry = slot.get();
+            if entry.gov_id == gov_id && entry.depth > 0 {
+                let shard_idx = entry.shard_idx as usize;
+
+                if entry.depth > 1 {
+                    entry.depth -= 1;
+                    slot.set(entry);
+                    return Some((true, shard_idx));
+                }
+
+                slot.set(ReentrantEntry::default());
+                REENTRANT_ACTIVE.with(|c| c.set(c.get().saturating_sub(1)));
+                return Some((false, shard_idx));
+            }
+        }
+
+        None
+    })
 }
 
 /// Per-L2-cluster cache-line-isolated permit shard (`128 B` alignment).
@@ -536,6 +551,15 @@ impl Sme2Governor {
     /// interactive permit reservation in [`HardwareArbiter::global`].
     #[inline]
     pub fn try_acquire(&self) -> Option<Sme2Permit<'_>> {
+        if let Some(shard_idx) = reentrant_try_enter(self.id()) {
+            return Some(Sme2Permit {
+                _thread: std::marker::PhantomData,
+                governor: self,
+                shard_idx,
+                reentrant: true,
+            });
+        }
+
         let prio = current_ambient_priority().unwrap_or(JobPriority::Batch);
         self.try_acquire_for(prio)
     }
@@ -543,6 +567,15 @@ impl Sme2Governor {
     /// Non-blocking attempt to acquire an `SME2` permit for explicit `priority`.
     #[inline]
     pub fn try_acquire_for(&self, priority: JobPriority) -> Option<Sme2Permit<'_>> {
+        if let Some(shard_idx) = reentrant_try_enter(self.id()) {
+            return Some(Sme2Permit {
+                _thread: std::marker::PhantomData,
+                governor: self,
+                shard_idx,
+                reentrant: true,
+            });
+        }
+
         match &self.arbiter {
             ArbiterBinding::None => self.try_acquire_with_reserved_and_shm(priority, 0, None),
             ArbiterBinding::Global => {

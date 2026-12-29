@@ -5,6 +5,71 @@
 
 use super::{MetalBufferBinding, MetalBytesBinding, MetalContext, MetalError, MetalPipeline};
 use std::marker::PhantomData;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+/// Compute command-encoder dispatch concurrency mode (`MTLDispatchType`).
+#[non_exhaustive]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum MetalDispatchType {
+    /// Execute encoded compute passes strictly in submission order (`MTLDispatchTypeSerial`).
+    #[default]
+    Serial,
+    /// Allow independent compute passes inside one encoder to overlap on the GPU
+    /// (`MTLDispatchTypeConcurrent`), synchronized explicitly via `memory_barrier: true`.
+    Concurrent,
+}
+
+/// GPU-side cross-command-buffer synchronization event (`id<MTLEvent>`).
+///
+/// Created via [`MetalContext::create_event`] and passed to
+/// [`MetalContext::dispatch_batch_async_with_events`] to chain dependent GPU submissions
+/// without waiting on the CPU between command buffers.
+pub struct MetalEvent {
+    #[cfg(all(target_vendor = "apple", not(miri)))]
+    inner: crate::ffi::RawEvent,
+    next_value: AtomicU64,
+}
+
+impl std::fmt::Debug for MetalEvent {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("MetalEvent")
+            .field("last_value", &self.last_signaled_value())
+            .finish()
+    }
+}
+
+impl MetalEvent {
+    #[cfg(all(target_vendor = "apple", not(miri)))]
+    #[inline]
+    pub(crate) fn from_raw(inner: crate::ffi::RawEvent) -> Self {
+        Self {
+            inner,
+            next_value: AtomicU64::new(0),
+        }
+    }
+
+    #[cfg(all(target_vendor = "apple", not(miri)))]
+    #[inline]
+    pub(crate) fn raw_event(&self) -> &crate::ffi::RawEvent {
+        &self.inner
+    }
+
+    /// Atomically allocate the next monotonic non-zero signal value (`1, 2, 3, ...`) for
+    /// coordinating dependent command buffers on this event.
+    #[inline]
+    pub fn next_signal_value(&self) -> u64 {
+        self.next_value
+            .fetch_add(1, Ordering::Relaxed)
+            .wrapping_add(1)
+    }
+
+    /// Return the most recent monotonic signal value handed out by [`Self::next_signal_value`]
+    /// (`0` if none has been allocated yet).
+    #[inline]
+    pub fn last_signaled_value(&self) -> u64 {
+        self.next_value.load(Ordering::Relaxed)
+    }
+}
 
 /// Maximum inline constant payload accepted by `-[MTLComputeCommandEncoder setBytes:length:atIndex:]`.
 const MAX_SET_BYTES_LEN: usize = 4096;
@@ -762,6 +827,110 @@ impl MetalContext {
         })
     }
 
+    /// Encode and synchronously execute `passes` using a concurrent compute command encoder
+    /// (`MTLDispatchTypeConcurrent`), overlapping independent passes on the Apple GPU while
+    /// honoring `pass.memory_barrier` between dependent stages.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MetalError::InvalidArgument`] if pre-dispatch validation fails, or
+    /// [`MetalError::ExecutionFailed`] if GPU submission or execution fails.
+    ///
+    /// # Safety
+    /// Caller must uphold shader ABI, buffer bounds, alignment, non-zero dimensions, and
+    /// race-free concurrent accesses (placing `memory_barrier: true` between dependent writes
+    /// and reads) until return.
+    pub unsafe fn execute_batch_concurrent(
+        &self,
+        passes: &[MetalDispatchSpec<'_>],
+    ) -> Result<MetalDispatchReceipt, MetalError> {
+        if passes.is_empty() {
+            let timing = self.raw_device().dispatch_empty_noop()?;
+            return Ok(Self::receipt_from_raw(timing));
+        }
+
+        let max_tg_mem = self.max_threadgroup_memory_bytes();
+        for pass in passes {
+            validate_dispatch_pass(pass, max_tg_mem)?;
+        }
+
+        // SAFETY: Caller verified shader ABI and race-free concurrent execution contract.
+        let timing = unsafe {
+            self.raw_device()
+                .encode_and_wait_passes_with_type(passes, true)?
+        };
+        let receipt = Self::receipt_from_raw(timing);
+        cauldrun_core::trace::record_gpu_slice(
+            receipt.gpu_start_s,
+            receipt.gpu_end_s,
+            receipt.effective_elapsed_us(),
+            false,
+        );
+        Ok(receipt)
+    }
+
+    /// Encode and commit `passes` asynchronously using a concurrent compute command encoder
+    /// (`MTLDispatchTypeConcurrent`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MetalError::InvalidArgument`] if pre-dispatch validation fails, or
+    /// [`MetalError::ExecutionFailed`] if command buffer submission fails.
+    ///
+    /// # Safety
+    /// Caller must uphold shader ABI, buffer bounds, race-free concurrent accesses, and keep
+    /// all referenced resources alive until the returned [`MetalFlight`] completes.
+    pub unsafe fn dispatch_batch_concurrent_async<'a>(
+        &'a self,
+        passes: &[MetalDispatchSpec<'a>],
+    ) -> Result<MetalFlight<'a>, MetalError> {
+        // SAFETY: Caller upholds concurrent dispatch safety until `MetalFlight::wait`.
+        unsafe {
+            self.dispatch_batch_async_with_events(passes, None, None, MetalDispatchType::Concurrent)
+        }
+    }
+
+    /// Encode optional `MTLEvent` wait (`wait_event`), `passes` (with serial or concurrent
+    /// `dispatch_type`), and optional `MTLEvent` signal (`signal_event`) into one asynchronous
+    /// command buffer, returning a [`MetalFlight`] borrowing all referenced resources.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MetalError::InvalidArgument`] if pre-dispatch validation fails,
+    /// [`MetalError::Unavailable`] if `MTLEvent` encoding is unsupported, or
+    /// [`MetalError::ExecutionFailed`] if command buffer creation fails.
+    ///
+    /// # Safety
+    /// Caller must uphold shader ABI, buffer bounds, race-free execution across ordered events
+    /// (ensuring any awaited `wait_event` value will be signaled to avoid GPU deadlock), and keep
+    /// all bound resources alive until completion.
+    pub unsafe fn dispatch_batch_async_with_events<'a>(
+        &'a self,
+        passes: &[MetalDispatchSpec<'a>],
+        wait_event: Option<(&'a MetalEvent, u64)>,
+        signal_event: Option<(&'a MetalEvent, u64)>,
+        dispatch_type: MetalDispatchType,
+    ) -> Result<MetalFlight<'a>, MetalError> {
+        let max_tg_mem = self.max_threadgroup_memory_bytes();
+        for pass in passes {
+            validate_dispatch_pass(pass, max_tg_mem)?;
+        }
+
+        let wait_raw = wait_event.map(|(ev, val)| (ev.raw_event(), val));
+        let signal_raw = signal_event.map(|(ev, val)| (ev.raw_event(), val));
+        let concurrent = matches!(dispatch_type, MetalDispatchType::Concurrent);
+
+        // SAFETY: Caller verified dispatch contracts and event ordering until completion.
+        let inner = unsafe {
+            self.raw_device()
+                .encode_and_commit_async_with_events(passes, wait_raw, signal_raw, concurrent)?
+        };
+        Ok(MetalFlight {
+            inner,
+            _borrow: PhantomData,
+        })
+    }
+
     /// Convenience 1D single-pass dispatch (`dispatchThreads:threadsPerThreadgroup:`).
     ///
     /// # Errors
@@ -978,6 +1147,54 @@ impl MetalContext {
     pub unsafe fn dispatch_batch_async<'a>(
         &'a self,
         _passes: &[MetalDispatchSpec<'a>],
+    ) -> Result<MetalFlight<'a>, MetalError> {
+        Err(MetalError::Unavailable)
+    }
+
+    /// Concurrent batch execution is unavailable on this target.
+    ///
+    /// # Errors
+    ///
+    /// Always returns [`MetalError::Unavailable`].
+    ///
+    /// # Safety
+    /// Match the shader ABI, buffer bounds, alignment, grid and threadgroup sizes.
+    pub unsafe fn execute_batch_concurrent(
+        &self,
+        _passes: &[MetalDispatchSpec<'_>],
+    ) -> Result<MetalDispatchReceipt, MetalError> {
+        Err(MetalError::Unavailable)
+    }
+
+    /// Asynchronous concurrent batch dispatch is unavailable on this target.
+    ///
+    /// # Errors
+    ///
+    /// Always returns [`MetalError::Unavailable`].
+    ///
+    /// # Safety
+    /// Match the shader ABI, buffer bounds, alignment, grid and threadgroup sizes.
+    pub unsafe fn dispatch_batch_concurrent_async<'a>(
+        &'a self,
+        _passes: &[MetalDispatchSpec<'a>],
+    ) -> Result<MetalFlight<'a>, MetalError> {
+        Err(MetalError::Unavailable)
+    }
+
+    /// Event-synchronized asynchronous batch dispatch is unavailable on this target.
+    ///
+    /// # Errors
+    ///
+    /// Always returns [`MetalError::Unavailable`].
+    ///
+    /// # Safety
+    /// Match the shader ABI, buffer bounds, alignment, grid and threadgroup sizes.
+    pub unsafe fn dispatch_batch_async_with_events<'a>(
+        &'a self,
+        _passes: &[MetalDispatchSpec<'a>],
+        _wait_event: Option<(&'a MetalEvent, u64)>,
+        _signal_event: Option<(&'a MetalEvent, u64)>,
+        _dispatch_type: MetalDispatchType,
     ) -> Result<MetalFlight<'a>, MetalError> {
         Err(MetalError::Unavailable)
     }

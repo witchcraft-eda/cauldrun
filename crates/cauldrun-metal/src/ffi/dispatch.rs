@@ -1,18 +1,22 @@
 use super::device::RawDevice;
 use super::objc::{
-    AutoreleasePool, Id, MTL_BARRIER_SCOPE_BUFFERS, MTL_COMMAND_BUFFER_STATUS_ERROR, Sel, hot_sel,
-    msg_id, msg_usize, msg_void, nserror_description, objc_msgSend, query_gpu_timestamps,
-    responds_to_selector, wait_command_buffer_cooperative,
+    AutoreleasePool, Id, MTL_BARRIER_SCOPE_BUFFERS, MTL_COMMAND_BUFFER_STATUS_ERROR,
+    MTL_DISPATCH_TYPE_CONCURRENT, MTL_DISPATCH_TYPE_SERIAL, Sel, hot_sel, msg_id, msg_usize,
+    msg_void, nserror_description, objc_msgSend, query_gpu_timestamps, responds_to_selector,
+    wait_command_buffer_cooperative,
 };
-use super::resources::{RawFlight, RawTiming};
+use super::resources::{RawEvent, RawFlight, RawTiming};
 use crate::{MetalDispatchSpec, MetalError, MtlSize};
 use std::ffi::c_void;
 use std::sync::OnceLock;
 use std::time::Instant;
 
 static SUPPORTS_MEMORY_BARRIER: OnceLock<bool> = OnceLock::new();
+static SUPPORTS_DISPATCH_TYPE: OnceLock<bool> = OnceLock::new();
+static SUPPORTS_EVENTS: OnceLock<bool> = OnceLock::new();
 
-/// Encode `passes` into one serial `MTLComputeCommandEncoder` on `cmd` and call `endEncoding`.
+/// Encode `passes` into one serial or concurrent `MTLComputeCommandEncoder` on `cmd` and call
+/// `endEncoding`.
 ///
 /// # Safety
 /// Caller guarantees valid `cmd` (`MTLCommandBuffer`), shader ABI, bounds, alignment,
@@ -20,12 +24,12 @@ static SUPPORTS_MEMORY_BARRIER: OnceLock<bool> = OnceLock::new();
 unsafe fn encode_passes_into_cmd(
     cmd: Id,
     passes: &[MetalDispatchSpec<'_>],
+    concurrent: bool,
 ) -> Result<(), MetalError> {
     // SAFETY: Look up `MTLComputeCommandEncoder` selectors and transmute `objc_msgSend`
     // to each exact non-variadic Objective-C method signature.
     let s = hot_sel();
     let (
-        sel_enc,
         sel_set_pso,
         sel_set_buf,
         sel_set_bytes,
@@ -55,7 +59,6 @@ unsafe fn encode_passes_into_cmd(
             std::mem::transmute(objc_msgSend as *const ());
 
         (
-            s.compute_encoder,
             s.set_pso,
             s.set_buf,
             s.set_bytes,
@@ -73,8 +76,32 @@ unsafe fn encode_passes_into_cmd(
         )
     };
 
-    // Encode all passes into ONE serial `MTLComputeCommandEncoder`.
-    let enc = unsafe { msg_id(cmd, sel_enc) };
+    // Encode all passes into ONE serial or concurrent `MTLComputeCommandEncoder`.
+    let enc = if concurrent {
+        let has_disp_type = *SUPPORTS_DISPATCH_TYPE.get_or_init(|| {
+            // SAFETY: Probes optional `computeCommandEncoderWithDispatchType:` selector once.
+            unsafe { responds_to_selector(cmd, s.compute_encoder_with_dispatch_type) }
+        });
+
+        if has_disp_type {
+            // SAFETY: `computeCommandEncoderWithDispatchType:` takes `(Id, Sel, usize) -> Id`.
+            let fn_enc: unsafe extern "C" fn(Id, Sel, usize) -> Id =
+                unsafe { std::mem::transmute(objc_msgSend as *const ()) };
+            unsafe {
+                fn_enc(
+                    cmd,
+                    s.compute_encoder_with_dispatch_type,
+                    MTL_DISPATCH_TYPE_CONCURRENT,
+                )
+            }
+        } else {
+            unsafe { msg_id(cmd, s.compute_encoder) }
+        }
+    } else {
+        let _ = MTL_DISPATCH_TYPE_SERIAL;
+        unsafe { msg_id(cmd, s.compute_encoder) }
+    };
+
     if enc.is_null() {
         return Err(MetalError::ExecutionFailed {
             message: "failed to create MTLComputeCommandEncoder".into(),
@@ -188,6 +215,22 @@ impl RawDevice {
         &self,
         passes: &[MetalDispatchSpec<'_>],
     ) -> Result<RawTiming, MetalError> {
+        // SAFETY: Caller verified dispatch contracts for all passes.
+        unsafe { self.encode_and_wait_passes_with_type(passes, false) }
+    }
+
+    /// Encode `passes` into a single serial or concurrent (`MTLDispatchTypeConcurrent`)
+    /// `MTLComputeCommandEncoder` + `MTLCommandBuffer` and synchronously wait for completion.
+    ///
+    /// # Safety
+    /// Caller must uphold the shader ABI, buffer bounds, alignment, non-zero grid/threadgroup
+    /// dimensions, race-free concurrent accesses (using `memory_barrier` between dependent passes),
+    /// and exclusive access to written buffers until return.
+    pub(crate) unsafe fn encode_and_wait_passes_with_type(
+        &self,
+        passes: &[MetalDispatchSpec<'_>],
+        concurrent: bool,
+    ) -> Result<RawTiming, MetalError> {
         let _pool = AutoreleasePool::push();
         let s = hot_sel();
         let t0 = Instant::now();
@@ -201,7 +244,7 @@ impl RawDevice {
         }
 
         // SAFETY: Caller verified dispatch contracts for all passes.
-        unsafe { encode_passes_into_cmd(cmd, passes)? };
+        unsafe { encode_passes_into_cmd(cmd, passes, concurrent)? };
 
         // SAFETY: Commits command buffer and waits until GPU completes.
         let status = unsafe {
@@ -228,10 +271,6 @@ impl RawDevice {
     /// Encode `passes` into one retained `MTLCommandBuffer`, commit immediately without
     /// blocking, and return a [`RawFlight`] completion handle.
     ///
-    /// Uses `-[MTLCommandQueue commandBuffer]` (retained resource references) so even if a
-    /// caller leaks the returned [`RawFlight`] via `std::mem::forget`, Metal keeps referenced
-    /// buffers and pipelines alive until GPU completion.
-    ///
     /// # Safety
     /// Caller must uphold the shader ABI, buffer bounds, alignment, non-zero grid/threadgroup
     /// dimensions, and exclusive access to written buffers until the returned [`RawFlight`]
@@ -240,12 +279,31 @@ impl RawDevice {
         &self,
         passes: &[MetalDispatchSpec<'_>],
     ) -> Result<RawFlight, MetalError> {
+        // SAFETY: Caller verified dispatch contracts for all passes.
+        unsafe { self.encode_and_commit_async_with_events(passes, None, None, false) }
+    }
+
+    /// Encode optional `encodeWaitForEvent:value:`, `passes` (serial or concurrent encoder),
+    /// and optional `encodeSignalEvent:value:` into one retained `MTLCommandBuffer`, commit
+    /// immediately without blocking, and return a [`RawFlight`].
+    ///
+    /// # Safety
+    /// Caller must uphold the shader ABI, buffer bounds, alignment, non-zero grid/threadgroup
+    /// dimensions, event ordering (avoiding GPU deadlocks), and exclusive access to written
+    /// buffers until the returned [`RawFlight`] finishes waiting.
+    pub(crate) unsafe fn encode_and_commit_async_with_events(
+        &self,
+        passes: &[MetalDispatchSpec<'_>],
+        wait_event: Option<(&RawEvent, u64)>,
+        signal_event: Option<(&RawEvent, u64)>,
+        concurrent: bool,
+    ) -> Result<RawFlight, MetalError> {
         let _pool = AutoreleasePool::push();
         let s = hot_sel();
         let submitted_at = Instant::now();
 
         // SAFETY: `-[MTLCommandQueue commandBuffer]` returns an autoreleased `MTLCommandBuffer`
-        // with retained references to bound buffers and pipelines.
+        // with retained references to bound buffers, events, and pipelines.
         let cmd = unsafe { msg_id(self.queue, s.cmd_buf_retained) };
         if cmd.is_null() {
             return Err(MetalError::ExecutionFailed {
@@ -253,9 +311,36 @@ impl RawDevice {
             });
         }
 
+        if wait_event.is_some() || signal_event.is_some() {
+            let has_events = *SUPPORTS_EVENTS.get_or_init(|| {
+                // SAFETY: Probes optional `encodeWaitForEvent:value:` and `encodeSignalEvent:value:`.
+                unsafe {
+                    responds_to_selector(cmd, s.encode_wait_for_event)
+                        && responds_to_selector(cmd, s.encode_signal_event)
+                }
+            });
+            if !has_events {
+                return Err(MetalError::Unavailable);
+            }
+        }
+
+        // SAFETY: `encodeWaitForEvent:value:` is encoded BEFORE opening any compute encoder.
+        if let Some((ev, val)) = wait_event {
+            let fn_wait: unsafe extern "C" fn(Id, Sel, Id, u64) =
+                unsafe { std::mem::transmute(objc_msgSend as *const ()) };
+            unsafe { fn_wait(cmd, s.encode_wait_for_event, ev.raw, val) };
+        }
+
         if !passes.is_empty() {
             // SAFETY: Caller verified dispatch contracts for all passes.
-            unsafe { encode_passes_into_cmd(cmd, passes)? };
+            unsafe { encode_passes_into_cmd(cmd, passes, concurrent)? };
+        }
+
+        // SAFETY: `encodeSignalEvent:value:` is encoded AFTER `endEncoding` and BEFORE `commit`.
+        if let Some((ev, val)) = signal_event {
+            let fn_sig: unsafe extern "C" fn(Id, Sel, Id, u64) =
+                unsafe { std::mem::transmute(objc_msgSend as *const ()) };
+            unsafe { fn_sig(cmd, s.encode_signal_event, ev.raw, val) };
         }
 
         // SAFETY: Retain `+1` before committing so `cmd` outlives `_pool`.

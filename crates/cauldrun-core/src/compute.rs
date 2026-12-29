@@ -681,6 +681,420 @@ fn slot_satisfies(slot: &GpuDeviceSlot, req: &GpuDispatchRequest) -> bool {
     true
 }
 
+/// Hardware throughput and interconnect profile calibrating CPU+GPU work splitting for
+/// [`HeterogeneousSplitter`].
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct HeterogeneousProfile {
+    /// Calibrated aggregate CPU SIMD/SME2 throughput in GFLOP/s (`> 0.0`).
+    pub cpu_gflops: f64,
+    /// Calibrated GPU compute throughput in GFLOP/s (`>= 0.0`; `0.0` disables GPU offload).
+    pub gpu_gflops: f64,
+    /// Fixed GPU command-buffer launch & synchronization floor in microseconds (`>= 0.0`).
+    pub gpu_launch_overhead_us: f64,
+    /// Memory architecture governing whether PCIe host↔device transfers incur bandwidth cost.
+    pub memory_architecture: MemoryArchitecture,
+    /// Unidirectional host-to-device transfer bandwidth in GB/s (used when `Discrete`).
+    pub h2d_gbps: f64,
+    /// Unidirectional device-to-host transfer bandwidth in GB/s (used when `Discrete`).
+    pub d2h_gbps: f64,
+    /// Minimum work units assigned to GPU before splitting (prevents tiny underutilized grids).
+    pub min_gpu_units: usize,
+}
+
+impl HeterogeneousProfile {
+    /// Derive a [`HeterogeneousProfile`] from static [`ComputeDeviceInfo`] plus empirically
+    /// measured CPU throughput, GPU throughput, and GPU dispatch floor.
+    pub fn from_device_info(
+        info: &ComputeDeviceInfo,
+        cpu_gflops: f64,
+        gpu_gflops: f64,
+        gpu_launch_overhead_us: f64,
+    ) -> Self {
+        let bw = if info.memory_architecture.is_unified() {
+            0.0
+        } else if info.pcie_bandwidth_hint_gbps > 0.0 {
+            f64::from(info.pcie_bandwidth_hint_gbps)
+        } else {
+            32.0
+        };
+
+        Self {
+            cpu_gflops: sanitize_positive(cpu_gflops, 1.0),
+            gpu_gflops: sanitize_non_negative(gpu_gflops),
+            gpu_launch_overhead_us: sanitize_non_negative(gpu_launch_overhead_us),
+            memory_architecture: info.memory_architecture,
+            h2d_gbps: bw,
+            d2h_gbps: bw,
+            min_gpu_units: (info.wave_size as usize).max(1),
+        }
+    }
+
+    /// Update discrete PCIe H2D and D2H bandwidths (in GB/s) from empirical calibration.
+    #[must_use]
+    #[inline]
+    pub fn with_pcie_bandwidth(mut self, h2d_gbps: f64, d2h_gbps: f64) -> Self {
+        self.h2d_gbps = sanitize_non_negative(h2d_gbps);
+        self.d2h_gbps = sanitize_non_negative(d2h_gbps);
+        self
+    }
+
+    /// Set the minimum GPU work-unit threshold before hybrid offload activates.
+    #[must_use]
+    #[inline]
+    pub const fn with_min_gpu_units(mut self, min_gpu_units: usize) -> Self {
+        self.min_gpu_units = min_gpu_units;
+        self
+    }
+}
+
+/// Homogeneous workload shape submitted to [`HeterogeneousSplitter::split`].
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct HeterogeneousWorkload {
+    /// Total homogeneous work units (e.g., solver corners, matrix rows, tiles, or elements).
+    pub total_units: usize,
+    /// Floating-point operations required per work unit.
+    pub flops_per_unit: f64,
+    /// Host-to-device input bytes per unit (charged only on [`MemoryArchitecture::Discrete`]).
+    pub h2d_bytes_per_unit: f64,
+    /// Device-to-host output bytes per unit (charged only on [`MemoryArchitecture::Discrete`]).
+    pub d2h_bytes_per_unit: f64,
+    /// Optional alignment granularity for `gpu_units` (e.g. warp/wavefront size `32`; `0`/`1` = unaligned).
+    pub gpu_alignment: usize,
+}
+
+impl HeterogeneousWorkload {
+    /// Construct a workload with explicit compute and per-unit transfer costs.
+    #[inline]
+    pub const fn new(
+        total_units: usize,
+        flops_per_unit: f64,
+        h2d_bytes_per_unit: f64,
+        d2h_bytes_per_unit: f64,
+    ) -> Self {
+        Self {
+            total_units,
+            flops_per_unit,
+            h2d_bytes_per_unit,
+            d2h_bytes_per_unit,
+            gpu_alignment: 1,
+        }
+    }
+
+    /// Align GPU unit counts to multiples of `alignment` (for example warp/wavefront width).
+    #[must_use]
+    #[inline]
+    pub const fn with_gpu_alignment(mut self, alignment: usize) -> Self {
+        self.gpu_alignment = alignment;
+        self
+    }
+}
+
+/// Calibrated CPU+GPU partition computed by [`HeterogeneousSplitter::split`].
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct HeterogeneousSplit {
+    /// Work units assigned to CPU SIMD/SME2 workers.
+    pub cpu_units: usize,
+    /// Work units assigned to the GPU (`cpu_units + gpu_units == total_units`).
+    pub gpu_units: usize,
+    /// Estimated CPU execution time in microseconds.
+    pub estimated_cpu_us: f64,
+    /// Estimated GPU compute + launch + transfer time in microseconds.
+    pub estimated_gpu_us: f64,
+    /// Predicted parallel makespan `max(estimated_cpu_us, estimated_gpu_us)` in microseconds.
+    pub estimated_makespan_us: f64,
+    /// Estimated time if all units ran strictly on CPU in microseconds.
+    pub cpu_only_us: f64,
+    /// Estimated time if all units ran strictly on GPU in microseconds (`f64::INFINITY` if unavailable).
+    pub gpu_only_us: f64,
+    /// Predicted speedup over CPU-only execution (`cpu_only_us / estimated_makespan_us`).
+    pub estimated_speedup_vs_cpu: f64,
+}
+
+impl HeterogeneousSplit {
+    /// Return `true` when all work stays on CPU (`gpu_units == 0`).
+    #[inline]
+    pub const fn is_cpu_only(&self) -> bool {
+        self.gpu_units == 0
+    }
+
+    /// Return `true` when all work offloads to GPU (`cpu_units == 0 && gpu_units > 0`).
+    #[inline]
+    pub const fn is_gpu_only(&self) -> bool {
+        self.cpu_units == 0 && self.gpu_units > 0
+    }
+
+    /// Return `true` when both CPU and GPU execute concurrently (`cpu_units > 0 && gpu_units > 0`).
+    #[inline]
+    pub const fn is_hybrid(&self) -> bool {
+        self.cpu_units > 0 && self.gpu_units > 0
+    }
+
+    /// Fraction of total work units assigned to GPU in `[0.0, 1.0]`.
+    #[inline]
+    pub fn gpu_fraction(&self) -> f64 {
+        let total = self.cpu_units.saturating_add(self.gpu_units);
+        if total == 0 {
+            0.0
+        } else {
+            (self.gpu_units as f64) / (total as f64)
+        }
+    }
+}
+
+/// Calibrated CPU+GPU work-partitioning cost model minimizing makespan
+/// $\max(T_{\text{cpu}}(N - n_g), T_{\text{gpu}}(n_g))$ across CPU SIMD/SME2 workers and
+/// Unified-Memory (UMA) or discrete PCIe GPUs, with optional online EWMA throughput refinement.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct HeterogeneousSplitter {
+    profile: HeterogeneousProfile,
+    ewma_alpha: f64,
+}
+
+impl HeterogeneousSplitter {
+    /// Default EWMA smoothing factor (`0.25`) for online throughput observations.
+    pub const DEFAULT_EWMA_ALPHA: f64 = 0.25;
+
+    /// Construct a [`HeterogeneousSplitter`] from a calibrated [`HeterogeneousProfile`].
+    #[inline]
+    pub const fn new(profile: HeterogeneousProfile) -> Self {
+        Self {
+            profile,
+            ewma_alpha: Self::DEFAULT_EWMA_ALPHA,
+        }
+    }
+
+    /// Override the online EWMA smoothing factor (clamped to `[0.05, 0.9]`).
+    #[must_use]
+    #[inline]
+    pub fn with_ewma_alpha(mut self, alpha: f64) -> Self {
+        if alpha.is_finite() {
+            self.ewma_alpha = alpha.clamp(0.05, 0.9);
+        }
+        self
+    }
+
+    /// Borrow the active hardware throughput and interconnect profile.
+    #[inline]
+    pub const fn profile(&self) -> &HeterogeneousProfile {
+        &self.profile
+    }
+
+    /// Compute the makespan-minimizing CPU vs. GPU partition for `workload`.
+    ///
+    /// Guarantees `split.cpu_units + split.gpu_units == workload.total_units`.
+    pub fn split(&self, workload: &HeterogeneousWorkload) -> HeterogeneousSplit {
+        let total = workload.total_units;
+        if total == 0 {
+            return HeterogeneousSplit {
+                cpu_units: 0,
+                gpu_units: 0,
+                estimated_cpu_us: 0.0,
+                estimated_gpu_us: 0.0,
+                estimated_makespan_us: 0.0,
+                cpu_only_us: 0.0,
+                gpu_only_us: 0.0,
+                estimated_speedup_vs_cpu: 1.0,
+            };
+        }
+
+        let flops = sanitize_non_negative(workload.flops_per_unit);
+        let cpu_gflops = sanitize_positive(self.profile.cpu_gflops, 1.0);
+        let cpu_us_per_unit = flops / (cpu_gflops * 1_000.0);
+        let cpu_only_us = (total as f64) * cpu_us_per_unit;
+
+        let gpu_gflops = sanitize_non_negative(self.profile.gpu_gflops);
+        if gpu_gflops <= 0.0 || flops <= 0.0 {
+            return HeterogeneousSplit {
+                cpu_units: total,
+                gpu_units: 0,
+                estimated_cpu_us: cpu_only_us,
+                estimated_gpu_us: 0.0,
+                estimated_makespan_us: cpu_only_us,
+                cpu_only_us,
+                gpu_only_us: f64::INFINITY,
+                estimated_speedup_vs_cpu: 1.0,
+            };
+        }
+
+        let xfer_us_per_unit = if self.profile.memory_architecture.is_unified() {
+            0.0
+        } else {
+            let h2d_bytes = sanitize_non_negative(workload.h2d_bytes_per_unit);
+            let d2h_bytes = sanitize_non_negative(workload.d2h_bytes_per_unit);
+
+            let h2d_us = if h2d_bytes == 0.0 {
+                0.0
+            } else if self.profile.h2d_gbps > 0.0 && self.profile.h2d_gbps.is_finite() {
+                h2d_bytes / (self.profile.h2d_gbps * 1_000.0)
+            } else {
+                f64::INFINITY
+            };
+
+            let d2h_us = if d2h_bytes == 0.0 {
+                0.0
+            } else if self.profile.d2h_gbps > 0.0 && self.profile.d2h_gbps.is_finite() {
+                d2h_bytes / (self.profile.d2h_gbps * 1_000.0)
+            } else {
+                f64::INFINITY
+            };
+
+            h2d_us + d2h_us
+        };
+
+        let gpu_us_per_unit = (flops / (gpu_gflops * 1_000.0)) + xfer_us_per_unit;
+        if !gpu_us_per_unit.is_finite() {
+            return HeterogeneousSplit {
+                cpu_units: total,
+                gpu_units: 0,
+                estimated_cpu_us: cpu_only_us,
+                estimated_gpu_us: 0.0,
+                estimated_makespan_us: cpu_only_us,
+                cpu_only_us,
+                gpu_only_us: f64::INFINITY,
+                estimated_speedup_vs_cpu: 1.0,
+            };
+        }
+
+        let launch_us = sanitize_non_negative(self.profile.gpu_launch_overhead_us);
+        let gpu_only_us = launch_us + (total as f64) * gpu_us_per_unit;
+        let min_gpu = self.profile.min_gpu_units.max(1);
+
+        let eval_candidate = |gpu_units: usize| -> (f64, f64, f64) {
+            let cpu_units = total - gpu_units;
+            let cpu_us = (cpu_units as f64) * cpu_us_per_unit;
+            let gpu_us = if gpu_units == 0 {
+                0.0
+            } else {
+                launch_us + (gpu_units as f64) * gpu_us_per_unit
+            };
+            (cpu_us, gpu_us, cpu_us.max(gpu_us))
+        };
+
+        // Start from CPU-only baseline; offload only when GPU strictly improves makespan.
+        let mut best_gpu = 0usize;
+        let mut best_eval = eval_candidate(0);
+
+        // Closed-form continuous optimum where `T_cpu(N - n_g) == T_gpu(n_g)`.
+        let denom = cpu_us_per_unit + gpu_us_per_unit;
+        let mut candidates = [0usize; 6];
+        let mut cand_len = 0usize;
+
+        let mut push_cand = |g: usize| {
+            if g > 0 && g <= total && (g >= min_gpu || g == total) && cand_len < candidates.len() {
+                candidates[cand_len] = g;
+                cand_len += 1;
+            }
+        };
+
+        if denom > 0.0 && cpu_only_us > launch_us {
+            let ideal_gpu = ((cpu_only_us - launch_us) / denom).clamp(0.0, total as f64);
+            let floor_g = ideal_gpu as usize;
+            let ceil_g = floor_g.saturating_add(1).min(total);
+            let align = workload.gpu_alignment.max(1);
+
+            if align <= 1 {
+                push_cand(floor_g);
+                push_cand(ceil_g);
+            } else {
+                let down = (floor_g / align) * align;
+                let up = floor_g.div_ceil(align).saturating_mul(align).min(total);
+                push_cand(down);
+                push_cand(up);
+            }
+        }
+
+        if total >= min_gpu {
+            push_cand(total);
+        }
+
+        // Require at least a 1% makespan gain before engaging the GPU to avoid noisy break-even splits.
+        let threshold_ms = best_eval.2 * 0.99;
+
+        for &g in &candidates[..cand_len] {
+            let ev = eval_candidate(g);
+            let improves = if best_gpu == 0 {
+                ev.2 < threshold_ms
+            } else {
+                ev.2 + 1e-12 < best_eval.2
+            };
+
+            if improves {
+                best_gpu = g;
+                best_eval = ev;
+            }
+        }
+
+        let speedup = if best_eval.2 > 0.0 {
+            cpu_only_us / best_eval.2
+        } else {
+            1.0
+        };
+
+        HeterogeneousSplit {
+            cpu_units: total - best_gpu,
+            gpu_units: best_gpu,
+            estimated_cpu_us: best_eval.0,
+            estimated_gpu_us: best_eval.1,
+            estimated_makespan_us: best_eval.2,
+            cpu_only_us,
+            gpu_only_us,
+            estimated_speedup_vs_cpu: speedup,
+        }
+    }
+
+    /// Refine the modeled CPU throughput (`cpu_gflops`) from an observed execution sample.
+    pub fn observe_cpu_sample(&mut self, units: usize, flops_per_unit: f64, elapsed_us: f64) {
+        if units == 0
+            || !flops_per_unit.is_finite()
+            || flops_per_unit <= 0.0
+            || !elapsed_us.is_finite()
+            || elapsed_us <= 0.0
+        {
+            return;
+        }
+
+        let measured_gflops = ((units as f64) * flops_per_unit) / (elapsed_us * 1_000.0);
+        if measured_gflops.is_finite() && measured_gflops > 0.0 {
+            let a = self.ewma_alpha;
+            self.profile.cpu_gflops = (1.0 - a) * self.profile.cpu_gflops + a * measured_gflops;
+        }
+    }
+
+    /// Refine the modeled GPU compute throughput (`gpu_gflops`) from an observed GPU execution
+    /// duration (excluding fixed launch overhead when `elapsed_us > gpu_launch_overhead_us`).
+    pub fn observe_gpu_sample(&mut self, units: usize, flops_per_unit: f64, elapsed_us: f64) {
+        if units == 0
+            || !flops_per_unit.is_finite()
+            || flops_per_unit <= 0.0
+            || !elapsed_us.is_finite()
+            || elapsed_us <= 0.0
+        {
+            return;
+        }
+
+        let net_us = (elapsed_us - self.profile.gpu_launch_overhead_us).max(elapsed_us * 0.25);
+        let measured_gflops = ((units as f64) * flops_per_unit) / (net_us * 1_000.0);
+        if measured_gflops.is_finite() && measured_gflops > 0.0 {
+            let a = self.ewma_alpha;
+            self.profile.gpu_gflops = (1.0 - a) * self.profile.gpu_gflops + a * measured_gflops;
+        }
+    }
+}
+
+#[inline]
+fn sanitize_positive(v: f64, fallback: f64) -> f64 {
+    if v.is_finite() && v > 0.0 {
+        v
+    } else {
+        fallback
+    }
+}
+
+#[inline]
+fn sanitize_non_negative(v: f64) -> f64 {
+    if v.is_finite() && v >= 0.0 { v } else { 0.0 }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -739,5 +1153,63 @@ mod tests {
         };
         assert_eq!(inverted.gpu_elapsed_s(), None);
         assert_eq!(inverted.effective_elapsed_us(), 77);
+    }
+
+    #[test]
+    fn heterogeneous_splitter_models_uma_vs_discrete_pcie_and_launch_floor() {
+        let uma_profile = HeterogeneousProfile {
+            cpu_gflops: 400.0,
+            gpu_gflops: 1_600.0,
+            gpu_launch_overhead_us: 30.0,
+            memory_architecture: MemoryArchitecture::Unified,
+            h2d_gbps: 0.0,
+            d2h_gbps: 0.0,
+            min_gpu_units: 32,
+        };
+        let splitter = HeterogeneousSplitter::new(uma_profile);
+
+        // 1. Tiny workload (CPU takes ~5 us < 30 us GPU launch floor) -> stays 100% on CPU.
+        let tiny = splitter.split(&HeterogeneousWorkload::new(100, 20_000.0, 256.0, 256.0));
+        assert!(tiny.is_cpu_only());
+        assert_eq!(tiny.cpu_units, 100);
+        assert_eq!(tiny.gpu_units, 0);
+
+        // 2. Large UMA workload -> hybrid ~20% CPU / ~80% GPU (~4.5x+ speedup over CPU-only).
+        let large_work =
+            HeterogeneousWorkload::new(10_000, 1_000_000.0, 4096.0, 4096.0).with_gpu_alignment(32);
+        let uma_split = splitter.split(&large_work);
+        assert!(uma_split.is_hybrid());
+        assert_eq!(uma_split.cpu_units + uma_split.gpu_units, 10_000);
+        assert_eq!(uma_split.gpu_units % 32, 0);
+        assert!(uma_split.estimated_speedup_vs_cpu > 4.0);
+        assert!(uma_split.gpu_fraction() > 0.70 && uma_split.gpu_fraction() < 0.85);
+
+        // 3. Discrete PCIe transfer penalty reduces GPU share for bandwidth-heavy payloads.
+        let discrete_profile = HeterogeneousProfile {
+            memory_architecture: MemoryArchitecture::Discrete,
+            h2d_gbps: 16.0,
+            d2h_gbps: 16.0,
+            ..uma_profile
+        };
+        let discrete_splitter = HeterogeneousSplitter::new(discrete_profile);
+        let bw_heavy = HeterogeneousWorkload::new(10_000, 200_000.0, 32_768.0, 32_768.0);
+        let uma_bw = splitter.split(&bw_heavy);
+        let disc_bw = discrete_splitter.split(&bw_heavy);
+        assert!(
+            disc_bw.gpu_units < uma_bw.gpu_units,
+            "PCIe transfer cost should shift bandwidth-heavy share from GPU ({}) back to CPU ({})",
+            uma_bw.gpu_units,
+            disc_bw.gpu_units
+        );
+
+        // 4. Online EWMA observation updates profile smoothly and ignores invalid samples.
+        let mut adaptive = splitter;
+        let before_gpu = adaptive.profile().gpu_gflops;
+        adaptive.observe_gpu_sample(1000, 1_000_000.0, 1_000.0);
+        assert!(adaptive.profile().gpu_gflops < before_gpu);
+        let snap = *adaptive.profile();
+        adaptive.observe_cpu_sample(0, 100.0, 10.0);
+        adaptive.observe_gpu_sample(100, f64::NAN, 10.0);
+        assert_eq!(*adaptive.profile(), snap);
     }
 }
