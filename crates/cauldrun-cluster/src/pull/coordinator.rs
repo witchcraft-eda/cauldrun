@@ -2,7 +2,11 @@
 use super::PullWorker;
 use super::peer::{RegisteredPullPeer, accept_mtls_worker};
 use crate::pairing::{PairingServer, PairingSession};
-use crate::policy::{DefaultPolicyEngine, PolicyEngine, TrustRoot};
+use crate::policy::{
+    DefaultPolicyEngine, FleetPacingMode, OsPowerThermalProbe, PolicyEngine,
+    PowerThermalHysteresis, PowerThermalHysteresisConfig, PowerThermalProbe, PowerThermalSnapshot,
+    TrustRoot,
+};
 use crate::protocol::WireMessage;
 use crate::tls::{CertRevocationList, NodeTlsIdentity, build_coordinator_server_config};
 use crate::{ClusterError, WorkerCapabilities};
@@ -25,6 +29,9 @@ pub struct PullCoordinator {
     tls_config: Arc<RwLock<Arc<ServerConfig>>>,
     pub(super) policy_engine: Arc<dyn PolicyEngine>,
     pub(super) peers: Arc<Mutex<Vec<Arc<RegisteredPullPeer>>>>,
+    power_probe: RwLock<Arc<dyn PowerThermalProbe>>,
+    pacing_hysteresis: Mutex<PowerThermalHysteresis>,
+    local_node_id: RwLock<Option<String>>,
     shutdown: Arc<AtomicBool>,
     accept_thread: Option<JoinHandle<()>>,
 }
@@ -133,6 +140,9 @@ impl PullCoordinator {
             tls_config,
             policy_engine,
             peers,
+            power_probe: RwLock::new(Arc::new(OsPowerThermalProbe::new())),
+            pacing_hysteresis: Mutex::new(PowerThermalHysteresis::default()),
+            local_node_id: RwLock::new(None),
             shutdown,
             accept_thread: Some(accept_thread),
         })
@@ -258,6 +268,71 @@ impl PullCoordinator {
             .filter(|p| p.alive.load(Ordering::Acquire))
             .map(|p| (p.claims.node_id.clone(), p.capabilities.clone()))
             .collect()
+    }
+
+    /// Install a custom [`PowerThermalProbe`] (for example [`crate::SimulatedPowerThermalProbe`]
+    /// in CI tests or a custom platform telemetry source) queried by
+    /// [`crate::CostTierPolicy::PowerThermalAware`].
+    pub fn set_power_thermal_probe(&self, probe: Arc<dyn PowerThermalProbe>) {
+        let mut guard = self.power_probe.write().unwrap_or_else(|e| e.into_inner());
+        *guard = probe;
+    }
+
+    /// Configure the [`PowerThermalHysteresisConfig`] smoothing battery and thermal transitions
+    /// for [`crate::CostTierPolicy::PowerThermalAware`].
+    pub fn set_power_thermal_hysteresis(&self, config: PowerThermalHysteresisConfig) {
+        let mut guard = self
+            .pacing_hysteresis
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        *guard = PowerThermalHysteresis::new(config);
+    }
+
+    /// Identify the local co-located worker's attested `node_id` so live local power/thermal
+    /// telemetry from this coordinator's [`PowerThermalProbe`] dynamically updates that peer's
+    /// shedding eligibility without requiring worker reconnects.
+    pub fn set_local_node_id(&self, node_id: Option<String>) {
+        let mut guard = self
+            .local_node_id
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
+        *guard = node_id;
+    }
+
+    /// Return the configured local co-located worker `node_id`, if any.
+    pub fn local_node_id(&self) -> Option<String> {
+        self.local_node_id
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    /// Sample the active [`PowerThermalProbe`], advance the hysteresis state machine, and return
+    /// `(snapshot, pacing_mode)`.
+    pub fn sample_power_thermal(&self) -> (PowerThermalSnapshot, FleetPacingMode) {
+        let probe = {
+            let guard = self.power_probe.read().unwrap_or_else(|e| e.into_inner());
+            Arc::clone(&*guard)
+        };
+        let snapshot = probe.sample();
+
+        let mode = {
+            let mut hyst = self
+                .pacing_hysteresis
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            hyst.evaluate(snapshot)
+        };
+
+        (snapshot, mode)
+    }
+
+    /// Return the current hysteresis [`FleetPacingMode`] without advancing the probe.
+    pub fn current_pacing_mode(&self) -> FleetPacingMode {
+        self.pacing_hysteresis
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .mode()
     }
 
     /// Gracefully shut down the coordinator listener and notify connected pull workers.

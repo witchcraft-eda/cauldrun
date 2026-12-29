@@ -5,6 +5,15 @@
 //! Slurm / LSF cluster tiers.
 #![forbid(unsafe_code)]
 
+pub mod power_thermal;
+
+pub use power_thermal::{
+    FleetPacingMode, OsPowerThermalProbe, PowerSource, PowerThermalHysteresis,
+    PowerThermalHysteresisConfig, PowerThermalProbe, PowerThermalSnapshot,
+    SimulatedPowerThermalProbe, ThermalPressure, decode_power_thermal_labels,
+    encode_power_thermal_labels,
+};
+
 use crate::crypto::{EnvelopeKey, random_bytes_32};
 use crate::tls::{
     Ed25519RcgenKey, NodeTlsIdentity, build_self_signed_ca, issue_signed_coordinator_cert,

@@ -16,6 +16,7 @@ pub mod shm;
 pub mod sme2;
 pub mod thermal;
 pub mod topology;
+pub mod trace;
 
 pub use arbiter::{
     ArbiterMode, ArbiterStatsSnapshot, BatchDispatchLimits, DEFAULT_INTERACTIVE_LEASE_TTL_MS,
@@ -63,10 +64,17 @@ pub use sme2::{
     enter_streaming_region_with_hooks, is_sme2_streaming_active, sme2_streaming_depth,
     try_enter_streaming_region,
 };
-pub use thermal::{ThermalState, detect_thermal_state, parse_linux_thermal_millic};
+pub use thermal::{
+    HostPowerSource, ThermalState, detect_power_source, detect_thermal_state,
+    parse_linux_power_supply, parse_linux_thermal_millic,
+};
 pub use topology::{
     HardwareTopology, LocalityDomain, PerfLevel, PerfTierKind, ThreadQos,
     current_thread_allowed_cpus, pin_current_thread_to_cpus, set_current_thread_qos,
+};
+pub use trace::{
+    HardwareUnit, RooflineBound, RooflineConfig, RooflineKernelSummary, RooflineRecorder,
+    RooflineReport, RooflineSample, RooflineSampleMetrics, RooflineScope,
 };
 
 #[cfg(doctest)]

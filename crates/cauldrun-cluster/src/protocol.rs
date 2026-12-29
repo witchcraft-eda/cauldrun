@@ -81,6 +81,23 @@ impl WorkerCapabilities {
         self.vram_bytes = vram_bytes;
         self
     }
+
+    /// Annotate this worker advertisement with its current [`crate::PowerThermalSnapshot`]
+    /// using standardized non-breaking capability labels.
+    #[must_use]
+    pub fn with_power_thermal(mut self, snapshot: crate::PowerThermalSnapshot) -> Self {
+        self.labels
+            .retain(|l| !l.starts_with("cauldrun.power=") && !l.starts_with("cauldrun.thermal="));
+        self.labels
+            .extend(crate::policy::encode_power_thermal_labels(snapshot));
+        self
+    }
+
+    /// Parse the advertised [`crate::PowerThermalSnapshot`] from this worker's capability labels.
+    #[inline]
+    pub fn power_thermal_snapshot(&self) -> crate::PowerThermalSnapshot {
+        crate::policy::decode_power_thermal_labels(&self.labels)
+    }
 }
 
 /// Execution limits and retry policy enforced per remote job.

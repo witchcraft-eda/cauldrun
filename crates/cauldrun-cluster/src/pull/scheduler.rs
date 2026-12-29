@@ -1,12 +1,13 @@
 use super::config::{ClusterRoutingOptions, CostTierPolicy};
 use super::coordinator::PullCoordinator;
 use super::peer::RegisteredPullPeer;
-use crate::policy::ArtifactPolicy;
+use crate::policy::{ArtifactPolicy, FleetPacingMode};
 use crate::protocol::{WireMessage, deterministic_chunk_seed};
 use crate::{
     BlobDigest, ChunkProgress, ChunkResult, ClusterCancelToken, ClusterError, ClusterJob,
     ClusterJobReport,
 };
+use cauldrun_core::JobPriority;
 use std::cmp::Reverse;
 use std::collections::{BinaryHeap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -133,11 +134,36 @@ impl PullCoordinator {
             });
         }
 
-        // Order lowest cost_tier first, then highest GPU VRAM and CPU core capacity.
+        let (local_power_snap, pacing_mode) =
+            if routing.cost_tier_policy == CostTierPolicy::PowerThermalAware {
+                self.sample_power_thermal()
+            } else {
+                (Default::default(), FleetPacingMode::Normal)
+            };
+        let local_node_id = self.local_node_id();
+
+        let effective_peer_power = |peer: &RegisteredPullPeer| {
+            if local_node_id.as_deref() == Some(peer.claims.node_id.as_str()) {
+                local_power_snap
+            } else {
+                peer.capabilities.power_thermal_snapshot()
+            }
+        };
+
+        // Order by power/thermal/cost rank first, then highest GPU VRAM and CPU core capacity.
         eligible.sort_by(|a, b| {
-            a.capabilities
-                .cost_tier
-                .cmp(&b.capabilities.cost_tier)
+            let rank_a = routing.cost_tier_policy.peer_routing_rank(
+                a.capabilities.cost_tier,
+                effective_peer_power(a),
+                job.priority,
+            );
+            let rank_b = routing.cost_tier_policy.peer_routing_rank(
+                b.capabilities.cost_tier,
+                effective_peer_power(b),
+                job.priority,
+            );
+            rank_a
+                .cmp(&rank_b)
                 .then_with(|| b.capabilities.vram_bytes.cmp(&a.capabilities.vram_bytes))
                 .then_with(|| b.capabilities.cpu_cores.cmp(&a.capabilities.cpu_cores))
         });
@@ -146,6 +172,33 @@ impl PullCoordinator {
             let min_tier = eligible[0].capabilities.cost_tier;
             eligible.retain(|p| p.capabilities.cost_tier == min_tier);
         }
+
+        // Under `PowerThermalAware` + `Batch`, battery-powered or thermally throttled peers
+        // defer claiming chunks while at least one healthy plugged-in AC peer remains alive,
+        // automatically taking over with zero dropped tasks if all AC peers go offline.
+        let (peer_is_healthy_ac, peer_should_shed): (Vec<bool>, Vec<bool>) =
+            if routing.cost_tier_policy == CostTierPolicy::PowerThermalAware
+                && job.priority == JobPriority::Batch
+            {
+                let mut ac_flags = Vec::with_capacity(eligible.len());
+                let mut shed_flags = Vec::with_capacity(eligible.len());
+
+                for peer in &eligible {
+                    let snap = effective_peer_power(peer);
+                    let is_local = local_node_id.as_deref() == Some(peer.claims.node_id.as_str());
+                    let is_ac_healthy = snap.is_healthy_ac_peer()
+                        && !(is_local && pacing_mode == FleetPacingMode::ShedBatchToAcPeers);
+                    let shed = snap.is_battery_or_throttled()
+                        || (is_local && pacing_mode == FleetPacingMode::ShedBatchToAcPeers);
+
+                    ac_flags.push(is_ac_healthy);
+                    shed_flags.push(shed);
+                }
+
+                (ac_flags, shed_flags)
+            } else {
+                (vec![false; eligible.len()], vec![false; eligible.len()])
+            };
 
         struct PendingItem {
             slot_idx: usize,
@@ -241,6 +294,8 @@ impl PullCoordinator {
         let progress_ref = &on_progress;
         let straggler_policy = routing.straggler_policy;
         let eligible_ref = &eligible;
+        let peer_is_healthy_ac_ref = &peer_is_healthy_ac[..];
+        let peer_should_shed_ref = &peer_should_shed[..];
         let slot_done_ref = &slot_done[..];
 
         thread::scope(|scope| {
@@ -261,6 +316,32 @@ impl PullCoordinator {
                                     return;
                                 }
 
+                                if st.completed == total_chunks
+                                    || (st.queue.is_empty() && st.in_flight == 0)
+                                {
+                                    st.active_workers = st.active_workers.saturating_sub(1);
+                                    shared.1.notify_all();
+                                    return;
+                                }
+
+                                // Shed heavy batch work off battery/throttled peers whenever at
+                                // least one healthy plugged-in AC peer is alive; wake immediately
+                                // for zero-drop failover if all AC peers disconnect.
+                                if peer_should_shed_ref[peer_idx]
+                                    && eligible_ref.iter().enumerate().any(|(j, p)| {
+                                        j != peer_idx
+                                            && peer_is_healthy_ac_ref[j]
+                                            && p.alive.load(Ordering::Acquire)
+                                    })
+                                {
+                                    let (next_st, _) = shared
+                                        .1
+                                        .wait_timeout(st, Duration::from_millis(10))
+                                        .unwrap_or_else(|e| e.into_inner());
+                                    st = next_st;
+                                    continue;
+                                }
+
                                 if let Some(next) = st.queue.pop_front() {
                                     if slot_done_ref[next.slot_idx].load(Ordering::Relaxed) {
                                         continue;
@@ -274,12 +355,6 @@ impl PullCoordinator {
                                         paused: false,
                                     });
                                     break (next, ckpt);
-                                }
-
-                                if st.completed == total_chunks || st.in_flight == 0 {
-                                    st.active_workers = st.active_workers.saturating_sub(1);
-                                    shared.1.notify_all();
-                                    return;
                                 }
 
                                 // Check if an incomplete in-flight chunk is paused or lagging

@@ -2,12 +2,14 @@
 use super::{PullCoordinator, PullWorker};
 #[cfg(doc)]
 use crate::WorkerCapabilities;
-use cauldrun_core::MemoryBudget;
+use crate::policy::{PowerSource, PowerThermalSnapshot, ThermalPressure};
+use cauldrun_core::{JobPriority, MemoryBudget};
 use std::sync::Arc;
 use std::time::Duration;
 
 /// Cost-tier routing strategy controlling how [`PullCoordinator`] chooses between free owned
-/// LAN hardware (`cost_tier = 0`) and paid burst/cloud workers (`cost_tier > 0`).
+/// LAN hardware (`cost_tier = 0`), plugged-in AC vs. battery/thermally throttled peers, and
+/// paid burst/cloud workers (`cost_tier > 0`).
 #[non_exhaustive]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum CostTierPolicy {
@@ -19,6 +21,56 @@ pub enum CostTierPolicy {
     /// (e.g., `100%` on free owned LAN machines when alive, spilling to higher tiers only if all
     /// cheaper workers are unavailable).
     LowestCostOnly,
+    /// Power- and thermal-aware routing: evaluates [`PowerThermalSnapshot`] telemetry so
+    /// unplugged or thermally throttled laptops automatically shed heavy `Batch` sweeps onto
+    /// plugged-in AC, thermally healthy LAN peers with smooth hysteresis and zero dropped tasks
+    /// (gracefully falling back to remaining eligible peers if no AC peer is alive).
+    PowerThermalAware,
+}
+
+impl CostTierPolicy {
+    /// Compute a lexicographic scheduling rank `(power_penalty, thermal_penalty, cost_tier)` for
+    /// a candidate worker under `priority` (lower sorts earlier / is preferred).
+    ///
+    /// Under [`Self::PowerThermalAware`] with `JobPriority::Batch`, plugged-in AC thermally
+    /// healthy (`Nominal`/`Fair`) LAN peers strictly outrank battery-powered or thermally
+    /// throttled peers; `JobPriority::Interactive` always preserves lowest-cost latency ordering.
+    #[inline]
+    pub const fn peer_routing_rank(
+        self,
+        cost_tier: u8,
+        peer_power: PowerThermalSnapshot,
+        priority: JobPriority,
+    ) -> (u8, u8, u8) {
+        match (self, priority) {
+            (Self::PowerThermalAware, JobPriority::Batch) => {
+                let thermal_penalty = match peer_power.thermal_pressure {
+                    ThermalPressure::Nominal => 0,
+                    ThermalPressure::Fair => 0,
+                    ThermalPressure::Serious => 2,
+                    ThermalPressure::Critical => 4,
+                };
+                let power_penalty = match peer_power.power_source {
+                    PowerSource::AcLine => 0,
+                    PowerSource::Unknown => 1,
+                    PowerSource::Battery { .. } => 3,
+                };
+
+                // Prefer healthy AC peers first (even across minor cost tiers if needed), then
+                // lowest cost_tier within the same power/thermal class.
+                let class_penalty = power_penalty + thermal_penalty;
+                (class_penalty, cost_tier, thermal_penalty)
+            }
+            _ => (0, cost_tier, 0),
+        }
+    }
+
+    /// Return `true` when `local_power` indicates heavy local `Batch` work should shed onto
+    /// plugged-in AC LAN peers under this policy.
+    #[inline]
+    pub const fn should_shed_local_batch(self, local_power: PowerThermalSnapshot) -> bool {
+        matches!(self, Self::PowerThermalAware) && local_power.is_battery_or_throttled()
+    }
 }
 
 /// Adaptive straggler speculation and checkpointed preemption recovery policy for

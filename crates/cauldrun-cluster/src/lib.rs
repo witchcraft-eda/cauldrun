@@ -63,9 +63,12 @@ pub use pairing::{
 };
 pub use panel_cache::{PanelCacheStats, PanelKey, PanelLease, SingleTransferPanelBuffer};
 pub use policy::{
-    ArtifactPolicy, AttestedClaims, AttestedIdentity, DefaultPolicyEngine, LabelSelector,
-    NodeProvisioner, PolicyEngine, ProvisionRequest, ProvisionedNode, RetentionPolicy,
-    StaticPeerProvisioner, TrustRoot,
+    ArtifactPolicy, AttestedClaims, AttestedIdentity, DefaultPolicyEngine, FleetPacingMode,
+    LabelSelector, NodeProvisioner, OsPowerThermalProbe, PolicyEngine, PowerSource,
+    PowerThermalHysteresis, PowerThermalHysteresisConfig, PowerThermalProbe, PowerThermalSnapshot,
+    ProvisionRequest, ProvisionedNode, RetentionPolicy, SimulatedPowerThermalProbe,
+    StaticPeerProvisioner, ThermalPressure, TrustRoot, decode_power_thermal_labels,
+    encode_power_thermal_labels,
 };
 pub use protocol::{
     ChunkProgress, ChunkResult, ChunkSpec, JobLimits, MAX_FRAME_BYTES, WorkerCapabilities,
