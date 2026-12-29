@@ -4,8 +4,8 @@
 
 use super::autotune::AutoTuneTable;
 use super::context::{
-    CachePadded, JobPriority, SchedulerStats, SchedulerStatsSnapshot, touch_ambient_tls,
-    with_driver_arena,
+    CachePadded, JobPriority, SchedulerStats, SchedulerStatsSnapshot, alloc_aligned_arena,
+    touch_ambient_tls, with_driver_arena,
 };
 use super::deque::{
     INFLIGHT_MASK, JobSlot, SLOT_FREE, SLOT_RESERVED, SLOTS_PER_LANE, STATE_MASK,
@@ -664,10 +664,7 @@ pub(super) fn worker_loop(
         &core.ecore_wakers[waker_idx]
     };
 
-    let mut arena = MemBuffer::new(StackReq::new_aligned::<u8>(
-        arena_bytes.max(LANE_ALIGN),
-        LANE_ALIGN,
-    ));
+    let mut arena = alloc_aligned_arena(arena_bytes, LANE_ALIGN);
 
     let _scheduler_guard = CurrentSchedulerGuard::enter(Arc::clone(&core), lane_id, is_fast_core);
     touch_ambient_tls();

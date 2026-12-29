@@ -502,21 +502,38 @@ impl SchedulerStats {
 }
 
 #[inline]
+pub(super) fn alloc_aligned_arena(bytes: usize, min_align: usize) -> MemBuffer {
+    let bytes = bytes.max(LANE_ALIGN);
+    let mut align = min_align.max(LANE_ALIGN);
+
+    if bytes >= crate::memory::HUGE_PAGE_THRESHOLD_BYTES {
+        align = align.max(crate::memory::os_page_size());
+    }
+
+    let mut arena = MemBuffer::new(StackReq::new_aligned::<u8>(bytes, align));
+    crate::memory::advise_arena_hugepages(&mut arena);
+    arena
+}
+
+#[inline]
 pub(super) fn ensure_arena_capacity(arena: &mut MemBuffer, req: StackReq) {
     if req.size_bytes() == 0 {
         return;
     }
+
+    let max_prev_align = crate::memory::os_page_size().max(4096);
     let aligned_req =
         StackReq::new_aligned::<u8>(req.size_bytes(), req.align_bytes().max(LANE_ALIGN));
     let check = MemStack::new(arena);
+
     if !check.can_hold(aligned_req) {
         let prev_align = if arena.is_empty() {
             LANE_ALIGN
         } else {
-            (1usize << arena.as_ptr().addr().trailing_zeros()).clamp(LANE_ALIGN, 4096)
+            (1usize << arena.as_ptr().addr().trailing_zeros()).clamp(LANE_ALIGN, max_prev_align)
         };
         let grown = aligned_req.or(StackReq::new_aligned::<u8>(arena.len(), prev_align));
-        *arena = MemBuffer::new(grown);
+        *arena = alloc_aligned_arena(grown.size_bytes(), grown.align_bytes());
     }
 }
 
@@ -604,7 +621,7 @@ pub(super) fn prewarm_driver_arena_tls(base_bytes: usize, align: usize) {
         let req = StackReq::new_aligned::<u8>(base_bytes, align);
         match vec.last_mut() {
             Some(buf) => ensure_arena_capacity(buf, req),
-            None => vec.push(MemBuffer::new(req)),
+            None => vec.push(alloc_aligned_arena(base_bytes, align)),
         }
     });
 }
@@ -630,7 +647,7 @@ pub(super) fn with_driver_arena<R>(
         None => {
             let bytes = min_alloc_bytes.max(req.size_bytes()).max(LANE_ALIGN);
             let align = req.align_bytes().max(LANE_ALIGN);
-            MemBuffer::new(StackReq::new_aligned::<u8>(bytes, align))
+            alloc_aligned_arena(bytes, align)
         }
     };
     struct ReturnGuard {

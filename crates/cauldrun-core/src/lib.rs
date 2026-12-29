@@ -52,7 +52,7 @@ pub use ds::{c64_to_dsc, checked_c64_to_dsc, checked_f64_to_ds, ds_to_f64, dsc_t
 
 #[cfg(feature = "alloc")]
 pub use exec::DeterministicBackend;
-pub use exec::{Cancelled, DeterministicFold, Executor, Fission, ParallelBackend};
+pub use exec::{Cancelled, DeterministicFold, Executor, Fission, ParallelBackend, ScratchMode};
 pub use hash::Sha256;
 pub use memory::{MemoryBudget, MemoryBudgetExceeded, MemoryReservation};
 pub use scratch::{LANE_ALIGN, Scratch, ScratchError, fission_scratch_req_for_lanes};

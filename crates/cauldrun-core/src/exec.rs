@@ -31,6 +31,24 @@ use dyn_stack::{MemStack, StackReq};
 #[error("job cancelled")]
 pub struct Cancelled;
 
+/// Strategy governing how parallel [`Executor`] lanes obtain per-lane [`MemStack`] scratch.
+///
+/// - [`Self::CallerFissured`] (default): slices the caller-supplied [`MemStack`] into disjoint
+///   [`crate::LANE_ALIGN`]-byte-aligned regions (`0` worker-arena overhead, ideal on single-NUMA
+///   UMA hosts or when the caller controls an exact fixed scratch budget).
+/// - [`Self::WorkerLocal`]: runs each participating worker against its own NUMA-pinned persistent
+///   scratch arena (`TaskContext::stack`), eliminating cross-NUMA / cross-CCD memory traffic caused
+///   by slicing lane 0's driver-allocated buffer across remote sockets.
+#[non_exhaustive]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ScratchMode {
+    /// Slice the caller-supplied [`MemStack`] across active lanes.
+    #[default]
+    CallerFissured,
+    /// Use each worker's own NUMA-local persistent scratch arena.
+    WorkerLocal,
+}
+
 /// Object-safe, zero-allocation parallel execution backend backing [`Executor::Backend`].
 ///
 /// Decouples compute kernels from concrete thread-pool or work-stealing scheduler
@@ -97,6 +115,38 @@ pub trait ParallelBackend: Sync + fmt::Debug {
         left: &mut (dyn FnMut(Executor<'_>, &mut MemStack) + Send),
         right: &mut (dyn FnMut(Executor<'_>, &mut MemStack) + Send),
     );
+
+    /// Execute `f(index, sub_exec, sub_stack)` for `index in 0..n` using each worker's own
+    /// NUMA-local scratch arena guaranteed to hold at least `per_lane_req`.
+    ///
+    /// Backends without persistent per-worker arenas fall back to slicing `fallback_stack`
+    /// via [`Self::fission_for_each`].
+    fn fission_for_each_local(
+        &self,
+        n: usize,
+        per_lane_req: StackReq,
+        fallback_stack: &mut MemStack,
+        f: &(dyn Fn(usize, Executor<'_>, &mut MemStack) + Sync),
+    ) {
+        let _ = per_lane_req;
+        self.fission_for_each(n, fallback_stack, f);
+    }
+
+    /// Execute `left` and `right` potentially in parallel using each worker's own NUMA-local
+    /// scratch arena guaranteed to hold at least `per_lane_req`.
+    ///
+    /// Backends without persistent per-worker arenas fall back to slicing `fallback_stack`
+    /// via [`Self::join_raw`].
+    fn join_raw_local(
+        &self,
+        per_lane_req: StackReq,
+        fallback_stack: &mut MemStack,
+        left: &mut (dyn FnMut(Executor<'_>, &mut MemStack) + Send),
+        right: &mut (dyn FnMut(Executor<'_>, &mut MemStack) + Send),
+    ) {
+        let _ = per_lane_req;
+        self.join_raw(fallback_stack, left, right);
+    }
 }
 
 /// Compute partition passed into kernels alongside [`crate::Scratch`] (or `&mut MemStack`).
@@ -294,6 +344,19 @@ impl<'a> Executor<'a> {
         }
     }
 
+    /// Compute the caller-side [`StackReq`] needed under `mode` when each lane requires
+    /// `per_lane` scratch space.
+    ///
+    /// Under [`ScratchMode::WorkerLocal`], remote workers draw from their own NUMA-local arenas,
+    /// so the caller only needs enough fallback storage for a single lane (`per_lane`).
+    #[inline]
+    pub fn fission_scratch_req_with_mode(self, per_lane: StackReq, mode: ScratchMode) -> StackReq {
+        match mode {
+            ScratchMode::CallerFissured => self.fission_scratch_req(per_lane),
+            ScratchMode::WorkerLocal => per_lane,
+        }
+    }
+
     /// Execute `f(index, sub_exec, sub_stack)` for `index in 0..n`.
     ///
     /// - A single item or a single lane runs inline with the original stack and zero
@@ -325,6 +388,116 @@ impl<'a> Executor<'a> {
                 }
             }
             Self::Backend(b) => b.fission_for_each(n, stack, &f),
+        }
+    }
+
+    /// Execute `f(index, sub_exec, sub_stack)` for `index in 0..n` using each worker's own
+    /// NUMA-local scratch arena sized for at least `per_lane_req`.
+    ///
+    /// When `self` runs serially (or on a backend without worker-local arenas), `fallback_stack`
+    /// is used directly.
+    pub fn fission_for_each_local<F>(
+        self,
+        n: usize,
+        per_lane_req: StackReq,
+        fallback_stack: &mut MemStack,
+        f: F,
+    ) where
+        F: Fn(usize, Executor<'_>, &mut MemStack) + Sync,
+    {
+        if n == 0 {
+            return;
+        }
+
+        if n == 1 {
+            f(0, self, fallback_stack);
+            return;
+        }
+
+        match self {
+            Self::Seq => {
+                for i in 0..n {
+                    f(i, Executor::Seq, fallback_stack);
+                }
+            }
+            Self::Backend(b) if b.lanes() <= 1 => {
+                for i in 0..n {
+                    f(i, self, fallback_stack);
+                }
+            }
+            Self::Backend(b) => b.fission_for_each_local(n, per_lane_req, fallback_stack, &f),
+        }
+    }
+
+    /// Execute `f(index, sub_exec, sub_stack)` for `index in 0..n` selecting between
+    /// [`ScratchMode::CallerFissured`] and [`ScratchMode::WorkerLocal`].
+    pub fn fission_for_each_with_mode<F>(
+        self,
+        n: usize,
+        mode: ScratchMode,
+        per_lane_req: StackReq,
+        stack: &mut MemStack,
+        f: F,
+    ) where
+        F: Fn(usize, Executor<'_>, &mut MemStack) + Sync,
+    {
+        match mode {
+            ScratchMode::CallerFissured => self.fission_for_each(n, stack, f),
+            ScratchMode::WorkerLocal => self.fission_for_each_local(n, per_lane_req, stack, f),
+        }
+    }
+
+    /// Run two closures potentially in parallel on disjoint lane partitions using each worker's
+    /// own NUMA-local scratch arena sized for at least `per_lane_req`.
+    pub fn join_local<A, B, RA, RB>(
+        self,
+        per_lane_req: StackReq,
+        fallback_stack: &mut MemStack,
+        fa: A,
+        fb: B,
+    ) -> (RA, RB)
+    where
+        A: FnOnce(Executor<'_>, &mut MemStack) -> RA + Send,
+        B: FnOnce(Executor<'_>, &mut MemStack) -> RB + Send,
+        RA: Send,
+        RB: Send,
+    {
+        match self {
+            Self::Seq => {
+                let ra = fa(Executor::Seq, fallback_stack);
+                let rb = fb(Executor::Seq, fallback_stack);
+                (ra, rb)
+            }
+            Self::Backend(b) if b.lanes() <= 1 => {
+                let ra = fa(self, fallback_stack);
+                let rb = fb(self, fallback_stack);
+                (ra, rb)
+            }
+            Self::Backend(b) => {
+                let mut fa_opt = Some(fa);
+                let mut fb_opt = Some(fb);
+                let mut ra_opt: Option<RA> = None;
+                let mut rb_opt: Option<RB> = None;
+
+                let mut left_fn = |sub_exec: Executor<'_>, sub_stack: &mut MemStack| {
+                    let func = fa_opt.take().expect("join_local left closure invoked once");
+                    ra_opt = Some(func(sub_exec, sub_stack));
+                };
+
+                let mut right_fn = |sub_exec: Executor<'_>, sub_stack: &mut MemStack| {
+                    let func = fb_opt
+                        .take()
+                        .expect("join_local right closure invoked once");
+                    rb_opt = Some(func(sub_exec, sub_stack));
+                };
+
+                b.join_raw_local(per_lane_req, fallback_stack, &mut left_fn, &mut right_fn);
+
+                (
+                    ra_opt.expect("join_local left result"),
+                    rb_opt.expect("join_local right result"),
+                )
+            }
         }
     }
 
@@ -546,6 +719,18 @@ impl DeterministicFold {
         len.div_ceil(self.leaf_size)
     }
 
+    /// Minimum [`StackReq`] needed to store all canonical leaf partials of type `T` for `len` items.
+    #[inline]
+    pub fn partials_stack_req<T>(self, len: usize) -> StackReq {
+        let leaves = self.leaf_count(len);
+        if leaves == 0 {
+            return StackReq::EMPTY;
+        }
+
+        let align = core::mem::align_of::<T>().max(crate::scratch::LANE_ALIGN);
+        StackReq::new_aligned::<T>(leaves, align)
+    }
+
     /// Reduce pre-computed leaf accumulators in canonical balanced binary tree order
     /// (`left = count / 2`, `right = count - left`), returning `identity()` if `leaves` is empty.
     #[cfg(feature = "alloc")]
@@ -583,39 +768,44 @@ impl DeterministicFold {
         reduce_iter(&mut iter, count, &combine)
     }
 
-    /// Evaluate and reduce `0..n` along the canonical fixed-arity binary tree using `exec` and
-    /// `stack`, with zero heap allocation and bit-identical results across any lane count.
-    pub fn reduce_index<T, Id, Fold, Comb>(
+    /// Evaluate and reduce `0..n` along the canonical fixed-arity binary tree using range-based
+    /// leaves (`Range<usize>`), allowing SIMD slice kernels with zero per-element overhead and
+    /// zero heap allocation.
+    ///
+    /// Each canonical leaf receives its exact contiguous index range `start..end`
+    /// (`end - start <= self.leaf_size()`) and returns its leaf accumulator `T`. Upper tree nodes
+    /// combine pairs strictly along the canonical balanced binary topology
+    /// (`left = count / 2`, `right = count - left`), guaranteeing bit-identical IEEE-754 outputs
+    /// across any lane count.
+    pub fn reduce_ranges<T, Id, FoldRange, Comb>(
         self,
         exec: Executor<'_>,
         stack: &mut MemStack,
         n: usize,
         identity: Id,
-        fold: Fold,
+        fold_range: FoldRange,
         combine: Comb,
     ) -> T
     where
         T: Send,
         Id: Fn() -> T + Sync,
-        Fold: Fn(T, usize, &mut MemStack) -> T + Sync,
+        FoldRange: Fn(core::ops::Range<usize>, &mut MemStack) -> T + Sync,
         Comb: Fn(T, T) -> T + Sync,
     {
         #[allow(clippy::too_many_arguments)]
-        fn eval_tree<T, Id, Fold, Comb>(
+        fn eval_tree<T, FoldRange, Comb>(
             exec: Executor<'_>,
             stack: &mut MemStack,
             leaf_start: usize,
             leaf_count: usize,
             leaf_size: usize,
             total_len: usize,
-            identity: &Id,
-            fold: &Fold,
+            fold_range: &FoldRange,
             combine: &Comb,
         ) -> T
         where
             T: Send,
-            Id: Fn() -> T + Sync,
-            Fold: Fn(T, usize, &mut MemStack) -> T + Sync,
+            FoldRange: Fn(core::ops::Range<usize>, &mut MemStack) -> T + Sync,
             Comb: Fn(T, T) -> T + Sync,
         {
             debug_assert!(leaf_count >= 1);
@@ -623,13 +813,7 @@ impl DeterministicFold {
             if leaf_count == 1 {
                 let start = leaf_start * leaf_size;
                 let end = (start + leaf_size).min(total_len);
-                let mut acc = identity();
-
-                for i in start..end {
-                    acc = fold(acc, i, stack);
-                }
-
-                return acc;
+                return fold_range(start..end, stack);
             }
 
             let left_count = leaf_count / 2;
@@ -638,8 +822,7 @@ impl DeterministicFold {
 
             if exec.lanes() <= 1 {
                 let left = eval_tree(
-                    exec, stack, leaf_start, left_count, leaf_size, total_len, identity, fold,
-                    combine,
+                    exec, stack, leaf_start, left_count, leaf_size, total_len, fold_range, combine,
                 );
                 let right = eval_tree(
                     exec,
@@ -648,8 +831,7 @@ impl DeterministicFold {
                     right_count,
                     leaf_size,
                     total_len,
-                    identity,
-                    fold,
+                    fold_range,
                     combine,
                 );
                 return combine(left, right);
@@ -660,7 +842,7 @@ impl DeterministicFold {
                 |sub_exec, sub_stack| {
                     eval_tree(
                         sub_exec, sub_stack, leaf_start, left_count, leaf_size, total_len,
-                        identity, fold, combine,
+                        fold_range, combine,
                     )
                 },
                 |sub_exec, sub_stack| {
@@ -671,8 +853,7 @@ impl DeterministicFold {
                         right_count,
                         leaf_size,
                         total_len,
-                        identity,
-                        fold,
+                        fold_range,
                         combine,
                     )
                 },
@@ -693,9 +874,43 @@ impl DeterministicFold {
             leaves,
             self.leaf_size,
             n,
-            &identity,
-            &fold,
+            &fold_range,
             &combine,
+        )
+    }
+
+    /// Evaluate and reduce `0..n` along the canonical fixed-arity binary tree using `exec` and
+    /// `stack`, with zero heap allocation and bit-identical results across any lane count.
+    pub fn reduce_index<T, Id, Fold, Comb>(
+        self,
+        exec: Executor<'_>,
+        stack: &mut MemStack,
+        n: usize,
+        identity: Id,
+        fold: Fold,
+        combine: Comb,
+    ) -> T
+    where
+        T: Send,
+        Id: Fn() -> T + Sync,
+        Fold: Fn(T, usize, &mut MemStack) -> T + Sync,
+        Comb: Fn(T, T) -> T + Sync,
+    {
+        self.reduce_ranges(
+            exec,
+            stack,
+            n,
+            &identity,
+            |range, s| {
+                let mut acc = identity();
+
+                for i in range {
+                    acc = fold(acc, i, s);
+                }
+
+                acc
+            },
+            combine,
         )
     }
 
@@ -1241,6 +1456,67 @@ mod tests {
                 seq_val.to_bits(),
                 "DeterministicFold mismatch at lanes={lanes}: got={got:.17e} seq={seq_val:.17e}"
             );
+
+            let got_ranges = fold_cfg.reduce_ranges(
+                exec,
+                MemStack::new(&mut buf),
+                values.len(),
+                || 0.0_f64,
+                |range, _| {
+                    values[range]
+                        .iter()
+                        .copied()
+                        .fold(0.0_f64, |acc, v| acc + v)
+                },
+                |a, b| a + b,
+            );
+
+            assert_eq!(
+                got_ranges.to_bits(),
+                seq_val.to_bits(),
+                "DeterministicFold::reduce_ranges mismatch at lanes={lanes}"
+            );
         }
+    }
+
+    #[test]
+    fn scratch_mode_and_local_fission_helpers_match_expected_contracts() {
+        let det = DeterministicBackend::new(4);
+        let exec = det.executor();
+        let per_lane = StackReq::new_aligned::<u64>(16, LANE_ALIGN);
+
+        assert_eq!(
+            exec.fission_scratch_req_with_mode(per_lane, ScratchMode::CallerFissured),
+            exec.fission_scratch_req(per_lane)
+        );
+        assert_eq!(
+            exec.fission_scratch_req_with_mode(per_lane, ScratchMode::WorkerLocal),
+            per_lane
+        );
+
+        let mut buf = MemBuffer::new(exec.fission_scratch_req(per_lane));
+        let sum = AtomicUsize::new(0);
+
+        exec.fission_for_each_with_mode(
+            8,
+            ScratchMode::WorkerLocal,
+            per_lane,
+            MemStack::new(&mut buf),
+            |i, _, sub| {
+                assert!(sub.can_hold(per_lane));
+                sum.fetch_add(i + 1, Ordering::Relaxed);
+            },
+        );
+
+        assert_eq!(sum.load(Ordering::Relaxed), (1..=8).sum::<usize>());
+
+        let (l, r) = exec.join_local(
+            per_lane,
+            MemStack::new(&mut buf),
+            |_, _| 17usize,
+            |_, _| 25usize,
+        );
+
+        assert_eq!(l + r, 42);
     }
 }

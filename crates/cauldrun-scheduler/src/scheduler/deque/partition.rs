@@ -6,10 +6,10 @@ use crate::partition::{boundary, lane_storage};
 use crate::scheduler::SyncMutPtr;
 use crate::scheduler::context::{
     CancelToken, DispatchOptions, current_fission_budget, is_ambient_cancelled,
-    is_in_parallel_scope, with_fission_budget,
+    is_in_parallel_scope, with_driver_arena, with_fission_budget,
 };
 use crate::scheduler::worker::{SchedulerCore, in_scheduler_scope};
-use cauldrun_core::{Executor, MemStack, ParallelBackend};
+use cauldrun_core::{Executor, LANE_ALIGN, MemStack, ParallelBackend, StackReq};
 use std::cell::UnsafeCell;
 use std::ops::Deref;
 use std::ptr::NonNull;
@@ -273,6 +273,184 @@ impl ParallelBackend for SchedulerPartition {
                 let (func, rbuf) = unsafe { (*right_cell.get()).take().expect("join right") };
                 with_fission_budget(right_lanes, || {
                     func(right_exec, MemStack::new(rbuf));
+                });
+            }
+        });
+    }
+
+    fn fission_for_each_local(
+        &self,
+        n: usize,
+        per_lane_req: StackReq,
+        fallback_stack: &mut MemStack,
+        f: &(dyn Fn(usize, Executor<'_>, &mut MemStack) + Sync),
+    ) {
+        if n == 0 {
+            return;
+        }
+
+        let effective_lanes = if is_in_parallel_scope() {
+            self.lanes.min(current_fission_budget())
+        } else {
+            self.lanes
+        };
+
+        let scratch_req = if per_lane_req.size_bytes() == 0 {
+            StackReq::new_aligned::<u8>(LANE_ALIGN, per_lane_req.align_bytes().max(LANE_ALIGN))
+        } else {
+            StackReq::new_aligned::<u8>(
+                per_lane_req.size_bytes(),
+                per_lane_req.align_bytes().max(LANE_ALIGN),
+            )
+        };
+
+        if n == 1 {
+            let exec = self
+                .sub_lanes(effective_lanes)
+                .map_or(Executor::Seq, |p| Executor::Backend(p));
+
+            if fallback_stack.can_hold(per_lane_req) && fallback_stack.len_bytes() > 0 {
+                f(0, exec, fallback_stack);
+            } else {
+                with_driver_arena(self.core.policy.worker_arena_bytes, scratch_req, |arena| {
+                    f(0, exec, MemStack::new(arena));
+                });
+            }
+
+            return;
+        }
+
+        if effective_lanes <= 1 {
+            let exec = self
+                .sub_lanes(1)
+                .map_or(Executor::Seq, |p| Executor::Backend(p));
+
+            if fallback_stack.can_hold(per_lane_req) && fallback_stack.len_bytes() > 0 {
+                for i in 0..n {
+                    f(i, exec, fallback_stack);
+                }
+            } else {
+                with_driver_arena(self.core.policy.worker_arena_bytes, scratch_req, |arena| {
+                    for i in 0..n {
+                        f(i, exec, MemStack::new(arena));
+                    }
+                });
+            }
+
+            return;
+        }
+
+        let opts = if self.fast_only {
+            DispatchOptions::from_ambient_fast()
+        } else {
+            DispatchOptions::from_ambient_batch(self.core.policy.ecore_min_task_us.max(500))
+        };
+
+        let opts = opts
+            .with_max_lanes(effective_lanes)
+            .with_grain(1)
+            .with_scratch(scratch_req);
+
+        par_for_each_fission_core(&self.core, n, opts, |i, ctx| {
+            let (lo, hi) = if n < effective_lanes {
+                (
+                    boundary(i, effective_lanes, n),
+                    boundary(i + 1, effective_lanes, n),
+                )
+            } else {
+                (0, 1)
+            };
+
+            let lanes = hi - lo;
+            let exec = self
+                .sub_lanes(lanes)
+                .map_or(Executor::Seq, |p| Executor::Backend(p));
+
+            with_fission_budget(lanes, || f(i, exec, ctx.stack));
+        });
+    }
+
+    fn join_raw_local(
+        &self,
+        per_lane_req: StackReq,
+        fallback_stack: &mut MemStack,
+        left: &mut (dyn FnMut(Executor<'_>, &mut MemStack) + Send),
+        right: &mut (dyn FnMut(Executor<'_>, &mut MemStack) + Send),
+    ) {
+        let effective_lanes = if is_in_parallel_scope() {
+            self.lanes.min(current_fission_budget())
+        } else {
+            self.lanes
+        };
+
+        let scratch_req = if per_lane_req.size_bytes() == 0 {
+            StackReq::new_aligned::<u8>(LANE_ALIGN, per_lane_req.align_bytes().max(LANE_ALIGN))
+        } else {
+            StackReq::new_aligned::<u8>(
+                per_lane_req.size_bytes(),
+                per_lane_req.align_bytes().max(LANE_ALIGN),
+            )
+        };
+
+        if effective_lanes <= 1 {
+            let exec = self
+                .sub_lanes(1)
+                .map_or(Executor::Seq, |p| Executor::Backend(p));
+
+            if fallback_stack.can_hold(per_lane_req) && fallback_stack.len_bytes() > 0 {
+                left(exec, fallback_stack);
+                right(exec, fallback_stack);
+            } else {
+                with_driver_arena(self.core.policy.worker_arena_bytes, scratch_req, |arena| {
+                    left(exec, MemStack::new(arena));
+                    right(exec, MemStack::new(arena));
+                });
+            }
+
+            return;
+        }
+
+        let left_lanes = effective_lanes / 2;
+        let right_lanes = effective_lanes - left_lanes;
+        let left_exec = self
+            .sub_lanes(left_lanes)
+            .map_or(Executor::Seq, |p| Executor::Backend(p));
+        let right_exec = self
+            .sub_lanes(right_lanes)
+            .map_or(Executor::Seq, |p| Executor::Backend(p));
+
+        let opts = DispatchOptions::from_ambient_fast()
+            .with_cancel(CancelToken::None)
+            .with_max_lanes(2)
+            .with_grain(1)
+            .with_scratch(scratch_req);
+
+        struct SyncCell<T>(UnsafeCell<Option<T>>);
+        impl<T> SyncCell<T> {
+            #[inline]
+            fn get(&self) -> *mut Option<T> {
+                self.0.get()
+            }
+        }
+        // SAFETY: slot 0 is exclusively accessed by task index 0, slot 1 by task index 1,
+        // and `par_for_each_fission_core` joins all lanes before returning.
+        unsafe impl<T: Send> Sync for SyncCell<T> {}
+
+        let left_cell = SyncCell(UnsafeCell::new(Some(left)));
+        let right_cell = SyncCell(UnsafeCell::new(Some(right)));
+
+        par_for_each_fission_core(&self.core, 2, opts, |idx, ctx| {
+            if idx == 0 {
+                // SAFETY: unique task index 0 owns `left_cell`.
+                let func = unsafe { (*left_cell.get()).take().expect("join_local left") };
+                with_fission_budget(left_lanes, || {
+                    func(left_exec, ctx.stack);
+                });
+            } else {
+                // SAFETY: unique task index 1 owns `right_cell`.
+                let func = unsafe { (*right_cell.get()).take().expect("join_local right") };
+                with_fission_budget(right_lanes, || {
+                    func(right_exec, ctx.stack);
                 });
             }
         });

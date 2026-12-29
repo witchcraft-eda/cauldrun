@@ -10,9 +10,11 @@ use crate::scheduler::context::{
     with_ambient_context, with_driver_arena, with_fission_budget,
 };
 use crate::scheduler::worker::SchedulerCore;
-use cauldrun_core::MemStack;
+use cauldrun_core::{Executor, LANE_ALIGN, MemStack, StackReq};
 use std::cell::UnsafeCell;
-use std::sync::atomic::Ordering;
+use std::mem::MaybeUninit;
+use std::ops::Range;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 impl<'s> Dispatch<'s, NoCancel> {
     /// Execute `f(index, &mut ctx)` across `0..n`.
@@ -508,6 +510,352 @@ impl<'s> Dispatch<'s, NoCancel> {
             |acc, i, ctx| fold(acc, &slice[i], ctx),
             combine,
         )
+    }
+
+    /// Zero-allocation SIMD-leaf deterministic fixed-arity binary tree reduction across `0..n`.
+    ///
+    /// Partitions `0..n` into canonical leaves of size `leaf_size` (`>= 1`), invoking
+    /// `fold_range(start..end, ctx)` once per leaf (enabling vectorized slice kernels with zero
+    /// per-element cancellation checks). Leaf partials are stored in the driver's reusable
+    /// scratch arena (`0` steady-state heap allocations), and upper tree levels are combined in
+    /// parallel along the exact canonical binary topology (`left = count / 2`,
+    /// `right = count - left`) defined by [`cauldrun_core::DeterministicFold`].
+    ///
+    /// Guarantees bit-identical IEEE-754 results across `1`, `2`, `4`, `8`, and `auto` lanes,
+    /// matching [`cauldrun_core::DeterministicFold::reduce_ranges`] bit-for-bit.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Cancelled`] if the active [`CancelToken`] triggers before reduction finishes.
+    pub fn reduce_deterministic_ranges<T, Id, FoldRange, Comb>(
+        self,
+        n: usize,
+        leaf_size: usize,
+        identity: Id,
+        fold_range: FoldRange,
+        combine: Comb,
+    ) -> Result<T, Cancelled>
+    where
+        T: Send,
+        Id: Fn() -> T + Sync,
+        FoldRange: Fn(Range<usize>, &mut TaskContext<'_>) -> T + Sync,
+        Comb: Fn(T, T) -> T + Sync,
+    {
+        self.reduce_deterministic_ranges_impl(None, n, leaf_size, identity, fold_range, combine)
+    }
+
+    /// Zero-allocation SIMD-leaf deterministic binary tree reduction storing leaf partials in
+    /// caller-provided `stack` (falling back to the driver's scratch arena only if `stack` is
+    /// smaller than the required leaf-partial layout).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Cancelled`] if the active [`CancelToken`] triggers before reduction finishes.
+    pub fn reduce_deterministic_ranges_in<T, Id, FoldRange, Comb>(
+        self,
+        stack: &mut MemStack,
+        n: usize,
+        leaf_size: usize,
+        identity: Id,
+        fold_range: FoldRange,
+        combine: Comb,
+    ) -> Result<T, Cancelled>
+    where
+        T: Send,
+        Id: Fn() -> T + Sync,
+        FoldRange: Fn(Range<usize>, &mut TaskContext<'_>) -> T + Sync,
+        Comb: Fn(T, T) -> T + Sync,
+    {
+        self.reduce_deterministic_ranges_impl(
+            Some(stack),
+            n,
+            leaf_size,
+            identity,
+            fold_range,
+            combine,
+        )
+    }
+
+    fn reduce_deterministic_ranges_impl<T, Id, FoldRange, Comb>(
+        self,
+        caller_stack: Option<&mut MemStack>,
+        n: usize,
+        leaf_size: usize,
+        identity: Id,
+        fold_range: FoldRange,
+        combine: Comb,
+    ) -> Result<T, Cancelled>
+    where
+        T: Send,
+        Id: Fn() -> T + Sync,
+        FoldRange: Fn(Range<usize>, &mut TaskContext<'_>) -> T + Sync,
+        Comb: Fn(T, T) -> T + Sync,
+    {
+        let effective_cancel = self.effective_cancel();
+        if effective_cancel.is_cancelled() {
+            self.scheduler
+                .core
+                .stats
+                .cancelled_jobs
+                .fetch_add(1, Ordering::Relaxed);
+            return Err(Cancelled);
+        }
+
+        let fold_cfg = cauldrun_core::DeterministicFold::new(leaf_size);
+        if n == 0 {
+            return Ok(identity());
+        }
+
+        let step = fold_cfg.leaf_size();
+        let num_leaves = fold_cfg.leaf_count(n);
+        let opts = self.resolve_opts(num_leaves);
+        let timer = AutoTuneTimer::start(self.scheduler, self.auto_tune_site, num_leaves);
+
+        if num_leaves <= 1 || self.scheduler.should_run_lanes_serially(num_leaves, &opts) {
+            #[allow(clippy::too_many_arguments)]
+            fn eval_serial_ranges<T, FoldRange, Comb>(
+                core: &SchedulerCore,
+                stack: &mut MemStack,
+                cancel: &CancelToken,
+                leaf_start: usize,
+                leaf_count: usize,
+                step: usize,
+                n: usize,
+                fold_range: &FoldRange,
+                combine: &Comb,
+            ) -> Result<T, Cancelled>
+            where
+                FoldRange: Fn(Range<usize>, &mut TaskContext<'_>) -> T,
+                Comb: Fn(T, T) -> T,
+            {
+                if leaf_count == 1 {
+                    if cancel.is_cancelled() {
+                        core.stats.cancelled_jobs.fetch_add(1, Ordering::Relaxed);
+                        return Err(Cancelled);
+                    }
+
+                    let start = leaf_start * step;
+                    let end = (start + step).min(n);
+
+                    let mut ctx = TaskContext {
+                        stack,
+                        lane_id: 0,
+                        is_fast_core: true,
+                        cancel,
+                    };
+
+                    let acc = fold_range(start..end, &mut ctx);
+                    core.stats.fast_tasks.fetch_add(1, Ordering::Relaxed);
+                    return Ok(acc);
+                }
+
+                let left_count = leaf_count / 2;
+                let right_count = leaf_count - left_count;
+
+                let left = eval_serial_ranges(
+                    core, stack, cancel, leaf_start, left_count, step, n, fold_range, combine,
+                )?;
+                let right = eval_serial_ranges(
+                    core,
+                    stack,
+                    cancel,
+                    leaf_start + left_count,
+                    right_count,
+                    step,
+                    n,
+                    fold_range,
+                    combine,
+                )?;
+
+                Ok(combine(left, right))
+            }
+
+            let res = with_ambient_context(opts.priority, effective_cancel.clone(), || {
+                if let Some(stack) = caller_stack
+                    && stack.can_hold(opts.scratch_req)
+                {
+                    return eval_serial_ranges(
+                        &self.scheduler.core,
+                        stack,
+                        &effective_cancel,
+                        0,
+                        num_leaves,
+                        step,
+                        n,
+                        &fold_range,
+                        &combine,
+                    );
+                }
+
+                let min_bytes = if is_in_parallel_scope() && opts.scratch_req.size_bytes() == 0 {
+                    0
+                } else {
+                    self.scheduler.core.policy.worker_arena_bytes
+                };
+
+                with_driver_arena(min_bytes, opts.scratch_req, |arena| {
+                    eval_serial_ranges(
+                        &self.scheduler.core,
+                        MemStack::new(arena),
+                        &effective_cancel,
+                        0,
+                        num_leaves,
+                        step,
+                        n,
+                        &fold_range,
+                        &combine,
+                    )
+                })
+            });
+
+            if res.is_ok() {
+                timer.finish_ok();
+            }
+
+            return res;
+        }
+
+        let partials_align = std::mem::align_of::<T>().max(LANE_ALIGN);
+        let partials_req = StackReq::new_aligned::<MaybeUninit<T>>(num_leaves, partials_align);
+        let flags_req =
+            StackReq::new_aligned::<AtomicBool>(num_leaves, std::mem::align_of::<AtomicBool>());
+        let storage_req = partials_req.and(flags_req);
+
+        struct PartialsGuard<'a, T> {
+            base: *mut MaybeUninit<T>,
+            flags: &'a [AtomicBool],
+        }
+
+        impl<T> Drop for PartialsGuard<'_, T> {
+            fn drop(&mut self) {
+                for (i, flag) in self.flags.iter().enumerate() {
+                    if flag.swap(false, Ordering::AcqRel) {
+                        // SAFETY: `flag == true` proves slot `i` was initialized once and not yet
+                        // consumed; all workers joined before `PartialsGuard` dropped.
+                        unsafe {
+                            (*self.base.add(i)).assume_init_drop();
+                        }
+                    }
+                }
+            }
+        }
+
+        fn combine_tree<T, Comb>(
+            exec: Executor<'_>,
+            base: SyncMutPtr<MaybeUninit<T>>,
+            flags: &[AtomicBool],
+            start: usize,
+            count: usize,
+            combine: &Comb,
+        ) -> T
+        where
+            T: Send,
+            Comb: Fn(T, T) -> T + Sync,
+        {
+            debug_assert!(count >= 1);
+
+            if count == 1 {
+                flags[start].store(false, Ordering::Release);
+                // SAFETY: Subtree `(start, 1)` exclusively owns slot `start`, which was
+                // initialized during leaf evaluation; clearing `flags[start]` prevents double-drop.
+                return unsafe { (*base.as_ptr().add(start)).assume_init_read() };
+            }
+
+            let left_count = count / 2;
+            let right_count = count - left_count;
+            let right_start = start + left_count;
+
+            if exec.lanes() <= 1 || count < 4 {
+                let left = combine_tree(exec, base, flags, start, left_count, combine);
+                let right = combine_tree(exec, base, flags, right_start, right_count, combine);
+                return combine(left, right);
+            }
+
+            let (left, right) = exec.join(
+                MemStack::new(&mut []),
+                |le, _| combine_tree(le, base, flags, start, left_count, combine),
+                |re, _| combine_tree(re, base, flags, right_start, right_count, combine),
+            );
+
+            combine(left, right)
+        }
+
+        let pool_lanes = if opts.fast_cores_only || opts.priority == JobPriority::Interactive {
+            self.scheduler.effective_fast_lanes()
+        } else {
+            self.scheduler.effective_total_lanes()
+        };
+        let combine_lanes = opts
+            .max_lanes
+            .map_or(pool_lanes, |m| pool_lanes.min(m.max(1)))
+            .min(self.scheduler.fast_lanes())
+            .min(num_leaves)
+            .max(1);
+        let combine_exec = self.scheduler.fast_partition_executor(combine_lanes);
+
+        let run_parallel = |storage: &mut MemStack| -> Result<T, Cancelled> {
+            let (partials, rest) = storage.make_aligned_uninit::<T>(num_leaves, partials_align);
+            let base_ptr = SyncMutPtr::new(partials.as_mut_ptr());
+            let (flags, _) = rest.make_with(num_leaves, |_| AtomicBool::new(false));
+            let flags_ref: &[AtomicBool] = &flags;
+
+            let _guard = PartialsGuard {
+                base: base_ptr.as_ptr(),
+                flags: flags_ref,
+            };
+
+            self.scheduler.par_for_each_with_options_inner(
+                num_leaves,
+                opts.clone().with_grain(1),
+                false,
+                |leaf_idx, ctx| {
+                    if ctx.is_cancelled() {
+                        return;
+                    }
+
+                    let start = leaf_idx * step;
+                    let end = (start + step).min(n);
+                    let val = fold_range(start..end, ctx);
+
+                    // SAFETY: Each `leaf_idx` in `0..num_leaves` is claimed at most once across
+                    // all workers, and all workers join before `partials` is read or dropped.
+                    unsafe {
+                        base_ptr.as_ptr().add(leaf_idx).write(MaybeUninit::new(val));
+                    }
+
+                    flags_ref[leaf_idx].store(true, Ordering::Release);
+                },
+            )?;
+
+            if !flags_ref.iter().all(|fl| fl.load(Ordering::Acquire)) {
+                return Err(Cancelled);
+            }
+
+            Ok(combine_tree(
+                combine_exec,
+                base_ptr,
+                flags_ref,
+                0,
+                num_leaves,
+                &combine,
+            ))
+        };
+
+        let res = if let Some(stack) = caller_stack
+            && stack.can_hold(storage_req)
+        {
+            run_parallel(stack)
+        } else {
+            with_driver_arena(storage_req.size_bytes(), storage_req, |arena| {
+                run_parallel(MemStack::new(arena))
+            })
+        };
+
+        if res.is_ok() {
+            timer.finish_ok();
+        }
+
+        res
     }
 
     /// Run two heterogeneous closures potentially in parallel on [`WorkScheduler`], returning `(A, B)`.

@@ -31,7 +31,7 @@ pub use calibrate::{
 pub use cauldrun_core::{
     CoprocessorThresholds, DeterministicBackend, DeterministicFold, Executor, Fission,
     KernelPreference, LANE_ALIGN, MatrixUnitGovernor, MatrixUnitLease, MemBuffer, MemStack,
-    MemoryBudget, MemoryBudgetExceeded, MemoryReservation, ParallelBackend, StackReq,
+    MemoryBudget, MemoryBudgetExceeded, MemoryReservation, ParallelBackend, ScratchMode, StackReq,
     fission_scratch_req_for_lanes,
 };
 pub use checkpoint::{ActiveWorkerGuard, CheckpointHook, PauseBarrier};
@@ -42,7 +42,8 @@ pub use idle::{
     parse_windows_gpu_engine_busy_pct, sample_host_idle_telemetry, system_idle_duration,
 };
 pub use memory::{
-    available_system_memory_bytes, parse_linux_meminfo_available_bytes, system_memory_budget,
+    HUGE_PAGE_THRESHOLD_BYTES, NumaBuffer, available_system_memory_bytes, first_touch_chunk_bytes,
+    os_page_size, parse_linux_meminfo_available_bytes, system_memory_budget,
 };
 pub use policy::SchedulerPolicy;
 pub use pool::{ThreadPool, recommended_performance_lanes};

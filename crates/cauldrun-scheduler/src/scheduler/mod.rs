@@ -504,6 +504,12 @@ impl WorkScheduler {
         Executor::Backend(&self.fast_partitions[lanes - 1])
     }
 
+    #[inline]
+    pub(super) fn fast_partition_executor(&self, lanes: usize) -> Executor<'_> {
+        let clamped = lanes.clamp(1, self.fast_partitions.len());
+        Executor::Backend(&self.fast_partitions[clamped - 1])
+    }
+
     /// Borrow a throughput-tier [`Executor`] spanning `FastPool + ThroughputPool` lanes
     /// (lazily starting configured Efficiency workers when `lanes > fast_lanes`).
     #[inline]
@@ -656,14 +662,19 @@ impl WorkScheduler {
     /// Initialize `slice` with `value` in parallel using this scheduler's deterministic
     /// domain-aligned home ranges so OS first-touch page placement maps each partition into
     /// the local NUMA node / cache domain that will own it on subsequent passes.
+    ///
+    /// Chunk sizes align to the host OS page size (`16 KiB` on Apple Silicon, `sysconf(_SC_PAGESIZE)`
+    /// on Unix, escalating to `2 MiB` transparent huge pages once `slice` spans multiple huge
+    /// pages across fast lanes).
     pub fn par_first_touch_fill<T: Copy + Send + Sync>(&self, slice: &mut [T], value: T) {
         if slice.is_empty() {
             return;
         }
 
-        // Touch in page-sized chunks (~4 KiB) so first-touch boundaries align cleanly with OS pages.
         let elem_bytes = std::mem::size_of::<T>().max(1);
-        let chunk_elems = (4096 / elem_bytes).max(1);
+        let total_bytes = std::mem::size_of_val(slice);
+        let stride_bytes = crate::memory::first_touch_chunk_bytes(total_bytes, self.fast_lanes());
+        let chunk_elems = (stride_bytes / elem_bytes).max(1);
 
         if slice.len() <= chunk_elems {
             slice.fill(value);
@@ -677,6 +688,75 @@ impl WorkScheduler {
             .for_each_chunks_mut(slice, chunk_elems, |_, chunk, _| {
                 chunk.fill(value);
             });
+    }
+
+    /// Execute `f(index, sub_exec, sub_stack)` across `0..n` using each participating worker's
+    /// own NUMA-pinned scratch arena guaranteed to hold at least `per_lane_req`, avoiding
+    /// cross-NUMA slicing of lane 0's driver-allocated [`MemStack`].
+    pub fn fission_for_each_local<F>(&self, n: usize, per_lane_req: StackReq, f: F)
+    where
+        F: Fn(usize, Executor<'_>, &mut MemStack) + Sync,
+    {
+        let mut empty = [];
+        self.fast_executor()
+            .fission_for_each_local(n, per_lane_req, MemStack::new(&mut empty), f);
+    }
+
+    /// Zero-allocation SIMD-leaf deterministic binary tree reduction across `0..n`.
+    ///
+    /// Convenience entry point delegating to [`Dispatch::reduce_deterministic_ranges`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Cancelled`] if `opts.cancel` (or the active ambient [`CancelToken`]) triggers
+    /// before reduction finishes.
+    pub fn reduce_deterministic_ranges<T, Id, FoldRange, Comb>(
+        &self,
+        n: usize,
+        leaf_size: usize,
+        opts: DispatchOptions,
+        identity: Id,
+        fold_range: FoldRange,
+        combine: Comb,
+    ) -> Result<T, Cancelled>
+    where
+        T: Send,
+        Id: Fn() -> T + Sync,
+        FoldRange: Fn(std::ops::Range<usize>, &mut TaskContext<'_>) -> T + Sync,
+        Comb: Fn(T, T) -> T + Sync,
+    {
+        self.dispatch(opts)
+            .reduce_deterministic_ranges(n, leaf_size, identity, fold_range, combine)
+    }
+
+    /// Zero-allocation SIMD-leaf deterministic binary tree reduction storing leaf partials in
+    /// caller-supplied `stack`.
+    ///
+    /// Convenience entry point delegating to [`Dispatch::reduce_deterministic_ranges_in`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Cancelled`] if `opts.cancel` (or the active ambient [`CancelToken`]) triggers
+    /// before reduction finishes.
+    #[allow(clippy::too_many_arguments)]
+    pub fn reduce_deterministic_ranges_with_stack<T, Id, FoldRange, Comb>(
+        &self,
+        stack: &mut MemStack,
+        n: usize,
+        leaf_size: usize,
+        opts: DispatchOptions,
+        identity: Id,
+        fold_range: FoldRange,
+        combine: Comb,
+    ) -> Result<T, Cancelled>
+    where
+        T: Send,
+        Id: Fn() -> T + Sync,
+        FoldRange: Fn(std::ops::Range<usize>, &mut TaskContext<'_>) -> T + Sync,
+        Comb: Fn(T, T) -> T + Sync,
+    {
+        self.dispatch(opts)
+            .reduce_deterministic_ranges_in(stack, n, leaf_size, identity, fold_range, combine)
     }
 
     /// Execute `f(index, &mut ctx)` across `0..n` using this scheduler's persistent workers.
@@ -1343,6 +1423,28 @@ impl ParallelBackend for WorkScheduler {
     ) {
         let lanes = self.effective_fast_lanes();
         self.fast_partitions[lanes - 1].join_raw(stack, left, right);
+    }
+
+    fn fission_for_each_local(
+        &self,
+        n: usize,
+        per_lane_req: StackReq,
+        fallback_stack: &mut MemStack,
+        f: &(dyn Fn(usize, Executor<'_>, &mut MemStack) + Sync),
+    ) {
+        let lanes = self.effective_fast_lanes();
+        self.fast_partitions[lanes - 1].fission_for_each_local(n, per_lane_req, fallback_stack, f);
+    }
+
+    fn join_raw_local(
+        &self,
+        per_lane_req: StackReq,
+        fallback_stack: &mut MemStack,
+        left: &mut (dyn FnMut(Executor<'_>, &mut MemStack) + Send),
+        right: &mut (dyn FnMut(Executor<'_>, &mut MemStack) + Send),
+    ) {
+        let lanes = self.effective_fast_lanes();
+        self.fast_partitions[lanes - 1].join_raw_local(per_lane_req, fallback_stack, left, right);
     }
 }
 

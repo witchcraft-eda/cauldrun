@@ -105,6 +105,32 @@ impl ParallelBackend for ThreadPool {
     ) {
         ParallelBackend::join_raw(&self.scheduler, stack, left, right);
     }
+
+    fn fission_for_each_local(
+        &self,
+        n: usize,
+        per_lane_req: StackReq,
+        fallback_stack: &mut MemStack,
+        f: &(dyn Fn(usize, Executor<'_>, &mut MemStack) + Sync),
+    ) {
+        ParallelBackend::fission_for_each_local(
+            &self.scheduler,
+            n,
+            per_lane_req,
+            fallback_stack,
+            f,
+        );
+    }
+
+    fn join_raw_local(
+        &self,
+        per_lane_req: StackReq,
+        fallback_stack: &mut MemStack,
+        left: &mut (dyn FnMut(Executor<'_>, &mut MemStack) + Send),
+        right: &mut (dyn FnMut(Executor<'_>, &mut MemStack) + Send),
+    ) {
+        ParallelBackend::join_raw_local(&self.scheduler, per_lane_req, fallback_stack, left, right);
+    }
 }
 
 /// Query the recommended performance-core lane count for the host machine.
