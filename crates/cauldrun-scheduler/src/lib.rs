@@ -58,7 +58,11 @@ pub use scheduler::{
 pub use shm::{
     MAX_SHM_NAME_LEN, ShmArbiter, ShmBulkArena, ShmRegion, ShmRing, shared_clock_now_ns,
 };
-pub use sme2::{Sme2Governor, Sme2Permit, Sme2StatsSnapshot};
+pub use sme2::{
+    Sme2Governor, Sme2Permit, Sme2StatsSnapshot, Sme2StreamingRegion, enter_streaming_region,
+    enter_streaming_region_with_hooks, is_sme2_streaming_active, sme2_streaming_depth,
+    try_enter_streaming_region,
+};
 pub use thermal::{ThermalState, detect_thermal_state, parse_linux_thermal_millic};
 pub use topology::{
     HardwareTopology, LocalityDomain, PerfLevel, PerfTierKind, ThreadQos,

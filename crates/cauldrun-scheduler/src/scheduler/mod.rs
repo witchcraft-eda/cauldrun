@@ -25,6 +25,7 @@ pub use context::{
 pub use deque::SchedulerPartition;
 pub use dispatch::{CancelPolicy, Dispatch, LaneDispatch, MapCancel, NoCancel};
 pub use scope::Scope;
+pub(crate) use worker::current_thread_cluster_id;
 pub use worker::try_yield_one_pending_task;
 
 use crate::arbiter::HardwareArbiter;

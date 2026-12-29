@@ -3,7 +3,8 @@
 use cauldrun_scheduler::{
     CancelToken, HardwareArbiter, HardwareTopology, JobPriority, LANE_ALIGN, LocalityPolicy,
     PerfLevel, PerfTierKind, SchedulerPolicy, Sme2Governor, StackReq, WorkScheduler,
-    default_os_gpu_yield_probe,
+    default_os_gpu_yield_probe, enter_streaming_region, is_sme2_streaming_active,
+    try_enter_streaming_region,
 };
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::sync::Arc;
@@ -89,6 +90,12 @@ fn work_scheduler_steady_state_par_for_each_is_zero_allocation() {
         .unwrap();
     drop(_warm_gp);
 
+    let sharded_gov = Sme2Governor::with_cluster_limits(&[1, 2]);
+    let _warm_sr = sharded_gov.enter_streaming_region();
+    drop(_warm_sr);
+    let _warm_global_sr = enter_streaming_region();
+    drop(_warm_global_sr);
+
     let cancel_flag = Arc::new(AtomicBool::new(false));
     let cancel_token = CancelToken::flag(Arc::clone(&cancel_flag));
     let total = AtomicUsize::new(0);
@@ -135,12 +142,37 @@ fn work_scheduler_steady_state_par_for_each_is_zero_allocation() {
         );
     }
 
-    // Verify Sme2Governor & HardwareArbiter steady-state hot paths perform zero allocations.
+    // Verify Sme2Governor, Sme2StreamingRegion & HardwareArbiter steady-state hot paths perform
+    // zero allocations.
     for _ in 0..64 {
         let p = gov.try_acquire().unwrap();
         let p_re = gov.try_acquire().unwrap();
         drop(p_re);
         drop(p);
+
+        let sp = sharded_gov.try_acquire().unwrap();
+        drop(sp);
+
+        {
+            let outer_sr = sharded_gov.enter_streaming_region();
+            assert!(outer_sr.is_outermost());
+            assert!(is_sme2_streaming_active());
+
+            let inner_sr = sharded_gov.enter_streaming_region();
+            assert!(!inner_sr.is_outermost());
+            drop(inner_sr);
+            drop(outer_sr);
+        }
+
+        {
+            let g_sr = enter_streaming_region();
+            assert!(is_sme2_streaming_active());
+            let nested_sr = try_enter_streaming_region().unwrap();
+            assert!(!nested_sr.is_outermost());
+            drop(nested_sr);
+            drop(g_sr);
+        }
+        assert!(!is_sme2_streaming_active());
 
         let gp = global_gov.try_acquire_for(JobPriority::Batch).unwrap();
         drop(gp);

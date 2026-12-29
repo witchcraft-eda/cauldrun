@@ -46,9 +46,11 @@ pub use cauldrun_core::{
 
 #[cfg(feature = "std")]
 pub use cauldrun_core::{
-    default_matrix_governor, device_scheduler, hip_disabled_by_env, isolated_by_env,
-    metal_disabled_by_env, register_default_matrix_governor, register_device_scheduler,
-    register_metal_uma_probe, unified_memory_available,
+    Sme2StreamingRegion, default_matrix_governor, device_scheduler, enter_streaming_region,
+    enter_streaming_region_with_hooks, hip_disabled_by_env, is_sme2_streaming_active,
+    isolated_by_env, metal_disabled_by_env, register_default_matrix_governor,
+    register_device_scheduler, register_metal_uma_probe, sme2_streaming_depth,
+    try_enter_streaming_region, unified_memory_available,
 };
 
 #[cfg(feature = "scheduler")]

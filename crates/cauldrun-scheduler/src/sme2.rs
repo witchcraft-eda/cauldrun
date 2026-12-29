@@ -1,32 +1,39 @@
-//! Lock-free [`Sme2Governor`] hardware coprocessor permit limiter with thread-local re-entrancy
-//! and telemetry counters.
+//! Lock-free, per-cluster-sharded [`Sme2Governor`] hardware coprocessor permit limiter with
+//! thread-local re-entrancy, [`Sme2StreamingRegion`] amortization, and telemetry counters.
 //!
 //! Hardware `SME2` outer-product matrix units are cluster-shared scarce resources (`K_sme2* = 3`
-//! on 6-fast-core Apple M6). Bounding concurrent `smstart` regions via [`Sme2Permit`]
-//! eliminates `T=6..12` arbiter contention cliffs while allowing saturated threads to spill medium
-//! matrices (`<= neon_spillover_max_dim`) onto per-core NEON `fmla` pipelines or cooperatively run
-//! pending scalar tasks.
+//! across `2` fast L2 clusters on Apple M6, or `4+` clusters on Apple Silicon Max/Ultra). Sharding
+//! permit counters per fast L2 cluster derived from [`crate::HardwareTopology::fast_domains`]
+//! eliminates single-cache-line `AtomicU64` false sharing while preserving strict global `K_sme2*`
+//! concurrency bounds, interactive permit reservations, and work-conserving cross-cluster fallback.
 #![deny(unsafe_op_in_unsafe_fn)]
 
 use crate::arbiter::HardwareArbiter;
 use crate::policy::SchedulerPolicy;
 use crate::scheduler::{
-    CachePadded, JobPriority, current_ambient_priority, try_yield_one_pending_task,
+    CachePadded, JobPriority, current_ambient_priority, current_thread_cluster_id,
+    try_yield_one_pending_task,
 };
+use crate::topology::HardwareTopology;
 use cauldrun_core::{
     CoprocessorThresholds, MatrixUnitGovernor, MatrixUnitLease, register_default_matrix_governor,
 };
 use std::cell::Cell;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::Duration;
 
-// Single-word packed synchronization state for `Sme2Governor`:
+pub use cauldrun_core::{
+    Sme2StreamingRegion, enter_streaming_region, enter_streaming_region_with_hooks,
+    is_sme2_streaming_active, sme2_streaming_depth, try_enter_streaming_region,
+};
+
+// Single-word packed synchronization state per L2 cluster shard:
 //   bits  0..20 : `available` permits (up to 1,048,575)
 //   bits 20..42 : `interactive_waiters` (up to 4,194,303)
 //   bits 42..64 : `batch_waiters` (up to 4,194,303)
-// Packing all three counters into one `CachePadded<AtomicU64>` lets `release_raw` increment
-// `available` and observe waiter counts in a single atomic RMW on a single cache line.
+// Packing all three counters into one per-cluster `AtomicU64` lets `release_raw` increment
+// `available` and observe waiter counts in a single atomic RMW on a single 128-byte cache line.
 const AVAIL_BITS: u32 = 20;
 const AVAIL_MASK: u64 = (1u64 << AVAIL_BITS) - 1;
 const AVAIL_ONE: u64 = 1u64;
@@ -40,10 +47,171 @@ const BATCH_WAIT_MASK: u64 = ((1u64 << BATCH_WAIT_BITS) - 1) << BATCH_WAIT_SHIFT
 const BATCH_WAIT_ONE: u64 = 1u64 << BATCH_WAIT_SHIFT;
 const ANY_WAITERS_MASK: u64 = UI_WAIT_MASK | BATCH_WAIT_MASK;
 
+const MAX_REENTRANT_GOVERNORS: usize = 4;
+const UNASSIGNED_SHARD_HINT: usize = usize::MAX;
+
+static NEXT_EXTERNAL_SHARD_HINT: AtomicUsize = AtomicUsize::new(0);
+
+#[derive(Clone, Copy, Default)]
+struct ReentrantEntry {
+    gov_id: usize,
+    depth: u32,
+    shard_idx: u16,
+}
+
 thread_local! {
-    /// `(governor_address, nested_depth)` tracking re-entrant permit ownership on this thread.
-    /// Pure `Copy` type (no `Drop`, zero macOS TLS destructor heap allocation).
-    static REENTRANT_OWNER: Cell<(usize, u32)> = const { Cell::new((0, 0)) };
+    /// Fixed-size `Copy` table tracking `(governor_address, nested_depth, shard_idx)` on this
+    /// thread (`no Drop`, zero macOS TLS destructor heap allocation).
+    static REENTRANT_SLOTS: Cell<[ReentrantEntry; MAX_REENTRANT_GOVERNORS]> =
+        const { Cell::new([ReentrantEntry { gov_id: 0, depth: 0, shard_idx: 0 }; MAX_REENTRANT_GOVERNORS]) };
+
+    /// Round-robin home cluster hint for threads outside `WorkScheduler::worker_loop`.
+    static EXTERNAL_SHARD_HINT: Cell<usize> = const { Cell::new(UNASSIGNED_SHARD_HINT) };
+}
+
+#[inline]
+fn external_thread_shard_hint() -> usize {
+    let cached = EXTERNAL_SHARD_HINT.with(Cell::get);
+    if cached != UNASSIGNED_SHARD_HINT {
+        return cached;
+    }
+
+    let assigned = NEXT_EXTERNAL_SHARD_HINT.fetch_add(1, Ordering::Relaxed);
+    EXTERNAL_SHARD_HINT.with(|c| c.set(assigned));
+    assigned
+}
+
+#[inline]
+fn reentrant_try_enter(gov_id: usize) -> Option<usize> {
+    let mut slots = REENTRANT_SLOTS.with(Cell::get);
+
+    for entry in &mut slots {
+        if entry.gov_id == gov_id && entry.depth > 0 {
+            entry.depth = entry.depth.saturating_add(1);
+            let shard_idx = entry.shard_idx as usize;
+            REENTRANT_SLOTS.with(|c| c.set(slots));
+            return Some(shard_idx);
+        }
+    }
+
+    None
+}
+
+#[inline]
+fn reentrant_record_first(gov_id: usize, shard_idx: usize) {
+    let mut slots = REENTRANT_SLOTS.with(Cell::get);
+
+    for entry in &mut slots {
+        if entry.depth == 0 {
+            *entry = ReentrantEntry {
+                gov_id,
+                depth: 1,
+                shard_idx: shard_idx as u16,
+            };
+            REENTRANT_SLOTS.with(|c| c.set(slots));
+            return;
+        }
+    }
+}
+
+#[inline]
+fn reentrant_release(gov_id: usize) -> Option<(bool, usize)> {
+    let mut slots = REENTRANT_SLOTS.with(Cell::get);
+
+    for entry in &mut slots {
+        if entry.gov_id == gov_id && entry.depth > 0 {
+            let shard_idx = entry.shard_idx as usize;
+
+            if entry.depth > 1 {
+                entry.depth -= 1;
+                REENTRANT_SLOTS.with(|c| c.set(slots));
+                return Some((true, shard_idx));
+            }
+
+            *entry = ReentrantEntry::default();
+            REENTRANT_SLOTS.with(|c| c.set(slots));
+            return Some((false, shard_idx));
+        }
+    }
+
+    None
+}
+
+/// Per-L2-cluster cache-line-isolated permit shard (`128 B` alignment).
+#[repr(align(128))]
+#[derive(Debug)]
+struct ClusterShard {
+    max_permits: usize,
+    /// Packed `(batch_waiters: u22 << 42) | (interactive_waiters: u22 << 20) | (available: u20)`.
+    state: AtomicU64,
+    /// Acquisitions granted by this shard (isolated on the shard's own cache line).
+    acquired: AtomicU64,
+    /// Outermost streaming regions entered through this shard.
+    streaming_regions: AtomicU64,
+}
+
+impl ClusterShard {
+    #[inline]
+    fn new(max_permits: usize) -> Self {
+        let cap = max_permits.clamp(1, AVAIL_MASK as usize);
+        Self {
+            max_permits: cap,
+            state: AtomicU64::new(cap as u64),
+            acquired: AtomicU64::new(0),
+            streaming_regions: AtomicU64::new(0),
+        }
+    }
+
+    #[inline]
+    fn available(&self) -> usize {
+        (self.state.load(Ordering::Relaxed) & AVAIL_MASK) as usize
+    }
+}
+
+fn distribute_cluster_permits(max_permits: usize, domain_lanes: &[usize]) -> Vec<usize> {
+    let cap = max_permits.clamp(1, AVAIL_MASK as usize);
+    let active_domains: Vec<usize> = domain_lanes.iter().copied().filter(|&c| c > 0).collect();
+
+    if active_domains.len() <= 1 || cap == 1 {
+        return vec![cap];
+    }
+
+    let shard_count = active_domains.len().min(cap);
+    let weights = &active_domains[..shard_count];
+    let weight_sum: usize = weights.iter().copied().sum::<usize>().max(1);
+
+    let mut caps = vec![1usize; shard_count];
+    let remaining = cap - shard_count;
+
+    if remaining > 0 {
+        let mut allocated = 0usize;
+        let mut remainders: Vec<(usize, u128)> = Vec::with_capacity(shard_count);
+
+        for (idx, &w) in weights.iter().enumerate() {
+            let num = (remaining as u128) * (w as u128);
+            let extra = (num / (weight_sum as u128)) as usize;
+            let rem = num % (weight_sum as u128);
+            caps[idx] += extra;
+            allocated += extra;
+            remainders.push((idx, rem));
+        }
+
+        let mut leftover = remaining.saturating_sub(allocated);
+        if leftover > 0 {
+            remainders.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+
+            for (idx, _) in remainders {
+                if leftover == 0 {
+                    break;
+                }
+
+                caps[idx] += 1;
+                leftover -= 1;
+            }
+        }
+    }
+
+    caps
 }
 
 /// Snapshot of [`Sme2Governor`] runtime counters.
@@ -70,18 +238,16 @@ enum ArbiterBinding {
     Local(Arc<HardwareArbiter>),
 }
 
-/// Lock-free permit limiter governing concurrent `SME2` (`smstart`) streams.
+/// Lock-free, per-cluster-sharded permit limiter governing concurrent `SME2` (`smstart`) streams.
 #[derive(Debug)]
 pub struct Sme2Governor {
     max_permits: usize,
     thresholds: CoprocessorThresholds,
     arbiter: ArbiterBinding,
-    /// Packed `(batch_waiters: u22 << 42) | (interactive_waiters: u22 << 20) | (available: u20)`.
-    state: CachePadded<AtomicU64>,
+    shards: Box<[ClusterShard]>,
     wait_mu: Mutex<()>,
     interactive_cv: Condvar,
     batch_cv: Condvar,
-    sme2_acquired: CachePadded<AtomicU64>,
     neon_spilled: CachePadded<AtomicU64>,
     sme2_batched: CachePadded<AtomicU64>,
     sme2_waited: CachePadded<AtomicU64>,
@@ -91,15 +257,22 @@ static GLOBAL_SME2_GOVERNOR: OnceLock<Sme2Governor> = OnceLock::new();
 static GLOBAL_SME2_GOVERNOR_REGISTERED: OnceLock<&'static Sme2Governor> = OnceLock::new();
 
 impl Sme2Governor {
-    /// Return the process-wide [`Sme2Governor`] sized to `SchedulerPolicy::default_for_host().max_concurrent_sme2`,
-    /// registering it as the default [`MatrixUnitGovernor`] in `cauldrun-core`.
+    /// Return the process-wide [`Sme2Governor`] sized to
+    /// `SchedulerPolicy::default_for_host().max_concurrent_sme2` and sharded across the host's
+    /// fast L2 clusters (`HardwareTopology::fast_domains`), registering it as the default
+    /// [`MatrixUnitGovernor`] in `cauldrun-core`.
     #[inline]
     pub fn global() -> &'static Self {
         GLOBAL_SME2_GOVERNOR_REGISTERED.get_or_init(|| {
             let gov = GLOBAL_SME2_GOVERNOR.get_or_init(|| {
                 let policy = SchedulerPolicy::default_for_host();
-                Self::new_inner(
+                let cluster_caps = distribute_cluster_permits(
                     policy.max_concurrent_sme2,
+                    &policy.fast_domain_lanes,
+                );
+
+                Self::new_sharded(
+                    &cluster_caps,
                     policy.coprocessor_thresholds(),
                     ArbiterBinding::Global,
                 )
@@ -112,18 +285,52 @@ impl Sme2Governor {
     /// Construct an isolated [`Sme2Governor`] allowing at most `max_permits` (`>= 1`) concurrent
     /// holders without touching any process-wide singleton.
     pub fn with_limit(max_permits: usize) -> Self {
-        Self::new_inner(
-            max_permits,
+        Self::new_sharded(
+            &[max_permits.max(1)],
             CoprocessorThresholds::DEFAULT,
             ArbiterBinding::None,
         )
     }
 
-    /// Construct an isolated [`Sme2Governor`] configured from `policy` without touching any
-    /// process-wide singleton.
+    /// Construct an isolated per-cluster-sharded [`Sme2Governor`] with explicit per-cluster permit
+    /// budgets (each clamped to `>= 1`; empty slice falls back to a single 1-permit cluster).
+    pub fn with_cluster_limits(cluster_limits: &[usize]) -> Self {
+        if cluster_limits.is_empty() {
+            return Self::with_limit(1);
+        }
+
+        Self::new_sharded(
+            cluster_limits,
+            CoprocessorThresholds::DEFAULT,
+            ArbiterBinding::None,
+        )
+    }
+
+    /// Construct an isolated [`Sme2Governor`] sharded across the fast L2 clusters reported by
+    /// `topology.fast_domains()`, bounding total concurrency to `max_permits`.
+    pub fn with_topology(topology: &HardwareTopology, max_permits: usize) -> Self {
+        let domain_lanes: Vec<usize> = topology
+            .fast_domains()
+            .map(|d| d.physical_cpus)
+            .filter(|&c| c > 0)
+            .collect();
+        let cluster_caps = distribute_cluster_permits(max_permits, &domain_lanes);
+
+        Self::new_sharded(
+            &cluster_caps,
+            CoprocessorThresholds::DEFAULT,
+            ArbiterBinding::None,
+        )
+    }
+
+    /// Construct an isolated [`Sme2Governor`] configured from `policy` (sharded across
+    /// `policy.fast_domain_lanes`) without touching any process-wide singleton.
     pub fn with_policy(policy: &SchedulerPolicy) -> Self {
-        Self::new_inner(
-            policy.max_concurrent_sme2,
+        let cluster_caps =
+            distribute_cluster_permits(policy.max_concurrent_sme2, &policy.fast_domain_lanes);
+
+        Self::new_sharded(
+            &cluster_caps,
             policy.coprocessor_thresholds(),
             ArbiterBinding::None,
         )
@@ -134,29 +341,43 @@ impl Sme2Governor {
         policy: &SchedulerPolicy,
         arbiter: Arc<HardwareArbiter>,
     ) -> Self {
-        Self::new_inner(
-            policy.max_concurrent_sme2,
+        let cluster_caps =
+            distribute_cluster_permits(policy.max_concurrent_sme2, &policy.fast_domain_lanes);
+
+        Self::new_sharded(
+            &cluster_caps,
             policy.coprocessor_thresholds(),
             ArbiterBinding::Local(arbiter),
         )
     }
 
-    fn new_inner(
-        max_permits: usize,
+    fn new_sharded(
+        cluster_caps: &[usize],
         thresholds: CoprocessorThresholds,
         arbiter: ArbiterBinding,
     ) -> Self {
-        let cap = max_permits.clamp(1, AVAIL_MASK as usize);
+        let mut shards_vec = Vec::with_capacity(cluster_caps.len().max(1));
+        let mut total_permits = 0usize;
+
+        for &raw_cap in cluster_caps {
+            let cap = raw_cap.clamp(1, AVAIL_MASK as usize);
+            total_permits = total_permits.saturating_add(cap);
+            shards_vec.push(ClusterShard::new(cap));
+        }
+
+        if shards_vec.is_empty() {
+            total_permits = 1;
+            shards_vec.push(ClusterShard::new(1));
+        }
 
         Self {
-            max_permits: cap,
+            max_permits: total_permits,
             thresholds,
             arbiter,
-            state: CachePadded::new(AtomicU64::new(cap as u64)),
+            shards: shards_vec.into_boxed_slice(),
             wait_mu: Mutex::new(()),
             interactive_cv: Condvar::new(),
             batch_cv: Condvar::new(),
-            sme2_acquired: CachePadded::new(AtomicU64::new(0)),
             neon_spilled: CachePadded::new(AtomicU64::new(0)),
             sme2_batched: CachePadded::new(AtomicU64::new(0)),
             sme2_waited: CachePadded::new(AtomicU64::new(0)),
@@ -166,13 +387,14 @@ impl Sme2Governor {
     #[cfg(test)]
     #[inline]
     fn interactive_waiter_count(&self) -> usize {
-        ((self.state.load(Ordering::SeqCst) & UI_WAIT_MASK) >> UI_WAIT_SHIFT) as usize
+        ((self.shards[0].state.load(Ordering::SeqCst) & UI_WAIT_MASK) >> UI_WAIT_SHIFT) as usize
     }
 
     #[cfg(test)]
     #[inline]
     fn batch_waiter_count(&self) -> usize {
-        ((self.state.load(Ordering::SeqCst) & BATCH_WAIT_MASK) >> BATCH_WAIT_SHIFT) as usize
+        ((self.shards[0].state.load(Ordering::SeqCst) & BATCH_WAIT_MASK) >> BATCH_WAIT_SHIFT)
+            as usize
     }
 
     /// Wake parked waiters on the global governor only if it has already been initialized.
@@ -183,16 +405,18 @@ impl Sme2Governor {
         }
     }
 
-    /// Wake any parked waiters (called by [`HardwareArbiter`] when an [`InteractiveLease`](crate::InteractiveLease) releases).
+    /// Wake any parked waiters (called by [`HardwareArbiter`] when an
+    /// [`InteractiveLease`](crate::InteractiveLease) releases).
     #[inline]
     pub fn notify_all_waiters(&self) {
         std::sync::atomic::fence(Ordering::SeqCst);
-        let cur = self.state.load(Ordering::SeqCst);
+        let cur = self.shards[0].state.load(Ordering::SeqCst);
+
         if (cur & ANY_WAITERS_MASK) != 0 {
             let has_interactive = (cur & UI_WAIT_MASK) != 0;
             let has_batch = (cur & BATCH_WAIT_MASK) != 0;
             let _g = self.wait_mu.lock();
-            let latest = self.state.load(Ordering::SeqCst);
+            let latest = self.shards[0].state.load(Ordering::SeqCst);
 
             if has_interactive || (latest & UI_WAIT_MASK) != 0 {
                 self.interactive_cv.notify_all();
@@ -221,16 +445,87 @@ impl Sme2Governor {
         std::ptr::from_ref(self).addr()
     }
 
-    /// Configured concurrency limit (`K_sme2*`).
+    #[inline]
+    fn shard_reserved(&self, shard_idx: usize, total_reserved: usize) -> usize {
+        if total_reserved == 0 {
+            return 0;
+        }
+
+        if self.shards.len() == 1 {
+            return total_reserved.min(self.shards[0].max_permits);
+        }
+
+        let mut rem = total_reserved;
+        for (idx, shard) in self.shards.iter().enumerate() {
+            let take = rem.min(shard.max_permits);
+            if idx == shard_idx {
+                return take;
+            }
+            rem -= take;
+            if rem == 0 {
+                return 0;
+            }
+        }
+
+        0
+    }
+
+    #[inline]
+    fn preferred_shard(&self, priority: JobPriority, has_reservation: bool) -> usize {
+        let len = self.shards.len();
+        if len <= 1 {
+            return 0;
+        }
+
+        if priority == JobPriority::Interactive && has_reservation {
+            return 0;
+        }
+
+        let hint = current_thread_cluster_id().unwrap_or_else(external_thread_shard_hint);
+        hint % len
+    }
+
+    /// Configured global concurrency limit (`K_sme2*`) across all L2 clusters.
     #[inline]
     pub fn max_permits(&self) -> usize {
         self.max_permits
     }
 
-    /// Number of currently unallocated permits.
+    /// Number of independent per-cluster permit shards (`>= 1`).
+    #[inline]
+    pub fn cluster_count(&self) -> usize {
+        self.shards.len()
+    }
+
+    /// Maximum permit capacity assigned to cluster `cluster_idx`, if in range.
+    #[inline]
+    pub fn cluster_max_permits(&self, cluster_idx: usize) -> Option<usize> {
+        self.shards.get(cluster_idx).map(|s| s.max_permits)
+    }
+
+    /// Currently unallocated permits on cluster `cluster_idx`, if in range.
+    #[inline]
+    pub fn cluster_available_permits(&self, cluster_idx: usize) -> Option<usize> {
+        self.shards.get(cluster_idx).map(ClusterShard::available)
+    }
+
+    /// Total number of currently unallocated permits across all clusters.
     #[inline]
     pub fn available_permits(&self) -> usize {
-        (self.state.load(Ordering::Relaxed) & AVAIL_MASK) as usize
+        if self.shards.len() == 1 {
+            self.shards[0].available()
+        } else {
+            self.shards.iter().map(ClusterShard::available).sum()
+        }
+    }
+
+    /// Total number of outermost [`Sme2StreamingRegion`]s entered through this governor.
+    #[inline]
+    pub fn streaming_regions_entered(&self) -> u64 {
+        self.shards
+            .iter()
+            .map(|s| s.streaming_regions.load(Ordering::Relaxed))
+            .sum()
     }
 
     /// Non-blocking attempt to acquire an `SME2` permit using ambient [`JobPriority`].
@@ -249,7 +544,7 @@ impl Sme2Governor {
     #[inline]
     pub fn try_acquire_for(&self, priority: JobPriority) -> Option<Sme2Permit<'_>> {
         match &self.arbiter {
-            ArbiterBinding::None => self.try_acquire_with_reserved_and_shm(0, None),
+            ArbiterBinding::None => self.try_acquire_with_reserved_and_shm(priority, 0, None),
             ArbiterBinding::Global => {
                 self.try_acquire_with_arbiter(priority, HardwareArbiter::global())
             }
@@ -286,65 +581,85 @@ impl Sme2Governor {
             ArbiterBinding::None => None,
             ArbiterBinding::Global | ArbiterBinding::Local(_) => arbiter.shm_arbiter(),
         };
-        let permit = self.try_acquire_with_reserved_and_shm(reserved, shm);
+
+        let permit = self.try_acquire_with_reserved_and_shm(priority, reserved, shm);
         if permit.is_none() && reserved > 0 && self.available_permits() > 0 {
             arbiter.record_batch_sme2_reservation();
         }
+
         (permit, lease_cleared)
     }
 
     #[inline]
     fn try_acquire_with_reserved_and_shm(
         &self,
+        priority: JobPriority,
         reserved: usize,
         shm: Option<&crate::shm::ShmArbiter>,
     ) -> Option<Sme2Permit<'_>> {
         let my_id = self.id();
-        let (owner, depth) = REENTRANT_OWNER.with(Cell::get);
-        if owner == my_id && depth > 0 {
-            REENTRANT_OWNER.with(|c| c.set((my_id, depth + 1)));
+
+        if let Some(shard_idx) = reentrant_try_enter(my_id) {
             return Some(Sme2Permit {
                 _thread: std::marker::PhantomData,
                 governor: self,
+                shard_idx,
                 reentrant: true,
             });
         }
 
-        let mut cur = self.state.load(Ordering::Acquire);
-        loop {
-            let avail = (cur & AVAIL_MASK) as usize;
-            if avail <= reserved {
-                return None;
-            }
+        let num_shards = self.shards.len();
+        let home = self.preferred_shard(priority, reserved > 0);
 
-            match self.state.compare_exchange_weak(
-                cur,
-                cur - AVAIL_ONE,
-                Ordering::AcqRel,
-                Ordering::Relaxed,
-            ) {
-                Ok(_) => {
-                    self.sme2_acquired.fetch_add(1, Ordering::Relaxed);
-                    if let Some(shm) = shm {
-                        shm.add_sme2_permits(1);
-                    }
-                    cauldrun_core::trace::record_instant(
-                        cauldrun_core::trace::TraceEventKind::Sme2Acquire,
-                        (avail - 1) as u32,
-                        0,
-                    );
-                    if depth == 0 {
-                        REENTRANT_OWNER.with(|c| c.set((my_id, 1)));
-                    }
-                    return Some(Sme2Permit {
-                        _thread: std::marker::PhantomData,
-                        governor: self,
-                        reentrant: false,
-                    });
+        for step in 0..num_shards {
+            let shard_idx = if num_shards == 1 {
+                0
+            } else {
+                (home + step) % num_shards
+            };
+            let shard = &self.shards[shard_idx];
+            let shard_res = self.shard_reserved(shard_idx, reserved);
+            let mut cur = shard.state.load(Ordering::Acquire);
+
+            loop {
+                let avail = (cur & AVAIL_MASK) as usize;
+                if avail <= shard_res {
+                    break;
                 }
-                Err(next) => cur = next,
+
+                match shard.state.compare_exchange_weak(
+                    cur,
+                    cur - AVAIL_ONE,
+                    Ordering::AcqRel,
+                    Ordering::Relaxed,
+                ) {
+                    Ok(_) => {
+                        shard.acquired.fetch_add(1, Ordering::Relaxed);
+                        if let Some(shm) = shm {
+                            shm.add_sme2_permits(1);
+                        }
+
+                        cauldrun_core::trace::record_instant(
+                            cauldrun_core::trace::TraceEventKind::Sme2Acquire,
+                            (avail - 1) as u32,
+                            shard_idx as u64,
+                        );
+
+                        reentrant_record_first(my_id, shard_idx);
+
+                        return Some(Sme2Permit {
+                            _thread: std::marker::PhantomData,
+                            governor: self,
+                            shard_idx,
+                            reentrant: false,
+                        });
+                    }
+                    Err(next) => cur = next,
+                }
             }
         }
+
+        None
     }
 
     /// Acquire an `SME2` permit using ambient [`JobPriority`], cooperatively running pending
@@ -360,7 +675,12 @@ impl Sme2Governor {
         match &self.arbiter {
             ArbiterBinding::None => self.acquire_or_yield_inner(
                 priority,
-                || (self.try_acquire_with_reserved_and_shm(0, None), false),
+                || {
+                    (
+                        self.try_acquire_with_reserved_and_shm(priority, 0, None),
+                        false,
+                    )
+                },
                 || (false, false),
             ),
             ArbiterBinding::Global => {
@@ -389,6 +709,65 @@ impl Sme2Governor {
                 }
             },
         )
+    }
+
+    /// Enter a thread-local [`Sme2StreamingRegion`] governed by `self`, holding a permit for the
+    /// entire fused multi-kernel chain so inner kernels can check [`is_sme2_streaming_active()`]
+    /// and invoke `_nostart` micro-kernels without repeated `smstart`/`smstop` transitions.
+    ///
+    /// Nested calls on the same thread incur zero atomic operations and zero heap allocations.
+    #[inline]
+    pub fn enter_streaming_region(&self) -> Sme2StreamingRegion<'_> {
+        let permit = self.acquire_or_yield();
+        let shard_idx = permit.shard_idx;
+        let region = Sme2StreamingRegion::from_lease(permit.into_lease());
+
+        if region.is_outermost() {
+            self.shards[shard_idx]
+                .streaming_regions
+                .fetch_add(1, Ordering::Relaxed);
+        }
+
+        region
+    }
+
+    /// Non-blocking attempt to enter a thread-local [`Sme2StreamingRegion`] governed by `self`.
+    #[inline]
+    pub fn try_enter_streaming_region(&self) -> Option<Sme2StreamingRegion<'_>> {
+        let permit = self.try_acquire()?;
+        let shard_idx = permit.shard_idx;
+        let region = Sme2StreamingRegion::from_lease(permit.into_lease());
+
+        if region.is_outermost() {
+            self.shards[shard_idx]
+                .streaming_regions
+                .fetch_add(1, Ordering::Relaxed);
+        }
+
+        Some(region)
+    }
+
+    /// Enter a thread-local [`Sme2StreamingRegion`] governed by `self` with outermost
+    /// `on_enter` / `on_exit` boundary hooks (e.g. invoking assembly `smstart` / `smstop` once
+    /// around a fused `_nostart` kernel chain).
+    #[inline]
+    pub fn enter_streaming_region_with_hooks(
+        &self,
+        on_enter: fn(),
+        on_exit: fn(),
+    ) -> Sme2StreamingRegion<'_> {
+        let permit = self.acquire_or_yield();
+        let shard_idx = permit.shard_idx;
+        let region =
+            Sme2StreamingRegion::from_lease_with_hooks(permit.into_lease(), on_enter, on_exit);
+
+        if region.is_outermost() {
+            self.shards[shard_idx]
+                .streaming_regions
+                .fetch_add(1, Ordering::Relaxed);
+        }
+
+        region
     }
 
     fn acquire_or_yield_inner<'a, TryFn, ResFn>(
@@ -436,24 +815,31 @@ impl Sme2Governor {
                 continue;
             }
 
-            // Park quietly on the priority-separated turnstile until an active holder drops its
-            // permit or an interactive lease expires.
+            // Register this parked waiter across every cluster shard so whichever cluster releases
+            // a permit observes `ANY_WAITERS_MASK != 0` on its own local atomic RMW.
             struct WaiterGuard<'g> {
-                state: &'g AtomicU64,
+                shards: &'g [ClusterShard],
                 delta: u64,
             }
+
             impl Drop for WaiterGuard<'_> {
                 fn drop(&mut self) {
-                    self.state.fetch_sub(self.delta, Ordering::SeqCst);
+                    for shard in self.shards {
+                        shard.state.fetch_sub(self.delta, Ordering::SeqCst);
+                    }
                 }
             }
 
-            self.state.fetch_add(waiter_one, Ordering::SeqCst);
+            for shard in &self.shards {
+                shard.state.fetch_add(waiter_one, Ordering::SeqCst);
+            }
             std::sync::atomic::fence(Ordering::SeqCst);
+
             let _waiter_guard = WaiterGuard {
-                state: &self.state,
+                shards: &self.shards,
                 delta: waiter_one,
             };
+
             let mut guard = self
                 .wait_mu
                 .lock()
@@ -503,13 +889,19 @@ impl Sme2Governor {
         self.sme2_batched.fetch_add(1, Ordering::Relaxed);
     }
 
-    /// Snapshot live governor counters.
+    /// Snapshot live governor counters aggregated across all L2 cluster shards.
     #[inline]
     pub fn stats(&self) -> Sme2StatsSnapshot {
+        let sme2_acquired: u64 = self
+            .shards
+            .iter()
+            .map(|s| s.acquired.load(Ordering::Relaxed))
+            .sum();
+
         Sme2StatsSnapshot {
             max_permits: self.max_permits,
             available_permits: self.available_permits(),
-            sme2_acquired: self.sme2_acquired.load(Ordering::Relaxed),
+            sme2_acquired,
             neon_spilled: self.neon_spilled.load(Ordering::Relaxed),
             sme2_batched: self.sme2_batched.load(Ordering::Relaxed),
             sme2_waited: self.sme2_waited.load(Ordering::Relaxed),
@@ -521,6 +913,7 @@ impl Sme2Governor {
 #[derive(Debug)]
 pub struct Sme2Permit<'a> {
     governor: &'a Sme2Governor,
+    shard_idx: usize,
     _thread: std::marker::PhantomData<std::rc::Rc<()>>,
     reentrant: bool,
 }
@@ -536,41 +929,38 @@ impl Sme2Governor {
     }
 
     #[inline]
-    fn release_raw(&self, reentrant: bool) {
+    fn release_raw(&self, reentrant: bool, explicit_shard: Option<usize>) {
         let my_id = self.id();
-        let (owner, depth) = REENTRANT_OWNER.with(Cell::get);
-        if owner == my_id && depth > 0 {
-            // Leases can be dropped in any order. The last lease returns the slot.
-            if depth > 1 {
-                REENTRANT_OWNER.with(|c| c.set((my_id, depth - 1)));
-                return;
-            }
-            REENTRANT_OWNER.with(|c| c.set((0, 0)));
-        } else if reentrant {
-            return;
-        }
+        let shard_idx = match reentrant_release(my_id) {
+            Some((true, _)) => return,
+            Some((false, idx)) => idx,
+            None if reentrant => return,
+            None => explicit_shard.unwrap_or(0),
+        };
 
         if let Some(shm) = self.bound_shm_arbiter() {
             shm.sub_sme2_permits(1);
         }
 
-        // Single atomic RMW on the packed `(batch_waiters | interactive_waiters | available)` word
-        // establishes a total modification order with waiter registration on the exact same atomic,
-        // eliminating separate cache-line reads and `SeqCst` fences on the uncontended fast path.
-        let prev = self.state.fetch_add(AVAIL_ONE, Ordering::AcqRel);
+        let shard = &self.shards[shard_idx];
+
+        // Single atomic RMW on the shard's packed `(batch_waiters | interactive_waiters | available)`
+        // word establishes a total modification order with waiter registration on the exact same
+        // atomic, keeping the uncontended fast path strictly within one cluster-local cache line.
+        let prev = shard.state.fetch_add(AVAIL_ONE, Ordering::AcqRel);
         if (prev & ANY_WAITERS_MASK) != 0 {
-            // Acquire lock briefly to avoid lost wakeup between waiter's `try_acquire` and `wait`.
-            // Prioritize Interactive waiters over Batch waiters, waking one waiter per permit.
             let _g = self.wait_mu.lock();
-            let cur = self.state.load(Ordering::Acquire);
+            let cur = shard.state.load(Ordering::Acquire);
 
             if (cur & UI_WAIT_MASK) != 0 {
                 self.interactive_cv.notify_one();
             } else if (cur & BATCH_WAIT_MASK) != 0 {
-                let (reserved, lease_cleared) = self.current_batch_reserved_no_notify();
+                let (total_reserved, lease_cleared) = self.current_batch_reserved_no_notify();
                 if lease_cleared {
                     self.batch_cv.notify_all();
-                } else if ((cur & AVAIL_MASK) as usize) > reserved {
+                } else if ((cur & AVAIL_MASK) as usize)
+                    > self.shard_reserved(shard_idx, total_reserved)
+                {
                     self.batch_cv.notify_one();
                 }
             }
@@ -579,6 +969,12 @@ impl Sme2Governor {
 }
 
 impl<'a> Sme2Permit<'a> {
+    /// Zero-based L2 cluster shard index that granted this permit.
+    #[inline]
+    pub const fn cluster_index(&self) -> usize {
+        self.shard_idx
+    }
+
     /// Convert this permit into a type-erased, zero-allocation [`MatrixUnitLease`].
     #[inline]
     pub fn into_lease(self) -> MatrixUnitLease<'a> {
@@ -592,16 +988,18 @@ impl<'a> Sme2Permit<'a> {
 impl Drop for Sme2Permit<'_> {
     #[inline]
     fn drop(&mut self) {
-        self.governor.release_raw(self.reentrant);
+        self.governor
+            .release_raw(self.reentrant, Some(self.shard_idx));
     }
 }
 
 impl MatrixUnitGovernor for Sme2Governor {
     fn record_batch(&self) {
-        self.record_sme2_batched()
+        self.record_sme2_batched();
     }
+
     fn release(&self, reentrant: bool) {
-        self.release_raw(reentrant);
+        self.release_raw(reentrant, None);
     }
 
     #[inline]
@@ -619,10 +1017,12 @@ impl MatrixUnitGovernor for Sme2Governor {
         if let Some(permit) = Sme2Governor::try_acquire(self) {
             return Some(permit.into_lease());
         }
+
         if work_flops <= self.thresholds.vector_spillover_max_flops {
             self.record_neon_spill();
             return None;
         }
+
         Some(self.acquire_or_yield().into_lease())
     }
 }
@@ -630,6 +1030,7 @@ impl MatrixUnitGovernor for Sme2Governor {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::topology::{PerfLevel, PerfTierKind};
     use std::sync::atomic::AtomicUsize;
     use std::sync::{Arc, Barrier};
     use std::thread;
@@ -649,18 +1050,22 @@ mod tests {
     fn reentrant_permit_uses_single_slot_and_restores_cleanly() {
         let gov = Sme2Governor::with_limit(2);
         assert_eq!(gov.available_permits(), 2);
+
         {
             let p1 = gov.try_acquire().expect("first permit");
             assert_eq!(gov.available_permits(), 1);
+
             {
                 let p2 = gov.try_acquire().expect("reentrant permit");
                 assert_eq!(gov.available_permits(), 1);
                 assert_eq!(gov.stats().sme2_acquired, 1);
                 drop(p2);
             }
+
             assert_eq!(gov.available_permits(), 1);
             drop(p1);
         }
+
         assert_eq!(gov.available_permits(), 2);
     }
 
@@ -680,6 +1085,7 @@ mod tests {
                 let p = Arc::clone(&peak);
                 let sp = Arc::clone(&spilled);
                 let b = Arc::clone(&bar);
+
                 s.spawn(move || {
                     b.wait();
                     for iter in 0..60 {
@@ -718,87 +1124,163 @@ mod tests {
     }
 
     #[test]
+    fn sharded_multi_cluster_governor_bounds_concurrency_and_isolates_cache_lines() {
+        assert_eq!(std::mem::size_of::<ClusterShard>(), 128);
+
+        let topo = HardwareTopology::from_levels(
+            "Apple Silicon Ultra",
+            16,
+            vec![PerfLevel {
+                index: 0,
+                name: "Performance".into(),
+                kind: PerfTierKind::Performance,
+                physical_cpus: 16,
+                logical_cpus: 16,
+                cpus_per_l2: 4,
+                l2_cache_bytes: 32 * 1024 * 1024,
+                l1d_cache_bytes: 128 * 1024,
+                l1i_cache_bytes: 192 * 1024,
+            }],
+            true,
+            true,
+            true,
+        );
+
+        let gov = Arc::new(Sme2Governor::with_topology(&topo, 4));
+        assert_eq!(gov.cluster_count(), 4);
+        assert_eq!(gov.max_permits(), 4);
+        for c in 0..4 {
+            assert_eq!(gov.cluster_max_permits(c), Some(1));
+            assert_eq!(gov.cluster_available_permits(c), Some(1));
+        }
+
+        let active = Arc::new(AtomicUsize::new(0));
+        let peak = Arc::new(AtomicUsize::new(0));
+        let bar = Arc::new(Barrier::new(8));
+
+        thread::scope(|s| {
+            for _ in 0..8 {
+                let g = Arc::clone(&gov);
+                let a = Arc::clone(&active);
+                let p = Arc::clone(&peak);
+                let b = Arc::clone(&bar);
+
+                s.spawn(move || {
+                    b.wait();
+                    for _ in 0..80 {
+                        let _region = g.enter_streaming_region();
+                        assert!(is_sme2_streaming_active());
+
+                        let cur = a.fetch_add(1, Ordering::SeqCst) + 1;
+                        p.fetch_max(cur, Ordering::SeqCst);
+
+                        // Nested streaming region reuses the held permit with zero extra slots.
+                        let inner = g.enter_streaming_region();
+                        assert!(!inner.is_outermost());
+                        assert_eq!(sme2_streaming_depth(), 2);
+                        drop(inner);
+
+                        for _ in 0..16 {
+                            std::hint::spin_loop();
+                        }
+
+                        a.fetch_sub(1, Ordering::SeqCst);
+                    }
+                    assert!(!is_sme2_streaming_active());
+                });
+            }
+        });
+
+        assert!(peak.load(Ordering::SeqCst) <= 4);
+        assert_eq!(gov.available_permits(), 4);
+        assert_eq!(gov.streaming_regions_entered(), 8 * 80);
+    }
+
+    #[test]
     fn interactive_lease_reserves_interactive_sme2_permit_without_exceeding_k_sme2() {
         let mut policy = SchedulerPolicy::default_for_host().clone();
         policy.max_concurrent_sme2 = 3;
         let arbiter = HardwareArbiter::with_policy(policy);
-        let gov = Arc::new(Sme2Governor::with_limit(3));
 
-        // While unleased, Batch can acquire all 3 permits (100% K_sme2*).
-        let (tx_hold, rx_hold) = std::sync::mpsc::channel::<()>();
-        let (tx_ready, rx_ready) = std::sync::mpsc::channel::<()>();
-        {
-            let _lease = arbiter.acquire_interactive_lease("client-1", Duration::from_millis(200));
-            // Spawn 2 batch holders on separate threads (reentrancy is per-thread).
-            let g1 = Arc::clone(&gov);
-            let g2 = Arc::clone(&gov);
-            let arb_ref = &arbiter;
-            let tx_r1 = tx_ready.clone();
-            let tx_r2 = tx_ready;
-            let (tx_h2, rx_h2) = std::sync::mpsc::channel::<()>();
+        for gov in [
+            Arc::new(Sme2Governor::with_limit(3)),
+            Arc::new(Sme2Governor::with_cluster_limits(&[1, 2])),
+        ] {
+            let (tx_hold, rx_hold) = std::sync::mpsc::channel::<()>();
+            let (tx_ready, rx_ready) = std::sync::mpsc::channel::<()>();
 
-            thread::scope(|s| {
-                s.spawn(move || {
-                    let _p = g1
-                        .try_acquire_with_arbiter(JobPriority::Batch, arb_ref)
-                        .expect("batch holder 1 gets permit");
-                    tx_r1.send(()).unwrap();
-                    let _ = rx_hold.recv();
-                });
-                s.spawn(move || {
-                    let _p = g2
-                        .try_acquire_with_arbiter(JobPriority::Batch, arb_ref)
-                        .expect("batch holder 2 gets permit");
-                    tx_r2.send(()).unwrap();
-                    let _ = rx_h2.recv();
-                });
+            {
+                let _lease =
+                    arbiter.acquire_interactive_lease("client-1", Duration::from_millis(200));
+                let g1 = Arc::clone(&gov);
+                let g2 = Arc::clone(&gov);
+                let arb_ref = &arbiter;
+                let tx_r1 = tx_ready.clone();
+                let tx_r2 = tx_ready;
+                let (tx_h2, rx_h2) = std::sync::mpsc::channel::<()>();
 
-                rx_ready.recv().unwrap();
-                rx_ready.recv().unwrap();
+                thread::scope(|s| {
+                    s.spawn(move || {
+                        let _p = g1
+                            .try_acquire_with_arbiter(JobPriority::Batch, arb_ref)
+                            .expect("batch holder 1 gets permit");
+                        tx_r1.send(()).unwrap();
+                        let _ = rx_hold.recv();
+                    });
+                    s.spawn(move || {
+                        let _p = g2
+                            .try_acquire_with_arbiter(JobPriority::Batch, arb_ref)
+                            .expect("batch holder 2 gets permit");
+                        tx_r2.send(()).unwrap();
+                        let _ = rx_h2.recv();
+                    });
 
-                // 2 of 3 permits held by Batch; 3rd is reserved for Interactive!
-                assert_eq!(gov.available_permits(), 1);
-                assert!(
-                    gov.try_acquire_with_arbiter(JobPriority::Batch, &arbiter)
-                        .is_none(),
-                    "3rd Batch permit must be refused while InteractiveLease reserves 1 permit"
-                );
-                assert!(arbiter.stats().batch_sme2_reservations_enforced >= 1);
+                    rx_ready.recv().unwrap();
+                    rx_ready.recv().unwrap();
 
-                // Interactive thread acquires the reserved 3rd permit instantaneously!
-                let p_ui = gov
-                    .try_acquire_with_arbiter(JobPriority::Interactive, &arbiter)
-                    .expect("Interactive acquires reserved SME2 permit with zero wait");
-                assert_eq!(gov.available_permits(), 0);
-                drop(p_ui);
-                assert_eq!(gov.available_permits(), 1);
+                    assert_eq!(gov.available_permits(), 1);
+                    assert!(
+                        gov.try_acquire_with_arbiter(JobPriority::Batch, &arbiter)
+                            .is_none(),
+                        "3rd Batch permit must be refused while InteractiveLease reserves 1 permit"
+                    );
+                    assert!(arbiter.stats().batch_sme2_reservations_enforced >= 1);
 
-                let _ = tx_hold.send(());
-                let _ = tx_h2.send(());
-            });
-        }
+                    let p_ui = gov
+                        .try_acquire_with_arbiter(JobPriority::Interactive, &arbiter)
+                        .expect("Interactive acquires reserved SME2 permit with zero wait");
+                    assert_eq!(gov.available_permits(), 0);
+                    drop(p_ui);
+                    assert_eq!(gov.available_permits(), 1);
 
-        // Lease dropped -> Batch can now take all 3 permits across 3 threads.
-        assert_eq!(gov.available_permits(), 3);
-        let acquired = Arc::new(AtomicUsize::new(0));
-        let bar = Arc::new(Barrier::new(3));
-        thread::scope(|s| {
-            for _ in 0..3 {
-                let g = Arc::clone(&gov);
-                let a = Arc::clone(&acquired);
-                let b = Arc::clone(&bar);
-                let arb = &arbiter;
-                s.spawn(move || {
-                    let _p = g
-                        .try_acquire_with_arbiter(JobPriority::Batch, arb)
-                        .expect("unleased batch gets full K_sme2*");
-                    a.fetch_add(1, Ordering::SeqCst);
-                    b.wait();
+                    let _ = tx_hold.send(());
+                    let _ = tx_h2.send(());
                 });
             }
-        });
-        assert_eq!(acquired.load(Ordering::SeqCst), 3);
-        assert_eq!(gov.available_permits(), 3);
+
+            assert_eq!(gov.available_permits(), 3);
+            let acquired = Arc::new(AtomicUsize::new(0));
+            let bar = Arc::new(Barrier::new(3));
+
+            thread::scope(|s| {
+                for _ in 0..3 {
+                    let g = Arc::clone(&gov);
+                    let a = Arc::clone(&acquired);
+                    let b = Arc::clone(&bar);
+                    let arb = &arbiter;
+                    s.spawn(move || {
+                        let _p = g
+                            .try_acquire_with_arbiter(JobPriority::Batch, arb)
+                            .expect("unleased batch gets full K_sme2*");
+                        a.fetch_add(1, Ordering::SeqCst);
+                        b.wait();
+                    });
+                }
+            });
+
+            assert_eq!(acquired.load(Ordering::SeqCst), 3);
+            assert_eq!(gov.available_permits(), 3);
+        }
     }
 
     #[test]
@@ -808,7 +1290,7 @@ mod tests {
         let mut policy = SchedulerPolicy::default_for_host().clone();
         policy.max_concurrent_sme2 = 2;
         let arbiter = HardwareArbiter::with_policy(policy);
-        let gov = Arc::new(Sme2Governor::with_limit(2));
+        let gov = Arc::new(Sme2Governor::with_cluster_limits(&[1, 1]));
 
         let lease = arbiter.acquire_interactive_lease("ui-client", Duration::from_secs(2));
         let (tx_hold1, rx_hold1) = mpsc::channel::<()>();
@@ -817,7 +1299,6 @@ mod tests {
         let (tx_ui_got, rx_ui_got) = mpsc::channel::<()>();
 
         thread::scope(|s| {
-            // Hold both permits so `available == 0`.
             let g1 = Arc::clone(&gov);
             let arb = &arbiter;
             let th1 = tx_held.clone();
@@ -842,7 +1323,6 @@ mod tests {
             rx_held.recv().unwrap();
             assert_eq!(gov.available_permits(), 0);
 
-            // Park 4 Batch waiters first (cannot acquire when `available == 1 <= reserved`).
             let batch_done = Arc::new(AtomicUsize::new(0));
             for _ in 0..4 {
                 let gb = Arc::clone(&gov);
@@ -853,14 +1333,12 @@ mod tests {
                 });
             }
 
-            // Park 1 Interactive waiter behind them on the same condvar.
             let gui = Arc::clone(&gov);
             s.spawn(move || {
                 let _p = gui.acquire_or_yield_with_arbiter(JobPriority::Interactive, arb);
                 tx_ui_got.send(()).unwrap();
             });
 
-            // Wait until all 5 waiters are parked on the interactive/batch condvars.
             let start = std::time::Instant::now();
             while gov.interactive_waiter_count() + gov.batch_waiter_count() < 5 {
                 assert!(
@@ -870,14 +1348,11 @@ mod tests {
                 thread::yield_now();
             }
 
-            // Release ONE permit (`available` becomes `1 == reserved`).
-            // Batch waiters are still blocked by the reservation, so Interactive MUST wake and win.
             tx_hold1.send(()).unwrap();
             rx_ui_got
                 .recv_timeout(Duration::from_secs(2))
                 .expect("interactive waiter must not starve behind parked batch waiters");
 
-            // Now release the second permit and the interactive lease so Batch waiters finish.
             drop(lease);
             gov.notify_all_waiters();
             tx_hold2.send(()).unwrap();
@@ -902,7 +1377,6 @@ mod tests {
             });
             rx_held.recv().unwrap();
 
-            // Park 2 Batch waiters first.
             for _ in 0..2 {
                 let gb = Arc::clone(&gov);
                 let ord = Arc::clone(&order);
@@ -918,7 +1392,6 @@ mod tests {
                 thread::yield_now();
             }
 
-            // Park 1 Interactive waiter afterward.
             let gi = Arc::clone(&gov);
             let ord = Arc::clone(&order);
             s.spawn(move || {
@@ -931,7 +1404,6 @@ mod tests {
                 thread::yield_now();
             }
 
-            // Allow all waiters to settle into `Condvar::wait` before releasing.
             thread::sleep(Duration::from_millis(5));
             tx_release.send(()).unwrap();
         });
@@ -964,6 +1436,7 @@ mod tests {
             );
             return;
         }
+
         let exe = std::env::current_exe().expect("test binary path");
         let status = std::process::Command::new(exe)
             .env("CAULDRUN_ISOLATION_CHILD", "1")
@@ -995,7 +1468,6 @@ mod tests {
         let p1 = gov.try_acquire().expect("first permit");
         assert_eq!(shm.active_sme2_permits(), 1);
 
-        // Nested re-entrant acquisition on the same thread must not double-count.
         let p2 = gov.try_acquire().expect("reentrant permit");
         assert_eq!(shm.active_sme2_permits(), 1);
 
@@ -1009,7 +1481,7 @@ mod tests {
     #[test]
     fn packed_u64_state_tracks_permits_and_waiters_on_single_cache_line() {
         let gov = Sme2Governor::with_limit(4);
-        assert_eq!(std::mem::size_of_val(&gov.state), 128);
+        assert_eq!(std::mem::size_of_val(&gov.shards[0]), 128);
         assert_eq!(gov.available_permits(), 4);
         assert_eq!(gov.interactive_waiter_count(), 0);
         assert_eq!(gov.batch_waiter_count(), 0);

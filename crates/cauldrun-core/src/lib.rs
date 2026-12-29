@@ -47,7 +47,11 @@ pub use coprocessor::{
     CoprocessorThresholds, KernelPreference, MatrixUnitGovernor, MatrixUnitLease,
 };
 #[cfg(feature = "std")]
-pub use coprocessor::{default_matrix_governor, register_default_matrix_governor};
+pub use coprocessor::{
+    Sme2StreamingRegion, default_matrix_governor, enter_streaming_region,
+    enter_streaming_region_with_hooks, is_sme2_streaming_active, register_default_matrix_governor,
+    sme2_streaming_depth, try_enter_streaming_region,
+};
 pub use ds::{c64_to_dsc, checked_c64_to_dsc, checked_f64_to_ds, ds_to_f64, dsc_to_c64, f64_to_ds};
 
 #[cfg(feature = "alloc")]

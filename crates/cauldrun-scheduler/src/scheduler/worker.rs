@@ -504,6 +504,15 @@ struct CurrentSchedulerContext {
 thread_local! {
     static CURRENT_SCHEDULER: RefCell<Option<CurrentSchedulerContext>> = const { RefCell::new(None) };
     static COOPERATIVE_YIELD_DEPTH: Cell<usize> = const { Cell::new(0) };
+    /// Fast `Copy` TLS cluster hint (`usize::MAX` when not inside a pinned `WorkScheduler` worker).
+    static WORKER_CLUSTER_HINT: Cell<usize> = const { Cell::new(usize::MAX) };
+}
+
+/// Return the locality-domain (L2/LLC cluster) index of the calling worker thread, if any.
+#[inline]
+pub(crate) fn current_thread_cluster_id() -> Option<usize> {
+    let id = WORKER_CLUSTER_HINT.with(Cell::get);
+    (id != usize::MAX).then_some(id)
 }
 
 pub(super) fn touch_scheduler_tls() {
@@ -529,6 +538,16 @@ pub(super) fn current_thread_lane_for(core: &Arc<SchedulerCore>) -> (usize, bool
             .as_ref()
             .filter(|active| Arc::ptr_eq(&active.core, core))
             .map_or((0, true), |active| (active.lane_id, active.is_fast_core))
+    })
+}
+
+pub(super) fn current_worker_lane_for(core: &Arc<SchedulerCore>) -> Option<(usize, bool)> {
+    CURRENT_SCHEDULER.with(|current| {
+        current
+            .borrow()
+            .as_ref()
+            .filter(|active| Arc::ptr_eq(&active.core, core))
+            .map(|active| (active.lane_id, active.is_fast_core))
     })
 }
 
@@ -658,6 +677,9 @@ pub(super) fn worker_loop(
     }
 
     let domain_id = core.lane_domain_id(lane_id);
+    if is_fast_core {
+        WORKER_CLUSTER_HINT.with(|c| c.set(domain_id));
+    }
     let wake_slot = if is_fast_core {
         &core.fast_wakers[waker_idx]
     } else {

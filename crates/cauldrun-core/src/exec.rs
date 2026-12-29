@@ -6,11 +6,11 @@
 //! separate mutable memory argument supporting both dynamic growth and strict fixed capacity.
 #![forbid(unsafe_code)]
 
-#[cfg(feature = "std")]
-use crate::coprocessor::default_matrix_governor;
 use crate::coprocessor::{
     CoprocessorThresholds, KernelPreference, MatrixUnitGovernor, MatrixUnitLease,
 };
+#[cfg(feature = "std")]
+use crate::coprocessor::{Sme2StreamingRegion, default_matrix_governor};
 #[cfg(feature = "alloc")]
 use crate::scratch::LANE_ALIGN;
 use crate::scratch::fission_scratch_req_for_lanes;
@@ -313,6 +313,38 @@ impl<'a> Executor<'a> {
             Some(gov) => gov.acquire_or_spill(work_flops),
             None => Some(MatrixUnitLease::unthrottled()),
         }
+    }
+
+    /// Enter a thread-local [`Sme2StreamingRegion`] governed by this executor's matrix-unit
+    /// governor so fused multi-kernel chains amortize permit & `smstart`/`smstop` boundaries.
+    #[cfg(feature = "std")]
+    #[inline]
+    pub fn enter_streaming_region(self) -> Sme2StreamingRegion<'a> {
+        if let Some(nested) = Sme2StreamingRegion::enter_nested() {
+            return nested;
+        }
+
+        let lease = match self.matrix_governor() {
+            Some(gov) => gov
+                .acquire_or_spill(usize::MAX)
+                .unwrap_or_else(MatrixUnitLease::unthrottled),
+            None => MatrixUnitLease::unthrottled(),
+        };
+
+        Sme2StreamingRegion::from_lease(lease)
+    }
+
+    /// Non-blocking attempt to enter a thread-local [`Sme2StreamingRegion`] governed by this
+    /// executor's matrix-unit governor.
+    #[cfg(feature = "std")]
+    #[inline]
+    pub fn try_enter_streaming_region(self) -> Option<Sme2StreamingRegion<'a>> {
+        if let Some(nested) = Sme2StreamingRegion::enter_nested() {
+            return Some(nested);
+        }
+
+        let lease = self.try_acquire_matrix_unit()?;
+        Some(Sme2StreamingRegion::from_lease(lease))
     }
 
     /// Divide the total lane budget, including the driver, among `parts` children.

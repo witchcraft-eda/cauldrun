@@ -5,6 +5,8 @@
 use core::fmt;
 use core::marker::PhantomData;
 #[cfg(feature = "std")]
+use std::cell::Cell;
+#[cfg(feature = "std")]
 use std::sync::OnceLock;
 
 /// Domain-neutral hardware-calibrated coprocessor crossover thresholds supplied by a
@@ -135,4 +137,271 @@ pub enum KernelPreference {
     Vector,
     /// Native shared matrix unit (e.g. Apple `SME2`) when supported.
     MatrixUnit,
+}
+
+#[cfg(feature = "std")]
+std::thread_local! {
+    /// Per-thread nesting depth of active [`Sme2StreamingRegion`] guards.
+    /// Pure `Copy` type (no `Drop`, zero macOS TLS destructor heap allocation).
+    static SME2_STREAMING_DEPTH: Cell<u32> = const { Cell::new(0) };
+}
+
+/// Return `true` when the calling thread is currently inside an active [`Sme2StreamingRegion`].
+///
+/// Downstream micro-kernels can branch on this `< 1 ns` thread-local check to invoke `_nostart`
+/// streaming micro-kernels without paying repeated `smstart`/`smstop` transition overhead on
+/// every kernel call inside a fused chain.
+#[cfg(feature = "std")]
+#[inline]
+pub fn is_sme2_streaming_active() -> bool {
+    SME2_STREAMING_DEPTH.with(Cell::get) > 0
+}
+
+/// Return the current per-thread [`Sme2StreamingRegion`] nesting depth (`0` when inactive).
+#[cfg(feature = "std")]
+#[inline]
+pub fn sme2_streaming_depth() -> u32 {
+    SME2_STREAMING_DEPTH.with(Cell::get)
+}
+
+/// RAII streaming-mode region guard amortizing hardware `SME2` permit acquisition and
+/// `smstart`/`smstop` region boundaries across a fused multi-kernel chain.
+///
+/// - The outermost entry (`0 -> 1`) holds a [`MatrixUnitLease`], marks
+///   [`is_sme2_streaming_active()`] as `true`, and runs an optional `on_enter` boundary hook once.
+/// - Nested entries (`depth >= 1`) increment the thread-local nesting counter with **zero**
+///   atomic operations and **zero** duplicate boundary transitions (`is_outermost() == false`).
+/// - On `Drop`, the outermost guard restores [`is_sme2_streaming_active()`] to `false`, invokes
+///   the optional `on_exit` hook once, and releases the underlying [`MatrixUnitLease`] cleanly
+///   even across panic unwinds.
+///
+/// Intentionally `!Send` and `!Sync` because streaming mode and nesting depth are thread-local.
+#[cfg(feature = "std")]
+pub struct Sme2StreamingRegion<'a> {
+    _lease: Option<MatrixUnitLease<'a>>,
+    outermost: bool,
+    depth: u32,
+    on_exit: Option<fn()>,
+    _local: PhantomData<*const ()>,
+}
+
+#[cfg(feature = "std")]
+impl fmt::Debug for Sme2StreamingRegion<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Sme2StreamingRegion")
+            .field("outermost", &self.outermost)
+            .field("depth", &self.depth)
+            .field("has_exit_hook", &self.on_exit.is_some())
+            .finish()
+    }
+}
+
+#[cfg(feature = "std")]
+impl<'a> Sme2StreamingRegion<'a> {
+    /// Enter a streaming region backed by an already-acquired [`MatrixUnitLease`].
+    #[inline]
+    pub fn from_lease(lease: MatrixUnitLease<'a>) -> Self {
+        let prev = SME2_STREAMING_DEPTH.with(Cell::get);
+        let depth = prev.saturating_add(1);
+        SME2_STREAMING_DEPTH.with(|c| c.set(depth));
+
+        Self {
+            _lease: Some(lease),
+            outermost: prev == 0,
+            depth,
+            on_exit: None,
+            _local: PhantomData,
+        }
+    }
+
+    /// Enter a streaming region backed by `lease`, invoking `on_enter` once on the outermost
+    /// (`0 -> 1`) transition and `on_exit` once when the outermost guard drops (`1 -> 0`).
+    ///
+    /// Nested calls inside an already-active region skip both hooks while holding `lease`.
+    #[inline]
+    pub fn from_lease_with_hooks(
+        lease: MatrixUnitLease<'a>,
+        on_enter: fn(),
+        on_exit: fn(),
+    ) -> Self {
+        let prev = SME2_STREAMING_DEPTH.with(Cell::get);
+        let outermost = prev == 0;
+
+        if outermost {
+            on_enter();
+        }
+
+        let depth = prev.saturating_add(1);
+        SME2_STREAMING_DEPTH.with(|c| c.set(depth));
+
+        Self {
+            _lease: Some(lease),
+            outermost,
+            depth,
+            on_exit: outermost.then_some(on_exit),
+            _local: PhantomData,
+        }
+    }
+
+    /// Construct a zero-atomic nested guard when this thread is already inside a streaming region.
+    #[inline]
+    pub(crate) fn enter_nested() -> Option<Self> {
+        let prev = SME2_STREAMING_DEPTH.with(Cell::get);
+        if prev == 0 {
+            return None;
+        }
+
+        let depth = prev.saturating_add(1);
+        SME2_STREAMING_DEPTH.with(|c| c.set(depth));
+
+        Some(Self {
+            _lease: None,
+            outermost: false,
+            depth,
+            on_exit: None,
+            _local: PhantomData,
+        })
+    }
+
+    /// Return `true` if this guard owns the outermost (`0 -> 1`) streaming-region transition.
+    #[inline]
+    pub const fn is_outermost(&self) -> bool {
+        self.outermost
+    }
+
+    /// Nesting depth (`>= 1`) active immediately after this guard was constructed.
+    #[inline]
+    pub const fn nesting_depth(&self) -> u32 {
+        self.depth
+    }
+}
+
+#[cfg(feature = "std")]
+impl Drop for Sme2StreamingRegion<'_> {
+    #[inline]
+    fn drop(&mut self) {
+        SME2_STREAMING_DEPTH.with(|c| c.set(c.get().saturating_sub(1)));
+
+        if self.outermost
+            && let Some(exit) = self.on_exit
+        {
+            exit();
+        }
+    }
+}
+
+/// Enter an [`Sme2StreamingRegion`] using the process-wide default [`MatrixUnitGovernor`]
+/// (or an unthrottled lease if no governor has been registered).
+///
+/// Nested calls on the same thread incur zero atomic operations and zero heap allocations.
+#[cfg(feature = "std")]
+#[inline]
+pub fn enter_streaming_region() -> Sme2StreamingRegion<'static> {
+    if let Some(nested) = Sme2StreamingRegion::enter_nested() {
+        return nested;
+    }
+
+    let lease = match default_matrix_governor() {
+        Some(gov) => gov
+            .acquire_or_spill(usize::MAX)
+            .unwrap_or_else(MatrixUnitLease::unthrottled),
+        None => MatrixUnitLease::unthrottled(),
+    };
+
+    Sme2StreamingRegion::from_lease(lease)
+}
+
+/// Non-blocking attempt to enter an [`Sme2StreamingRegion`] using the process-wide default
+/// [`MatrixUnitGovernor`].
+///
+/// Nested calls on the same thread always succeed immediately with zero atomic operations.
+#[cfg(feature = "std")]
+#[inline]
+pub fn try_enter_streaming_region() -> Option<Sme2StreamingRegion<'static>> {
+    if let Some(nested) = Sme2StreamingRegion::enter_nested() {
+        return Some(nested);
+    }
+
+    let lease = match default_matrix_governor() {
+        Some(gov) => gov.try_acquire()?,
+        None => MatrixUnitLease::unthrottled(),
+    };
+
+    Some(Sme2StreamingRegion::from_lease(lease))
+}
+
+/// Enter an [`Sme2StreamingRegion`] with explicit outermost `on_enter` / `on_exit` boundary hooks.
+#[cfg(feature = "std")]
+#[inline]
+pub fn enter_streaming_region_with_hooks(
+    on_enter: fn(),
+    on_exit: fn(),
+) -> Sme2StreamingRegion<'static> {
+    if let Some(nested) = Sme2StreamingRegion::enter_nested() {
+        return nested;
+    }
+
+    let lease = match default_matrix_governor() {
+        Some(gov) => gov
+            .acquire_or_spill(usize::MAX)
+            .unwrap_or_else(MatrixUnitLease::unthrottled),
+        None => MatrixUnitLease::unthrottled(),
+    };
+
+    Sme2StreamingRegion::from_lease_with_hooks(lease, on_enter, on_exit)
+}
+
+#[cfg(all(test, feature = "std"))]
+mod tests {
+    use super::*;
+    use core::sync::atomic::{AtomicUsize, Ordering};
+
+    #[test]
+    fn streaming_region_tracks_nesting_and_runs_hooks_only_at_outer_boundary() {
+        static ENTERS: AtomicUsize = AtomicUsize::new(0);
+        static EXITS: AtomicUsize = AtomicUsize::new(0);
+
+        fn hook_enter() {
+            ENTERS.fetch_add(1, Ordering::Relaxed);
+        }
+
+        fn hook_exit() {
+            EXITS.fetch_add(1, Ordering::Relaxed);
+        }
+
+        assert!(!is_sme2_streaming_active());
+        assert_eq!(sme2_streaming_depth(), 0);
+
+        {
+            let outer = Sme2StreamingRegion::from_lease_with_hooks(
+                MatrixUnitLease::unthrottled(),
+                hook_enter,
+                hook_exit,
+            );
+            assert!(outer.is_outermost());
+            assert_eq!(outer.nesting_depth(), 1);
+            assert!(is_sme2_streaming_active());
+            assert_eq!(sme2_streaming_depth(), 1);
+            assert_eq!(ENTERS.load(Ordering::Relaxed), 1);
+            assert_eq!(EXITS.load(Ordering::Relaxed), 0);
+
+            {
+                let inner = enter_streaming_region_with_hooks(hook_enter, hook_exit);
+                assert!(!inner.is_outermost());
+                assert_eq!(inner.nesting_depth(), 2);
+                assert!(is_sme2_streaming_active());
+                assert_eq!(sme2_streaming_depth(), 2);
+                assert_eq!(ENTERS.load(Ordering::Relaxed), 1);
+            }
+
+            assert!(is_sme2_streaming_active());
+            assert_eq!(sme2_streaming_depth(), 1);
+            assert_eq!(EXITS.load(Ordering::Relaxed), 0);
+        }
+
+        assert!(!is_sme2_streaming_active());
+        assert_eq!(sme2_streaming_depth(), 0);
+        assert_eq!(ENTERS.load(Ordering::Relaxed), 1);
+        assert_eq!(EXITS.load(Ordering::Relaxed), 1);
+    }
 }

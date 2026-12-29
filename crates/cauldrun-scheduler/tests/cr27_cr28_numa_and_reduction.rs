@@ -59,7 +59,12 @@ unsafe impl GlobalAlloc for Counter {
 }
 
 #[test]
-fn reduce_deterministic_ranges_is_zero_alloc_and_bit_identical_across_1_2_4_8_threads() {
+fn cr27_and_cr28_zero_alloc_numa_fission_and_deterministic_ranges() {
+    verify_reduce_deterministic_ranges_zero_alloc_and_bit_identical();
+    verify_worker_local_fission_zero_alloc_and_numa_buffer();
+}
+
+fn verify_reduce_deterministic_ranges_zero_alloc_and_bit_identical() {
     let sched = WorkScheduler::isolated(8);
     let data: Vec<f64> = (0..16_387)
         .map(|i| {
@@ -259,8 +264,7 @@ fn reduce_deterministic_ranges_is_zero_alloc_and_bit_identical_across_1_2_4_8_th
     );
 }
 
-#[test]
-fn worker_local_fission_uses_worker_arenas_with_zero_warm_allocs_and_page_aware_numa_buffer() {
+fn verify_worker_local_fission_zero_alloc_and_numa_buffer() {
     let sched = WorkScheduler::isolated(4);
     let exec = sched.fast_executor();
     let per_lane = StackReq::new_aligned::<f64>(128, LANE_ALIGN);
