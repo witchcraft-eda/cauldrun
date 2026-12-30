@@ -10,6 +10,7 @@ pub mod checkpoint;
 pub mod idle;
 pub mod jit;
 pub mod memory;
+pub mod ooc;
 mod partition;
 pub mod policy;
 pub mod pool;
@@ -63,6 +64,12 @@ pub use jit::{
 pub use memory::{
     HUGE_PAGE_THRESHOLD_BYTES, NumaBuffer, available_system_memory_bytes, first_touch_chunk_bytes,
     os_page_size, parse_linux_meminfo_available_bytes, system_memory_budget,
+};
+pub use ooc::{
+    DEFAULT_OOC_PAGE_SIZE, DEFAULT_OOC_PREFETCH_QUEUE_DEPTH, DEFAULT_OOC_PREFETCH_WORKERS,
+    FileBlockStore, MemoryBlockStore, OOC_PAGE_SIZE_1M, OOC_PAGE_SIZE_64K, OOC_PAGE_SIZE_256K,
+    OocBlockStore, OocError, OocPageGuard, OocPageId, OocPageMutGuard, OocPager, OocPagerConfig,
+    OocPagerStats,
 };
 pub use policy::SchedulerPolicy;
 pub use pool::{ThreadPool, recommended_performance_lanes};

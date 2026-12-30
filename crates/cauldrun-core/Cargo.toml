@@ -21,6 +21,7 @@ default = ["std"]
 alloc = ["dyn-stack/alloc"]
 std = ["alloc", "thiserror/std"]
 trace = ["std"]
+wasm-workers = ["alloc"]
 
 [dependencies]
 dyn-stack.workspace = true

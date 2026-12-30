@@ -3,7 +3,8 @@
 #![deny(unsafe_op_in_unsafe_fn)]
 
 use super::{
-    MetalBufferOptions, MetalError, MetalEvent, MetalPod, MetalSharedEvent, SharedMetalBuffer,
+    MetalBufferOptions, MetalError, MetalEvent, MetalIoFileHandle, MetalIoPriority, MetalIoQueue,
+    MetalPod, MetalSharedEvent, SharedMetalBuffer,
 };
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -172,6 +173,59 @@ mod imp {
         #[inline]
         pub fn supports_timestamp_counter_sampling(&self) -> bool {
             self.info.supports_timestamp_counter_sampling
+        }
+
+        /// Whether the device supports Apple's `MTLIOCommandQueue` direct NVMe-to-Metal DMA API
+        /// (`macOS 13+` / Apple Silicon).
+        #[inline]
+        pub fn supports_io_command_queue(&self) -> bool {
+            self.raw.supports_io_command_queue()
+        }
+
+        /// Create a new [`MetalIoQueue`] (`MTLIOCommandQueue`) for direct NVMe-to-Metal DMA loads
+        /// into [`SharedMetalBuffer`] memory with zero CPU bounce copies.
+        ///
+        /// # Errors
+        ///
+        /// Returns [`MetalError::Unavailable`] on systems lacking `MTLIOCommandQueue`, or
+        /// [`MetalError::ExecutionFailed`] if Apple Metal rejects queue creation.
+        pub fn create_io_queue(
+            &self,
+            priority: MetalIoPriority,
+        ) -> Result<MetalIoQueue, MetalError> {
+            let raw = self.raw.create_io_queue(priority.to_raw())?;
+            Ok(MetalIoQueue::from_raw(raw, priority))
+        }
+
+        /// Open a raw on-disk file as a [`MetalIoFileHandle`] (`MTLIOFileHandle`) for direct DMA
+        /// reads on a [`MetalIoQueue`].
+        ///
+        /// # Errors
+        ///
+        /// Returns [`MetalError::Unavailable`] on systems lacking `MTLIOCommandQueue`,
+        /// [`MetalError::InvalidArgument`] if `path` does not exist or is not a regular file, or
+        /// [`MetalError::ExecutionFailed`] if Metal cannot open the file handle.
+        pub fn open_io_file(&self, path: &Path) -> Result<MetalIoFileHandle, MetalError> {
+            if !self.supports_io_command_queue() {
+                return Err(MetalError::Unavailable);
+            }
+
+            let meta = std::fs::metadata(path).map_err(|err| MetalError::InvalidArgument {
+                message: format!("cannot stat Metal IO file `{}`: {err}", path.display()),
+            })?;
+
+            if !meta.is_file() {
+                return Err(MetalError::InvalidArgument {
+                    message: format!("Metal IO path `{}` is not a regular file", path.display()),
+                });
+            }
+
+            let raw = self.raw.open_io_file(path)?;
+            Ok(MetalIoFileHandle::from_raw(
+                raw,
+                path.to_path_buf(),
+                meta.len(),
+            ))
         }
 
         #[inline]
@@ -744,6 +798,33 @@ mod imp {
         #[inline]
         pub fn supports_timestamp_counter_sampling(&self) -> bool {
             false
+        }
+
+        /// Return `false` on targets without Metal.
+        #[inline]
+        pub fn supports_io_command_queue(&self) -> bool {
+            false
+        }
+
+        /// Direct Metal I/O queue creation is unavailable on this target.
+        ///
+        /// # Errors
+        ///
+        /// Always returns [`MetalError::Unavailable`].
+        pub fn create_io_queue(
+            &self,
+            _priority: MetalIoPriority,
+        ) -> Result<MetalIoQueue, MetalError> {
+            Err(MetalError::Unavailable)
+        }
+
+        /// Direct Metal I/O file opening is unavailable on this target.
+        ///
+        /// # Errors
+        ///
+        /// Always returns [`MetalError::Unavailable`].
+        pub fn open_io_file(&self, _path: &Path) -> Result<MetalIoFileHandle, MetalError> {
+            Err(MetalError::Unavailable)
         }
 
         #[inline]

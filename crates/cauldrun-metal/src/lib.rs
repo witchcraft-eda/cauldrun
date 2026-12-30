@@ -16,6 +16,7 @@ mod context;
 mod dispatch;
 pub mod ds;
 mod ffi;
+mod io;
 
 pub use arena::{MetalArenaStats, SharedBufferLease, SharedMetalArena};
 pub use buffer::{
@@ -33,6 +34,7 @@ pub use ds::{
     DS_FLOAT2_MSL_HEADER, c64_to_dsc, checked_c64_to_dsc, checked_f64_to_ds, ds_to_f64, dsc_to_c64,
     f64_to_ds,
 };
+pub use io::{MetalIoFileHandle, MetalIoLoadRange, MetalIoPriority, MetalIoQueue, MetalIoStats};
 
 /// Apple Silicon VM page alignment (`16 KiB`) enforced for all `MTLResourceStorageModeShared` allocations.
 pub const METAL_PAGE_ALIGN: usize = 16_384;
