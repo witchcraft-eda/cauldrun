@@ -15,7 +15,10 @@ mod worker;
 #[cfg(test)]
 mod tests;
 
-pub use config::{ClusterRoutingOptions, CostTierPolicy, PoliteWorkstationConfig, StragglerPolicy};
+pub use config::{
+    ClusterRoutingOptions, CostTierPolicy, PoliteWorkstationConfig, StragglerPolicy,
+    WorkloadAffinity,
+};
 pub use coordinator::PullCoordinator;
 pub use worker::PullWorker;
 

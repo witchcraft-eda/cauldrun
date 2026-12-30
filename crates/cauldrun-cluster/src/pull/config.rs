@@ -1,6 +1,5 @@
 #[cfg(doc)]
 use super::{PullCoordinator, PullWorker};
-#[cfg(doc)]
 use crate::WorkerCapabilities;
 use crate::policy::{PowerSource, PowerThermalSnapshot, ThermalPressure};
 use cauldrun_core::{JobPriority, MemoryBudget};
@@ -117,8 +116,164 @@ impl StragglerPolicy {
     }
 }
 
-/// Heterogeneous hardware, cost-tier, and straggler-recovery routing preferences passed to
-/// [`PullCoordinator::submit_job_with_routing`].
+/// Hardware workload affinity guiding [`PullCoordinator`] heterogeneous peer selection using
+/// each worker's advertised [`WorkerCapabilities`] and calibrated [`crate::PeerHardwareSummary`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum WorkloadAffinity {
+    /// Balance multi-chunk throughput across all healthy eligible peers simultaneously.
+    #[default]
+    Balanced,
+    /// Prefer discrete AMD HIP/ROCm GPUs (e.g. `RX 9070 XT` for massive `6σ` Monte Carlo sweeps).
+    HipGpu,
+    /// Prefer Apple Metal compute GPUs.
+    MetalGpu,
+    /// Prefer ARM `SME2` matrix-accelerator peers (e.g. Apple Silicon for dense matrix kernels).
+    Sme2Matrix,
+    /// Prefer x86 `AVX-512` wide-SIMD peers (e.g. AMD Zen 5).
+    Avx512Simd,
+    /// Prefer peers advertising the highest calibrated STREAM triad memory bandwidth.
+    MemoryBandwidth,
+    /// Prefer low-latency Unified Memory (`UMA`) / Apple Silicon peers for interactive jobs.
+    InteractiveLowLatency,
+}
+
+impl WorkloadAffinity {
+    /// Score `caps` as `(match_tier, capability_score)` for this affinity (higher is better).
+    pub fn score_peer(self, caps: &WorkerCapabilities) -> (u8, u64) {
+        let wisdom = caps.hardware_wisdom_summary();
+        let simd = wisdom
+            .as_ref()
+            .map_or(f64::from(caps.cpu_cores) * 10.0, |w| w.simd_peak_gflops);
+        let matrix = wisdom.as_ref().map_or(
+            if caps.has_sme2 {
+                f64::from(caps.cpu_cores) * 40.0
+            } else {
+                simd
+            },
+            |w| w.matrix_peak_gflops,
+        );
+        let triad = wisdom
+            .as_ref()
+            .map_or(f64::from(caps.cpu_cores) * 5.0, |w| w.stream_triad_gbps);
+        let is_uma = wisdom.as_ref().is_some_and(|w| w.gpu_is_uma);
+        let has_hip = caps.has_hip || wisdom.as_ref().is_some_and(|w| w.has_hip);
+        let has_metal = caps.has_metal || wisdom.as_ref().is_some_and(|w| w.has_metal);
+        let has_sme2 = caps.has_sme2 || wisdom.as_ref().is_some_and(|w| w.has_sme2);
+        let has_avx512 = caps.has_avx512 || wisdom.as_ref().is_some_and(|w| w.has_avx512);
+        let vram_gib = caps.vram_bytes / (1024 * 1024 * 1024);
+
+        match self {
+            Self::Balanced => {
+                let composite =
+                    (simd + matrix * 0.5 + triad * 2.0 + (vram_gib as f64) * 50.0).max(0.0);
+                (1, scale_score(composite))
+            }
+            Self::HipGpu => {
+                let tier = if has_hip {
+                    2
+                } else if has_metal {
+                    1
+                } else {
+                    0
+                };
+                let score = vram_gib
+                    .saturating_mul(10_000)
+                    .saturating_add(scale_score(simd * 0.1 + triad * 0.1));
+                (tier, score)
+            }
+            Self::MetalGpu => {
+                let tier = if has_metal {
+                    2
+                } else if has_hip {
+                    1
+                } else {
+                    0
+                };
+                let uma_bonus: u64 = if is_uma { 50_000 } else { 0 };
+                let score = uma_bonus
+                    .saturating_add(vram_gib.saturating_mul(10_000))
+                    .saturating_add(scale_score(triad));
+                (tier, score)
+            }
+            Self::Sme2Matrix => {
+                let tier = if has_sme2 {
+                    2
+                } else if has_avx512 {
+                    1
+                } else {
+                    0
+                };
+                let score = scale_score(matrix).saturating_add(scale_score(triad * 0.1));
+                (tier, score)
+            }
+            Self::Avx512Simd => {
+                let tier = if has_avx512 {
+                    2
+                } else if has_sme2 {
+                    1
+                } else {
+                    0
+                };
+                let score = scale_score(simd).saturating_add(u64::from(caps.cpu_cores) * 1_000);
+                (tier, score)
+            }
+            Self::MemoryBandwidth => {
+                let tier = if wisdom.is_some() { 2 } else { 1 };
+                (tier, scale_score(triad))
+            }
+            Self::InteractiveLowLatency => {
+                let tier = if is_uma {
+                    2
+                } else if has_metal || has_sme2 {
+                    1
+                } else {
+                    0
+                };
+                let sme2_bonus: u64 = if has_sme2 { 100_000 } else { 0 };
+                let score = sme2_bonus
+                    .saturating_add(scale_score(triad))
+                    .saturating_add(scale_score(matrix * 0.1));
+                (tier, score)
+            }
+        }
+    }
+
+    /// Return `true` when `candidate` is strictly preferred over `other` for claiming fresh work
+    /// under this affinity (allowing standby peers to fail over seamlessly if the preferred peer
+    /// disconnects, yields, or is thermally/battery throttled).
+    #[inline]
+    pub const fn strictly_prefers(self, candidate: (u8, u64), other: (u8, u64)) -> bool {
+        match self {
+            Self::Balanced => false,
+            Self::MemoryBandwidth => {
+                candidate.0 > other.0
+                    || (candidate.0 == other.0 && candidate.1 > other.1.saturating_mul(125) / 100)
+            }
+            Self::HipGpu
+            | Self::MetalGpu
+            | Self::Sme2Matrix
+            | Self::Avx512Simd
+            | Self::InteractiveLowLatency => candidate.0 > other.0,
+        }
+    }
+}
+
+#[inline]
+fn scale_score(val: f64) -> u64 {
+    if !val.is_finite() || val <= 0.0 {
+        return 0;
+    }
+
+    let scaled = val * 100.0;
+    if scaled >= (u64::MAX as f64) {
+        u64::MAX
+    } else {
+        scaled as u64
+    }
+}
+
+/// Heterogeneous hardware, cost-tier, workload-affinity, and straggler-recovery routing
+/// preferences passed to [`PullCoordinator::submit_job_with_routing`].
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct ClusterRoutingOptions {
     /// Cost-tier prioritization policy (`PreferLowestCost` vs. `LowestCostOnly`).
@@ -132,6 +287,31 @@ pub struct ClusterRoutingOptions {
     pub min_vram_bytes: u64,
     /// Adaptive straggler speculation & checkpointed preemption recovery policy.
     pub straggler_policy: StragglerPolicy,
+    /// Hardware workload affinity used to score and select heterogeneous peers.
+    pub workload_affinity: WorkloadAffinity,
+}
+
+impl ClusterRoutingOptions {
+    /// Override [`Self::workload_affinity`] for heterogeneous peer routing.
+    #[must_use]
+    pub const fn with_affinity(mut self, affinity: WorkloadAffinity) -> Self {
+        self.workload_affinity = affinity;
+        self
+    }
+
+    /// Override [`Self::cost_tier_policy`].
+    #[must_use]
+    pub const fn with_cost_tier_policy(mut self, policy: CostTierPolicy) -> Self {
+        self.cost_tier_policy = policy;
+        self
+    }
+
+    /// Override [`Self::straggler_policy`].
+    #[must_use]
+    pub const fn with_straggler_policy(mut self, policy: StragglerPolicy) -> Self {
+        self.straggler_policy = policy;
+        self
+    }
 }
 
 /// Polite workstation resource-governance configuration for a [`PullWorker`].

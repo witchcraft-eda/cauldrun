@@ -14,6 +14,7 @@ mod client;
 mod crypto;
 mod daemon;
 mod dag;
+mod dag_adaptive;
 mod fuzz_hooks;
 #[cfg(feature = "http-cas")]
 mod http_cas;
@@ -49,6 +50,9 @@ pub use dag::{
     DagExecutionReport, DagExecutor, DagNode, DagNodeOutput, DagNodeReceipt, DagSpec,
     TaskReceiptCache, canonical_policy_digest, compute_dag_action_key,
 };
+pub use dag_adaptive::{
+    AdaptiveDagAction, AdaptiveDagReport, AdaptiveWaveSnapshot, DagBranchDecision,
+};
 pub use fuzz_hooks::{
     fuzz_decode_encrypted_envelope, fuzz_decode_mdns_packet, fuzz_decode_wire_frame,
     fuzz_parse_pairing_uri,
@@ -73,12 +77,12 @@ pub use policy::{
     encode_power_thermal_labels,
 };
 pub use protocol::{
-    ChunkProgress, ChunkResult, ChunkSpec, JobLimits, MAX_FRAME_BYTES, WorkerCapabilities,
-    deterministic_chunk_seed,
+    ChunkProgress, ChunkResult, ChunkSpec, JobLimits, MAX_FRAME_BYTES, PeerHardwareSummary,
+    WorkerCapabilities, deterministic_chunk_seed,
 };
 pub use pull::{
     ClusterRoutingOptions, CostTierPolicy, PoliteWorkstationConfig, PullCoordinator, PullWorker,
-    StragglerPolicy,
+    StragglerPolicy, WorkloadAffinity,
 };
 pub use sandbox::{
     ENV_SANDBOX_ROLE, ENV_SHM_BULK_BYTES, ENV_SHM_BULK_NAME, ENV_SHM_RING_NAME, SandboxBackend,
@@ -86,8 +90,8 @@ pub use sandbox::{
     WorkerSandboxRole, confine_current_process, current_sandbox_backend, spawn_sandboxed,
 };
 pub use simtest::{
-    DEFAULT_SIM_BASE_EPOCH_S, SimClock, SimCluster, SimDagRunReport, SimFaultEvent, SimFaultKind,
-    SimFaultProfile, SimRng, SimWorkerSpec,
+    DEFAULT_SIM_BASE_EPOCH_S, SimAdaptiveDagRunReport, SimClock, SimCluster, SimDagRunReport,
+    SimFaultEvent, SimFaultKind, SimFaultProfile, SimRng, SimWorkerSpec,
 };
 pub use tls::{
     ATTESTED_CLAIMS_OID, CertRevocationList, NodeTlsIdentity, build_coordinator_server_config,

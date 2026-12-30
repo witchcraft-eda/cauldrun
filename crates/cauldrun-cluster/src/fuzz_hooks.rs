@@ -10,14 +10,20 @@ use crate::dag::DagNodeReceipt;
 use crate::mdns::{MdnsAnnouncement, decode_mdns_response, is_mdns_service_query};
 use crate::pairing::validate_six_digit_pin;
 use crate::policy::AttestedClaims;
-use crate::protocol::{FrameReader, decode_message};
+use crate::protocol::{ChunkProgress, FrameReader, PeerHardwareSummary, decode_message};
 use crate::tls::NodeTlsIdentity;
 
-/// Feed arbitrary untrusted bytes into the binary wire-frame decoder and streaming `FrameReader`.
+/// Feed arbitrary untrusted bytes into the binary wire-frame decoder, streaming `FrameReader`,
+/// standalone [`ChunkProgress`] framing decoder, and [`PeerHardwareSummary`] label parser.
 ///
 /// Must NEVER panic on any input slice.
 pub fn fuzz_decode_wire_frame(input: &[u8]) {
     let _ = decode_message(input);
+    let _ = ChunkProgress::from_wire_bytes(input);
+
+    if let Ok(s) = std::str::from_utf8(input) {
+        let _ = PeerHardwareSummary::decode_label(s);
+    }
 
     let mut reader = FrameReader::new();
     let mut cursor = input;

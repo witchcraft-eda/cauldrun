@@ -10,6 +10,7 @@ use crate::{
     WorkerCapabilities,
 };
 use cauldrun_core::{DeterministicFold, JobPriority};
+use cauldrun_scheduler::ExecutionContext;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::{ErrorKind, Write};
 use std::net::{SocketAddr, TcpStream};
@@ -31,6 +32,7 @@ pub struct ClusterCancelToken {
 #[derive(Debug)]
 struct CancelState {
     cancelled: AtomicBool,
+    linked_ctx: Option<ExecutionContext>,
     lock: Mutex<()>,
     cv: Condvar,
 }
@@ -47,6 +49,21 @@ impl ClusterCancelToken {
         Self {
             inner: Some(Arc::new(CancelState {
                 cancelled: AtomicBool::new(false),
+                linked_ctx: None,
+                lock: Mutex::new(()),
+                cv: Condvar::new(),
+            })),
+        }
+    }
+
+    /// Create a [`ClusterCancelToken`] linked to a scheduler [`ExecutionContext`] so both local
+    /// cooperative cancellation and deadline expiration automatically propagate out-of-band to
+    /// remote cluster workers (`< 50 ms`).
+    pub fn from_execution_context(ctx: &ExecutionContext) -> Self {
+        Self {
+            inner: Some(Arc::new(CancelState {
+                cancelled: AtomicBool::new(ctx.is_cancelled()),
+                linked_ctx: Some(ctx.clone()),
                 lock: Mutex::new(()),
                 cv: Condvar::new(),
             })),
@@ -62,12 +79,26 @@ impl ClusterCancelToken {
         }
     }
 
-    /// Return `true` if cancellation has been triggered.
+    /// Return `true` if explicit cancellation has been triggered or any linked
+    /// [`ExecutionContext`] has been cancelled or expired.
     #[inline]
     pub fn is_cancelled(&self) -> bool {
-        self.inner
-            .as_ref()
-            .is_some_and(|s| s.cancelled.load(Ordering::Acquire))
+        self.inner.as_ref().is_some_and(|state| {
+            if state.cancelled.load(Ordering::Acquire) {
+                return true;
+            }
+
+            if state
+                .linked_ctx
+                .as_ref()
+                .is_some_and(ExecutionContext::is_cancelled)
+            {
+                state.cancelled.store(true, Ordering::Release);
+                return true;
+            }
+
+            false
+        })
     }
 
     #[inline]
@@ -88,10 +119,25 @@ impl ClusterCancelToken {
         };
 
         let mut guard = state.lock.lock().unwrap_or_else(|e| e.into_inner());
-        while !state.cancelled.load(Ordering::Acquire) && !stop.load(Ordering::Acquire) {
+        while !self.is_cancelled() && !stop.load(Ordering::Acquire) {
+            let wait_dur = state
+                .linked_ctx
+                .as_ref()
+                .and_then(ExecutionContext::remaining_time)
+                .map_or(Duration::from_millis(5), |rem| {
+                    rem.min(Duration::from_millis(5))
+                });
+
+            if wait_dur.is_zero() {
+                if self.is_cancelled() {
+                    break;
+                }
+                continue;
+            }
+
             let (next, _) = state
                 .cv
-                .wait_timeout(guard, Duration::from_millis(5))
+                .wait_timeout(guard, wait_dur)
                 .unwrap_or_else(|e| e.into_inner());
             guard = next;
         }
@@ -561,7 +607,7 @@ impl ClusterClient {
                         let timeout_ms =
                             job.limits.chunk_timeout.as_millis().min(u64::MAX as u128) as u64;
 
-                        let exec_res = (|| -> Result<(Vec<u8>, u64), ClusterError> {
+                        let exec_res = (|| -> Result<(Vec<u8>, u64, u64), ClusterError> {
                             let uploaded =
                                 worker.ensure_blobs_synced(&spec.blob_digests, &job.blobs)?;
 
@@ -591,6 +637,7 @@ impl ClusterClient {
                             let deadline = Instant::now() + job.limits.chunk_timeout;
                             let mut r = worker.reader.lock().unwrap_or_else(|e| e.into_inner());
                             let _ = r.set_read_timeout(Some(Duration::from_millis(25)));
+                            let mut next_completion_seq = 0u64;
 
                             loop {
                                 if cancel.is_cancelled() {
@@ -606,12 +653,38 @@ impl ClusterClient {
                                 }
 
                                 match read_frame(&mut *r) {
+                                    Ok(WireMessage::ChunkProgress {
+                                        job_id: r_job,
+                                        chunk_id: r_chunk,
+                                        fraction_bits,
+                                        sequence,
+                                        is_final,
+                                        payload,
+                                    }) if r_job == job_id && r_chunk == spec.chunk_id => {
+                                        next_completion_seq =
+                                            next_completion_seq.max(sequence.saturating_add(1));
+                                        let completed_now = {
+                                            let st =
+                                                shared.0.lock().unwrap_or_else(|e| e.into_inner());
+                                            st.completed
+                                        };
+                                        progress_ref(ChunkProgress::stream_frame(
+                                            job_id,
+                                            spec.chunk_id,
+                                            completed_now,
+                                            total_chunks,
+                                            f32::from_bits(fraction_bits),
+                                            sequence,
+                                            payload,
+                                            is_final,
+                                        ));
+                                    }
                                     Ok(WireMessage::ChunkCompleted {
                                         job_id: r_job,
                                         chunk_id: r_chunk,
                                         payload,
                                     }) if r_job == job_id && r_chunk == spec.chunk_id => {
-                                        return Ok((payload, uploaded));
+                                        return Ok((payload, uploaded, next_completion_seq));
                                     }
                                     Ok(WireMessage::ChunkFailed {
                                         cancelled,
@@ -642,7 +715,7 @@ impl ClusterClient {
                         })();
 
                         match exec_res {
-                            Ok((payload, uploaded)) => {
+                            Ok((payload, uploaded, completion_seq)) => {
                                 let completed_now = {
                                     let mut st = shared.0.lock().unwrap_or_else(|e| e.into_inner());
                                     st.in_flight = st.in_flight.saturating_sub(1);
@@ -657,12 +730,13 @@ impl ClusterClient {
                                     c
                                 };
 
-                                progress_ref(ChunkProgress {
+                                progress_ref(ChunkProgress::completed(
                                     job_id,
-                                    chunk_id: spec.chunk_id,
-                                    completed_chunks: completed_now,
+                                    spec.chunk_id,
+                                    completed_now,
                                     total_chunks,
-                                });
+                                    completion_seq,
+                                ));
                             }
                             Err(ClusterError::Cancelled) => {
                                 let mut st = shared.0.lock().unwrap_or_else(|e| e.into_inner());

@@ -162,7 +162,8 @@ impl RegisteredPullPeer {
                 WireMessage::ChunkCompleted { .. }
                 | WireMessage::ChunkFailed { .. }
                 | WireMessage::ChunkCheckpoint { .. }
-                | WireMessage::ChunkPaused { .. } => continue,
+                | WireMessage::ChunkPaused { .. }
+                | WireMessage::ChunkProgress { .. } => continue,
                 other => {
                     return Err(ClusterError::Protocol {
                         message: format!(
@@ -233,7 +234,8 @@ impl RegisteredPullPeer {
                         }
                         WireMessage::ChunkCompleted { .. }
                         | WireMessage::ChunkCheckpoint { .. }
-                        | WireMessage::ChunkPaused { .. } => continue,
+                        | WireMessage::ChunkPaused { .. }
+                        | WireMessage::ChunkProgress { .. } => continue,
                         WireMessage::ChunkFailed { job_id, .. } if job_id != 0 => continue,
                         other => {
                             return Err(ClusterError::Protocol {
