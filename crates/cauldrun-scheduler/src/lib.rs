@@ -47,7 +47,7 @@ pub use cauldrun_core::{
     CoprocessorThresholds, DeterministicBackend, DeterministicFold, Executor, Fission,
     HARDWARE_WISDOM_SCHEMA_VERSION, HardwareWisdom, HostFingerprint, KernelPreference, LANE_ALIGN,
     MatrixUnitGovernor, MatrixUnitLease, MemBuffer, MemStack, MemoryBudget, MemoryBudgetExceeded,
-    MemoryReservation, ParallelBackend, ScratchMode, StackReq, WisdomStr,
+    MemoryReservation, ParallelBackend, ScratchMode, Sha256, StackReq, WisdomStr,
     fission_scratch_req_for_lanes,
 };
 pub use checkpoint::{ActiveWorkerGuard, CheckpointHook, PauseBarrier};
@@ -117,8 +117,9 @@ pub use trace::{
 };
 pub use wisdom::{
     calibrate_hardware_wisdom, calibrate_hardware_wisdom_with_gpu, default_hardware_wisdom_path,
-    detect_host_fingerprint, load_hardware_wisdom, load_or_calibrate_hardware_wisdom,
-    load_or_calibrate_hardware_wisdom_with_gpu, save_hardware_wisdom_atomic,
+    detect_cpu_host_fingerprint, detect_host_fingerprint, load_hardware_wisdom,
+    load_or_calibrate_hardware_wisdom, load_or_calibrate_hardware_wisdom_with_gpu,
+    save_hardware_wisdom_atomic,
 };
 
 #[cfg(doctest)]

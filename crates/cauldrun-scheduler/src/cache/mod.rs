@@ -638,6 +638,13 @@ pub struct MmapDiskCache {
 }
 
 impl MmapDiskCache {
+    /// Compute a canonical 32-byte `SHA-256` key digest from arbitrary raw key bytes for passing
+    /// to [`Self::get`], [`Self::put`], [`Self::remove`], or [`Self::entry_path`].
+    #[inline]
+    pub fn digest_key(key_bytes: &[u8]) -> [u8; 32] {
+        Sha256::digest(key_bytes)
+    }
+
     /// Open or initialize an [`MmapDiskCache`] at `config.root_dir`.
     ///
     /// # Errors

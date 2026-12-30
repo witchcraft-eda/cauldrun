@@ -36,6 +36,15 @@ impl MetalQueueKind {
         }
     }
 
+    /// Map this Metal hardware command queue back to its corresponding scheduler [`JobPriority`].
+    #[inline]
+    pub const fn to_priority(self) -> JobPriority {
+        match self {
+            Self::Interactive => JobPriority::Interactive,
+            Self::Batch => JobPriority::Batch,
+        }
+    }
+
     /// Stable lowercase queue label for diagnostics and telemetry.
     #[inline]
     pub const fn as_str(self) -> &'static str {
@@ -927,6 +936,21 @@ impl<'a> MetalComputeGraph<'a> {
         {
             Err(MetalError::Unavailable)
         }
+    }
+
+    /// Launch a single timed replay of this graph on the dedicated queue corresponding to
+    /// `priority`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MetalError::Unavailable`] on non-Apple targets or [`MetalError::ExecutionFailed`]
+    /// if GPU submission or execution fails.
+    #[inline]
+    pub fn launch_with_priority_timed(
+        &self,
+        priority: JobPriority,
+    ) -> Result<MetalDispatchReceipt, MetalError> {
+        self.execute_repeat_with_priority(1, priority)
     }
 
     /// Encode `iterations` consecutive replays of this graph separated by GPU compute memory

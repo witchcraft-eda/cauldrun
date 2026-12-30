@@ -114,18 +114,19 @@ pub use cauldrun_scheduler::{
     compute_cache_key, confine_current_process, current_ambient_cancel, current_ambient_priority,
     current_execution_context, current_lane_cap, current_nested_lane_budget,
     current_sandbox_backend, current_thread_allowed_cpus, default_hardware_wisdom_path,
-    default_host_profile_cache_path, default_os_gpu_yield_probe, detect_gpu_busy_percent,
-    detect_host_fingerprint, detect_host_gpu_yield_state, detect_linux_rapl_power_limit_uw,
-    detect_power_source, detect_thermal_state, first_touch_chunk_bytes, global_lane_cap,
-    is_ambient_cancelled, is_in_parallel_scope, latest_slot, load_hardware_wisdom,
-    load_or_calibrate_hardware_wisdom, load_or_calibrate_hardware_wisdom_with_gpu, os_page_size,
-    parse_linux_gpu_busy_percent, parse_linux_meminfo_available_bytes, parse_linux_power_supply,
-    parse_linux_rapl_uw, parse_linux_thermal_millic, parse_windows_gpu_engine_busy_pct,
-    pin_current_thread_to_cpus, recommended_performance_lanes, register_desktop_gpu_yield_probe,
-    sample_host_idle_telemetry, save_hardware_wisdom_atomic, set_current_thread_qos,
-    set_global_lane_cap, shared_clock_now_ns, spawn_sandboxed, system_idle_duration,
-    system_memory_budget, try_with_current_execution_context, try_yield_one_pending_task,
-    with_ambient_context, with_execution_context, with_lane_cap, with_serial_scope,
+    default_host_profile_cache_path, default_os_gpu_yield_probe, detect_cpu_host_fingerprint,
+    detect_gpu_busy_percent, detect_host_fingerprint, detect_host_gpu_yield_state,
+    detect_linux_rapl_power_limit_uw, detect_power_source, detect_thermal_state,
+    first_touch_chunk_bytes, global_lane_cap, is_ambient_cancelled, is_in_parallel_scope,
+    latest_slot, load_hardware_wisdom, load_or_calibrate_hardware_wisdom,
+    load_or_calibrate_hardware_wisdom_with_gpu, os_page_size, parse_linux_gpu_busy_percent,
+    parse_linux_meminfo_available_bytes, parse_linux_power_supply, parse_linux_rapl_uw,
+    parse_linux_thermal_millic, parse_windows_gpu_engine_busy_pct, pin_current_thread_to_cpus,
+    recommended_performance_lanes, register_desktop_gpu_yield_probe, sample_host_idle_telemetry,
+    save_hardware_wisdom_atomic, set_current_thread_qos, set_global_lane_cap, shared_clock_now_ns,
+    spawn_sandboxed, system_idle_duration, system_memory_budget,
+    try_with_current_execution_context, try_yield_one_pending_task, with_ambient_context,
+    with_execution_context, with_lane_cap, with_serial_scope,
 };
 
 /// Calibrate (or load from `~/.cache/cauldrun/host_profile.json`) the host's empirical
@@ -284,7 +285,7 @@ pub use cauldrun_hip::{
     HipGraphExec, HipKernelArgs, HipMultiGpuBalancer, HipPeerLink, HipPinnedPool,
     HipPinnedPoolLease, HipPinnedPoolStats, HipPipeline, HipPipelineTelemetry, HipPod,
     HipTripleBufferedPipeline, PinnedBufferLease, PinnedHostBuffer, align_hip_bytes,
-    checked_align_hip_bytes, estimate_hip_throughput_weight,
+    checked_align_hip_bytes, estimate_hip_throughput_weight, receipt_from_hip_ms,
 };
 
 #[cfg(feature = "cluster")]

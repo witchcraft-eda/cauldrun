@@ -23,7 +23,8 @@ pub use buffer::{
     MetalBufferBinding, MetalBufferOptions, MetalBytesBinding, MetalHazardTrackingMode, MetalPod,
     MetalPurgeableState, MetalStorageMode, SharedMetalBuffer,
 };
-pub use cauldrun_core::accelerator::metal_disabled_by_env;
+pub use cauldrun_core::accelerator::{JobPriority, metal_disabled_by_env};
+pub use cauldrun_core::compute::ComputeDispatchReceipt;
 pub use context::{MetalContext, MetalPipeline};
 pub use dispatch::{
     MetalComputeGraph, MetalDispatchIndirectArgs, MetalDispatchReceipt, MetalDispatchSpec,

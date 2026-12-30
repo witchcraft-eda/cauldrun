@@ -26,8 +26,10 @@ pub use arena::{
 };
 pub use buffer::{HipBuffer, HipKernelArgs, HipPod, PinnedHostBuffer};
 pub use cauldrun_core::accelerator::hip_disabled_by_env;
+pub use cauldrun_core::compute::ComputeDispatchReceipt;
 pub use compute_impl::{
     HipComputeGraph, HipMultiGpuBalancer, HipPeerLink, estimate_hip_throughput_weight,
+    receipt_from_hip_ms,
 };
 pub use context::HipContext;
 pub use device::{HipArchFamily, HipDeviceInfo, HipFp64Preference};

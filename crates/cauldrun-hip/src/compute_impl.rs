@@ -23,8 +23,10 @@ pub(crate) fn gpu_ms_to_hardware_ns(gpu_ms: f32) -> Option<u64> {
     }
 }
 
+/// Construct a [`ComputeDispatchReceipt`] from a hardware `hipEventElapsedTime` duration in
+/// milliseconds and measured host wall-clock latency in microseconds.
 #[inline]
-pub(crate) fn receipt_from_hip_ms(gpu_ms: f32, wall_elapsed_us: u64) -> ComputeDispatchReceipt {
+pub fn receipt_from_hip_ms(gpu_ms: f32, wall_elapsed_us: u64) -> ComputeDispatchReceipt {
     let gpu_end_s = if gpu_ms.is_finite() && gpu_ms >= 0.0 {
         f64::from(gpu_ms) * 1e-3
     } else {

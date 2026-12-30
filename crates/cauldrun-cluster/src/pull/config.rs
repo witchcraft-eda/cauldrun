@@ -92,6 +92,15 @@ pub struct StragglerPolicy {
 
 impl Default for StragglerPolicy {
     fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl StragglerPolicy {
+    /// Construct the default [`StragglerPolicy`] in `const` contexts (latency speculation disabled,
+    /// pause-preemption migration enabled).
+    #[inline]
+    pub const fn new() -> Self {
         Self {
             enabled: false,
             slowdown_factor_x100: 200,
@@ -100,9 +109,7 @@ impl Default for StragglerPolicy {
             speculate_on_pause: true,
         }
     }
-}
 
-impl StragglerPolicy {
     /// Standard adaptive speculation preset (`2.0×` median latency threshold + immediate pause
     /// migration with checkpoint forwarding).
     pub const fn adaptive() -> Self {
@@ -292,6 +299,19 @@ pub struct ClusterRoutingOptions {
 }
 
 impl ClusterRoutingOptions {
+    /// Construct the default [`ClusterRoutingOptions`] in `const` contexts.
+    #[inline]
+    pub const fn new() -> Self {
+        Self {
+            cost_tier_policy: CostTierPolicy::PreferLowestCost,
+            max_cost_tier: None,
+            require_gpu: false,
+            min_vram_bytes: 0,
+            straggler_policy: StragglerPolicy::new(),
+            workload_affinity: WorkloadAffinity::Balanced,
+        }
+    }
+
     /// Override [`Self::workload_affinity`] for heterogeneous peer routing.
     #[must_use]
     pub const fn with_affinity(mut self, affinity: WorkloadAffinity) -> Self {

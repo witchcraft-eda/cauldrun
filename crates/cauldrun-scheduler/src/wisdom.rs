@@ -52,6 +52,14 @@ pub fn default_hardware_wisdom_path() -> Option<PathBuf> {
     None
 }
 
+/// Detect the current host's CPU-only [`HostFingerprint`] (with empty GPU name and
+/// `gpu_is_uma = false`), suitable for CPU-only cache namespaces such as
+/// [`crate::CACHE_NS_SYMBOLIC_LU`] and [`crate::CACHE_NS_PV_DAG`].
+#[inline]
+pub fn detect_cpu_host_fingerprint() -> HostFingerprint {
+    detect_host_fingerprint("", false)
+}
+
 /// Detect the current host's immutable [`HostFingerprint`], combining live OS CPU/cache/ISA
 /// probing with the caller-supplied primary GPU identifier and UMA flag.
 pub fn detect_host_fingerprint(gpu_name: &str, gpu_is_uma: bool) -> HostFingerprint {
