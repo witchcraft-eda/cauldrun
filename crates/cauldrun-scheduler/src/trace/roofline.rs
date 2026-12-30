@@ -279,6 +279,38 @@ impl RooflineSample {
         }
     }
 
+    /// Construct a [`HardwareUnit::Gpu`] [`RooflineSample`] from a backend-neutral
+    /// [`cauldrun_core::ComputeDispatchReceipt`].
+    ///
+    /// Prefers hardware GPU counter timestamps (`receipt.gpu_hardware_ns`, then
+    /// `receipt.hardware_gpu_elapsed_ns()`) and falls back to
+    /// `receipt.effective_elapsed_us().saturating_mul(1_000)` when hardware counters are absent.
+    #[inline]
+    pub fn from_gpu_receipt(
+        kernel_name: &'static str,
+        flops: u64,
+        bytes: u64,
+        receipt: &cauldrun_core::ComputeDispatchReceipt,
+        arbiter_stall_ns: u64,
+    ) -> Self {
+        let elapsed_ns = receipt
+            .gpu_hardware_ns
+            .filter(|&ns| ns > 0)
+            .or_else(|| receipt.hardware_gpu_elapsed_ns())
+            .unwrap_or_else(|| receipt.effective_elapsed_us().saturating_mul(1_000));
+
+        Self {
+            kernel_name,
+            flops,
+            bytes_moved: bytes,
+            elapsed_ns,
+            hardware_unit: HardwareUnit::Gpu,
+            arbiter_stall_ns,
+            sme2_wait_ns: 0,
+            timestamp_ns: 0,
+        }
+    }
+
     /// Attach `arbiter_stall_ns` and `sme2_wait_ns` contention timings to this sample.
     #[must_use]
     #[inline]
@@ -498,6 +530,29 @@ impl RooflineRecorder {
         let idx = (guard.write_count as usize) & guard.mask;
         guard.slots[idx] = sample;
         guard.write_count = guard.write_count.wrapping_add(1);
+    }
+
+    /// Record a [`HardwareUnit::Gpu`] kernel execution directly from a
+    /// [`cauldrun_core::ComputeDispatchReceipt`] with **zero heap allocations**.
+    ///
+    /// Prefers `receipt.gpu_hardware_ns` when present and falls back to
+    /// `receipt.effective_elapsed_us() * 1_000`.
+    #[inline]
+    pub fn record_gpu_receipt(
+        &self,
+        kernel_name: &'static str,
+        flops: u64,
+        bytes: u64,
+        receipt: &cauldrun_core::ComputeDispatchReceipt,
+        arbiter_stall_ns: u64,
+    ) {
+        self.record(RooflineSample::from_gpu_receipt(
+            kernel_name,
+            flops,
+            bytes,
+            receipt,
+            arbiter_stall_ns,
+        ));
     }
 
     /// Begin a zero-allocation RAII timed [`RooflineScope`] that automatically records a
@@ -1172,5 +1227,44 @@ mod tests {
         assert_eq!(snap.len(), 16);
         assert_eq!(snap[0].elapsed_ns, 1_024);
         assert_eq!(snap[15].elapsed_ns, 1_039);
+    }
+
+    #[test]
+    fn roofline_gpu_receipt_prefers_hardware_ns_and_falls_back_to_effective_us() {
+        let cfg = RooflineConfig::new(200.0, 1600.0, 200.0).with_gpu_peak_gflops(4000.0);
+        let rec = RooflineRecorder::with_capacity(cfg, 16);
+
+        let hw_receipt = cauldrun_core::ComputeDispatchReceipt {
+            gpu_start_s: 10.0,
+            gpu_end_s: 10.001,
+            gpu_hardware_ns: Some(250_000),
+            wall_elapsed_us: 2_000,
+        };
+        let fallback_receipt = cauldrun_core::ComputeDispatchReceipt {
+            gpu_start_s: 0.0,
+            gpu_end_s: 0.0,
+            gpu_hardware_ns: None,
+            wall_elapsed_us: 500,
+        };
+
+        rec.record_gpu_receipt("metal_gemm", 500_000_000, 10_000_000, &hw_receipt, 1_000);
+        rec.record_gpu_receipt("metal_spmv", 10_000_000, 80_000_000, &fallback_receipt, 0);
+
+        let snap = rec.snapshot();
+        assert_eq!(snap.len(), 2);
+
+        assert_eq!(snap[0].hardware_unit, HardwareUnit::Gpu);
+        assert_eq!(snap[0].elapsed_ns, 250_000);
+        assert_eq!(snap[0].arbiter_stall_ns, 1_000);
+        assert_eq!(snap[0].sme2_wait_ns, 0);
+
+        assert_eq!(snap[1].hardware_unit, HardwareUnit::Gpu);
+        assert_eq!(snap[1].elapsed_ns, 500_000);
+        assert_eq!(snap[1].arbiter_stall_ns, 0);
+
+        let report = rec.report();
+        assert_eq!(report.sample_count, 2);
+        assert!((report.samples[0].achieved_gflops - 2000.0).abs() < 1e-6);
+        assert!((report.samples[1].achieved_gbps - 160.0).abs() < 1e-6);
     }
 }

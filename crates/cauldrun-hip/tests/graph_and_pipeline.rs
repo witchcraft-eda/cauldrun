@@ -3,10 +3,11 @@
 //! zero-stall slab reuse.
 #![deny(unsafe_op_in_unsafe_fn)]
 
+use cauldrun_core::compute::ComputeGraph;
 use cauldrun_hip::{
-    DS_FLOAT2_HIP_HEADER, Dim3, HIP_PINNED_PAGE_ALIGN, HipArena, HipCompileOptions, HipContext,
-    HipError, HipKernelArgs, HipPinnedPool, HipTripleBufferedPipeline, PinnedHostBuffer, ds_to_f64,
-    f64_to_ds, hip_disabled_by_env,
+    DS_FLOAT2_HIP_HEADER, Dim3, HIP_PINNED_PAGE_ALIGN, HipArena, HipCompileOptions,
+    HipComputeGraph, HipContext, HipError, HipKernelArgs, HipPinnedPool, HipTripleBufferedPipeline,
+    PinnedHostBuffer, ds_to_f64, f64_to_ds, hip_disabled_by_env,
 };
 use std::panic::{AssertUnwindSafe, catch_unwind};
 
@@ -974,4 +975,125 @@ extern "C" __global__ void chunk_verify_kernel(
         )
         .expect("chunked run_batches");
     assert_eq!(tel.batches, 4);
+}
+
+#[test]
+fn hip_graph_launch_repeat_and_compute_graph_param_update_report_hardware_ns() {
+    let mut empty = HipComputeGraph::empty();
+    assert!(!empty.supports_kernel_param_update());
+    assert_eq!(empty.launch_repeat(100), Err(HipError::Unavailable));
+    assert_eq!(
+        empty.update_kernel_node_params(0, &HipKernelArgs::new()),
+        Err(HipError::Unavailable)
+    );
+
+    let Some(ctx) = HipContext::global() else {
+        assert!(hip_disabled_by_env() || HipContext::devices().is_empty());
+        return;
+    };
+
+    if !ctx.supports_graphs() {
+        return;
+    }
+
+    let src = r#"
+extern "C" __global__ void cr32_repeat_inc(
+    unsigned int* __restrict__ data,
+    unsigned int n,
+    unsigned int step)
+{
+    unsigned int gid = blockIdx.x * blockDim.x + threadIdx.x;
+    if (gid < n) {
+        data[gid] += step;
+    }
+}
+"#;
+    let pipe = ctx
+        .get_or_compile_pipeline("cr32_hip_repeat_inc", src, "cr32_repeat_inc")
+        .expect("compile cr32_repeat_inc");
+
+    let n = 1024usize;
+    let n_u32 = n as u32;
+    let step1 = 1u32;
+    let step2 = 3u32;
+    let grid = Dim3::grid_1d_for(n_u32, 256);
+    let block = Dim3::new_1d(256);
+
+    let mut d_a = ctx.upload_device(&vec![0u32; n]).expect("upload d_a");
+    let mut d_b = ctx.upload_device(&vec![0u32; n]).expect("upload d_b");
+
+    let mut args_a = HipKernelArgs::with_capacity(3);
+    args_a.push_buffer(&d_a).push_pod(&n_u32).push_pod(&step1);
+
+    let mut args_b = HipKernelArgs::with_capacity(3);
+    args_b.push_buffer(&d_b).push_pod(&n_u32).push_pod(&step2);
+
+    // 1. Direct `HipGraphExec::launch_repeat(100)` with hardware HipEvent timing.
+    let graph = ctx
+        .capture_graph(|cap| {
+            // SAFETY: `d_a` and `pipe` stay alive across capture and replays below.
+            unsafe { cap.launch(&pipe, grid, block, 0, &args_a) }
+        })
+        .expect("capture repeat graph");
+
+    let exec = graph.instantiate().expect("instantiate repeat graph");
+    let flight = ctx.create_flight().expect("create flight");
+    exec.upload(&flight).expect("upload repeat graph");
+    flight.synchronize().expect("sync upload");
+
+    // SAFETY: `d_a` and `pipe` stay alive through `launch_repeat`.
+    let zero_ms = unsafe { exec.launch_repeat(&flight, 0) }.expect("launch_repeat(0)");
+    assert_eq!(zero_ms, 0.0);
+
+    // SAFETY: `d_a` and `pipe` stay alive through `launch_repeat`.
+    let elapsed_ms = unsafe { exec.launch_repeat(&flight, 100) }.expect("launch_repeat(100)");
+    assert!(
+        elapsed_ms > 0.0 && elapsed_ms < 500.0,
+        "unexpected HipGraphExec::launch_repeat elapsed_ms={elapsed_ms}"
+    );
+
+    let mut out_a = vec![0u32; n];
+    d_a.copy_to_host(&mut out_a).expect("download d_a");
+    assert!(out_a.iter().all(|&v| v == 100));
+
+    // 2. `HipComputeGraph::launch_repeat` + `update_kernel_node_params` + hardware `gpu_hardware_ns`.
+    d_a.copy_from_host(&vec![0u32; n]).expect("reset d_a");
+
+    // SAFETY: `d_a`, `d_b`, and `pipe` outlive `compute_graph`.
+    let mut compute_graph =
+        unsafe { HipComputeGraph::from_graph(ctx, &graph) }.expect("build live HipComputeGraph");
+
+    let single_receipt = compute_graph.launch().expect("single ComputeGraph::launch");
+    assert!(single_receipt.hardware_gpu_elapsed_ns().is_some());
+
+    let repeat_receipt = compute_graph
+        .launch_repeat(99)
+        .expect("HipComputeGraph::launch_repeat(99)");
+    assert!(
+        repeat_receipt.gpu_hardware_ns.is_some_and(|ns| ns > 0),
+        "HipComputeGraph::launch_repeat must populate hardware gpu_hardware_ns"
+    );
+
+    d_a.copy_to_host(&mut out_a)
+        .expect("download d_a after 100");
+    assert!(out_a.iter().all(|&v| v == 100));
+
+    if compute_graph.supports_kernel_param_update() {
+        compute_graph
+            .update_kernel_node_params(0, &args_b)
+            .expect("update_kernel_node_params on HipComputeGraph");
+
+        let mutated_receipt = compute_graph
+            .launch_repeat(50)
+            .expect("HipComputeGraph::launch_repeat(50) after param update");
+        assert!(mutated_receipt.gpu_hardware_ns.is_some_and(|ns| ns > 0));
+
+        let mut out_b = vec![0u32; n];
+        d_b.copy_to_host(&mut out_b).expect("download d_b");
+        assert!(out_b.iter().all(|&v| v == 150));
+    }
+
+    #[allow(clippy::drop_non_drop)]
+    drop(compute_graph);
+    let _ = (&mut d_a, &mut d_b);
 }

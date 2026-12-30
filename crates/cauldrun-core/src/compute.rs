@@ -213,6 +213,10 @@ pub struct ComputeDispatchReceipt {
     pub gpu_start_s: f64,
     /// Hardware GPU end timestamp in seconds (or relative elapsed seconds when `gpu_start_s == 0.0`).
     pub gpu_end_s: f64,
+    /// Hardware GPU execution duration in nanoseconds reported by backend hardware counters
+    /// (Metal `MTLCounterSampleBuffer` / `GPUStartTime`–`GPUEndTime`, HIP `hipEventElapsedTime`),
+    /// or `None` when hardware GPU timestamps were unavailable.
+    pub gpu_hardware_ns: Option<u64>,
     /// Host wall-clock duration from submission to completion in microseconds.
     pub wall_elapsed_us: u64,
 }
@@ -232,13 +236,36 @@ impl ComputeDispatchReceipt {
         }
     }
 
+    /// Hardware GPU execution duration in nanoseconds, preferring explicit counter-buffer or
+    /// event hardware timestamps (`gpu_hardware_ns`) and falling back to [`Self::gpu_elapsed_s`].
+    #[inline]
+    pub fn hardware_gpu_elapsed_ns(&self) -> Option<u64> {
+        if let Some(ns) = self.gpu_hardware_ns
+            && ns > 0
+        {
+            return Some(ns);
+        }
+
+        self.gpu_elapsed_s().and_then(|s| {
+            if s > 0.0 {
+                let ns = s * 1e9 + 0.5;
+                Some(ns.clamp(1.0, u64::MAX as f64) as u64)
+            } else {
+                None
+            }
+        })
+    }
+
     /// Hardware GPU execution duration in microseconds, if valid timestamps were reported.
     #[inline]
     pub fn gpu_elapsed_us(&self) -> Option<u64> {
-        self.gpu_elapsed_s().map(|s| {
+        if let Some(s) = self.gpu_elapsed_s() {
             let us = s * 1e6 + 0.5;
-            us.clamp(0.0, u64::MAX as f64) as u64
-        })
+            return Some(us.clamp(0.0, u64::MAX as f64) as u64);
+        }
+
+        self.gpu_hardware_ns
+            .map(|ns| ns.saturating_add(500) / 1_000)
     }
 
     /// Best-available execution duration in microseconds: prefers non-zero hardware GPU
@@ -1122,36 +1149,59 @@ mod tests {
         let missing = ComputeDispatchReceipt {
             gpu_start_s: 0.0,
             gpu_end_s: 0.0,
+            gpu_hardware_ns: None,
             wall_elapsed_us: 42,
         };
+
         assert_eq!(missing.gpu_elapsed_s(), None);
         assert_eq!(missing.gpu_elapsed_us(), None);
+        assert_eq!(missing.hardware_gpu_elapsed_ns(), None);
         assert_eq!(missing.effective_elapsed_us(), 42);
 
         let absolute = ComputeDispatchReceipt {
             gpu_start_s: 120.5,
             gpu_end_s: 120.500_25,
+            gpu_hardware_ns: None,
             wall_elapsed_us: 900,
         };
+
         assert!((absolute.gpu_elapsed_s().unwrap() - 250e-6).abs() < 1e-12);
         assert_eq!(absolute.gpu_elapsed_us(), Some(250));
+        assert_eq!(absolute.hardware_gpu_elapsed_ns(), Some(250_000));
         assert_eq!(absolute.effective_elapsed_us(), 250);
 
         let relative = ComputeDispatchReceipt {
             gpu_start_s: 0.0,
             gpu_end_s: 0.000_18,
+            gpu_hardware_ns: None,
             wall_elapsed_us: 500,
         };
+
         assert!((relative.gpu_elapsed_s().unwrap() - 180e-6).abs() < 1e-12);
         assert_eq!(relative.gpu_elapsed_us(), Some(180));
+        assert_eq!(relative.hardware_gpu_elapsed_ns(), Some(180_000));
         assert_eq!(relative.effective_elapsed_us(), 180);
+
+        let counter_only = ComputeDispatchReceipt {
+            gpu_start_s: 0.0,
+            gpu_end_s: 0.0,
+            gpu_hardware_ns: Some(37_500),
+            wall_elapsed_us: 500,
+        };
+
+        assert_eq!(counter_only.hardware_gpu_elapsed_ns(), Some(37_500));
+        assert_eq!(counter_only.gpu_elapsed_us(), Some(38));
+        assert_eq!(counter_only.effective_elapsed_us(), 38);
 
         let inverted = ComputeDispatchReceipt {
             gpu_start_s: 5.0,
             gpu_end_s: 4.0,
+            gpu_hardware_ns: None,
             wall_elapsed_us: 77,
         };
+
         assert_eq!(inverted.gpu_elapsed_s(), None);
+        assert_eq!(inverted.hardware_gpu_elapsed_ns(), None);
         assert_eq!(inverted.effective_elapsed_us(), 77);
     }
 

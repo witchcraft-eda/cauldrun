@@ -1,4 +1,6 @@
+use super::counters::{CounterSampleLease, RawCounterPool};
 use super::device::RawDevice;
+use super::dispatch::{encode_buffer_memory_barrier, open_compute_encoder};
 use super::objc::{
     AutoreleasePool, Class, Id, MTL_COMMAND_BUFFER_STATUS_ERROR,
     MTL_INDIRECT_COMMAND_TYPE_CONCURRENT_DISPATCH,
@@ -7,8 +9,8 @@ use super::objc::{
     nserror_description, objc_getClass, objc_msgSend, query_gpu_timestamps, responds_to_selector,
     sel, wait_command_buffer_cooperative,
 };
-use super::resources::{RawFlight, RawIndirectGraph, RawTiming};
-use crate::{MetalDispatchSpec, MetalError, MtlSize};
+use super::resources::{RawFlight, RawIndirectGraph, RawSharedBuffer, RawTiming};
+use crate::{MetalDispatchSpec, MetalError, MetalQueueKind, MtlSize};
 use std::sync::OnceLock;
 use std::time::Instant;
 
@@ -93,6 +95,7 @@ impl RawDevice {
         let mut cmd_types: usize = 0;
         let mut max_buf_bind: usize = 0;
         let mut max_tgmem_bind: usize = 0;
+        let mut pass_buffers: Vec<Vec<(usize, Id)>> = Vec::with_capacity(passes.len());
         let mut used_buffers: Vec<Id> = Vec::new();
 
         for pass in passes {
@@ -111,18 +114,23 @@ impl RawDevice {
                 MTL_INDIRECT_COMMAND_TYPE_CONCURRENT_DISPATCH_THREADS
             };
 
+            let mut per_pass = Vec::with_capacity(pass.buffers.len());
             for b in pass.buffers {
                 max_buf_bind = max_buf_bind.max(b.index + 1);
                 let raw_buf = b.buffer.raw_buffer().raw;
+                per_pass.push((b.index, raw_buf));
                 if !used_buffers.contains(&raw_buf) {
                     used_buffers.push(raw_buf);
                 }
             }
+            pass_buffers.push(per_pass);
 
             for &(idx, _) in pass.threadgroup_mem {
                 max_tgmem_bind = max_tgmem_bind.max(idx + 1);
             }
         }
+
+        let max_buf_bind_clamped = max_buf_bind.clamp(1, 31);
 
         let _pool = AutoreleasePool::push();
         let icb_s = icb_sel();
@@ -168,7 +176,7 @@ impl RawDevice {
                 fn_set_usize(
                     desc.as_raw(),
                     icb_s.set_max_kernel_buffer_bind_count,
-                    max_buf_bind.clamp(1, 31),
+                    max_buf_bind_clamped,
                 );
             }
 
@@ -259,9 +267,27 @@ impl RawDevice {
 
         // One-time GPU-side optimization of the pre-encoded ICB so subsequent replays
         // avoid per-commit driver translation stalls on Apple GPUs.
+        self.optimize_icb_range(icb.as_raw(), 0, passes.len());
+
+        Some(RawIndirectGraph {
+            icb: icb.into_raw(),
+            command_count: passes.len(),
+            max_kernel_buffer_bind_count: max_buf_bind_clamped,
+            pass_buffers,
+            used_buffers,
+        })
+    }
+
+    fn optimize_icb_range(&self, icb_raw: Id, location: usize, length: usize) {
+        if length == 0 {
+            return;
+        }
+
+        // SAFETY: Runs optional `optimizeIndirectCommandBuffer:withRange:` in a synchronous blit
+        // pass within caller's active `AutoreleasePool`.
         unsafe {
             let s = hot_sel();
-            let opt_cmd = msg_id(self.queue, s.cmd_buf_unretained);
+            let opt_cmd = msg_id(self.batch_queue, s.cmd_buf_unretained);
             if !opt_cmd.is_null() {
                 let blit = msg_id(opt_cmd, s.blit_encoder);
                 if !blit.is_null() {
@@ -270,15 +296,7 @@ impl RawDevice {
                     if has_opt {
                         let fn_opt: unsafe extern "C" fn(Id, Sel, Id, NsRange) =
                             std::mem::transmute(objc_msgSend as *const ());
-                        fn_opt(
-                            blit,
-                            s.optimize_icb,
-                            icb.as_raw(),
-                            NsRange {
-                                location: 0,
-                                length: passes.len(),
-                            },
-                        );
+                        fn_opt(blit, s.optimize_icb, icb_raw, NsRange { location, length });
                         msg_void(blit, s.end_encoding);
                         msg_void(opt_cmd, s.commit);
                         msg_void(opt_cmd, s.wait_until_completed);
@@ -288,30 +306,102 @@ impl RawDevice {
                 }
             }
         }
+    }
 
-        Some(RawIndirectGraph {
-            icb: icb.into_raw(),
-            command_count: passes.len(),
-            used_buffers,
-        })
+    /// Mutate buffer binding `(pass_index, binding_index)` inside an existing `MTLIndirectCommandBuffer`
+    /// in place without recreating the ICB, updating residency tracking (`used_buffers`) accordingly.
+    pub(crate) fn update_indirect_graph_buffer(
+        &self,
+        graph: &mut RawIndirectGraph,
+        pass_index: usize,
+        binding_index: usize,
+        buffer: &RawSharedBuffer,
+        offset: usize,
+    ) -> Result<(), MetalError> {
+        if pass_index >= graph.command_count {
+            return Err(MetalError::InvalidArgument {
+                message: format!(
+                    "MetalComputeGraph pass_index {pass_index} out of bounds (passes={})",
+                    graph.command_count
+                ),
+            });
+        }
+
+        if binding_index >= graph.max_kernel_buffer_bind_count {
+            return Err(MetalError::InvalidArgument {
+                message: format!(
+                    "MetalComputeGraph binding_index {binding_index} exceeds ICB maxKernelBufferBindCount {}",
+                    graph.max_kernel_buffer_bind_count
+                ),
+            });
+        }
+
+        let _pool = AutoreleasePool::push();
+        let icb_s = icb_sel();
+
+        // SAFETY: `pass_index < graph.command_count` and `binding_index < max_kernel_buffer_bind_count`
+        // were verified above; `graph.icb` is a live shared `MTLIndirectCommandBuffer`.
+        unsafe {
+            let fn_cmd_at: unsafe extern "C" fn(Id, Sel, usize) -> Id =
+                std::mem::transmute(objc_msgSend as *const ());
+            let fn_set_kbuf: unsafe extern "C" fn(Id, Sel, Id, usize, usize) =
+                std::mem::transmute(objc_msgSend as *const ());
+
+            let cmd = fn_cmd_at(graph.icb, icb_s.cmd_at_index, pass_index);
+            if cmd.is_null() {
+                return Err(MetalError::ExecutionFailed {
+                    message: "indirectComputeCommandAtIndex: returned null".into(),
+                });
+            }
+
+            fn_set_kbuf(
+                cmd,
+                icb_s.set_kernel_buffer,
+                buffer.raw,
+                offset,
+                binding_index,
+            );
+        }
+
+        // Update tracked buffer residency list so `useResources:count:usage:` always covers the
+        // newly bound buffer and drops buffers no longer referenced by any pass.
+        let slots = &mut graph.pass_buffers[pass_index];
+        if let Some(entry) = slots.iter_mut().find(|(idx, _)| *idx == binding_index) {
+            entry.1 = buffer.raw;
+        } else {
+            slots.push((binding_index, buffer.raw));
+        }
+
+        graph.used_buffers.clear();
+        for pass_slots in &graph.pass_buffers {
+            for &(_, raw_buf) in pass_slots {
+                if !graph.used_buffers.contains(&raw_buf) {
+                    graph.used_buffers.push(raw_buf);
+                }
+            }
+        }
+
+        // Re-optimize the mutated command slot so Apple GPU driver metadata stays consistent.
+        self.optimize_icb_range(graph.icb, pass_index, 1);
+
+        Ok(())
     }
 
     #[inline]
     unsafe fn encode_indirect_graph_into_cmd(
         cmd: Id,
         graph: &RawIndirectGraph,
+        iterations: usize,
+        counter_lease: Option<&CounterSampleLease>,
     ) -> Result<(), MetalError> {
         let s = hot_sel();
-        // SAFETY: Allocates compute encoder within caller's autorelease pool.
-        let enc = unsafe { msg_id(cmd, s.compute_encoder) };
-        if enc.is_null() {
-            return Err(MetalError::ExecutionFailed {
-                message: "failed to create MTLComputeCommandEncoder for indirect graph".into(),
-            });
-        }
+
+        // SAFETY: Caller holds an active autorelease pool and valid command buffer.
+        let enc = unsafe { open_compute_encoder(cmd, false, counter_lease)? };
 
         // SAFETY: Declares residency/hazard usage for all referenced buffers in a single
-        // batched `useResources:count:usage:` call, then replays the entire pre-encoded ICB.
+        // batched `useResources:count:usage:` call, then replays the entire pre-encoded ICB
+        // `iterations` times separated by GPU compute memory barriers inside this ONE encoder.
         unsafe {
             if !graph.used_buffers.is_empty() {
                 let fn_use_res_batch: unsafe extern "C" fn(Id, Sel, *const Id, usize, usize) =
@@ -327,45 +417,63 @@ impl RawDevice {
 
             let fn_exec_icb: unsafe extern "C" fn(Id, Sel, Id, NsRange) =
                 std::mem::transmute(objc_msgSend as *const ());
-            fn_exec_icb(
-                enc,
-                s.exec_icb,
-                graph.icb,
-                NsRange {
-                    location: 0,
-                    length: graph.command_count,
-                },
-            );
+            let range = NsRange {
+                location: 0,
+                length: graph.command_count,
+            };
+
+            for iter in 0..iterations {
+                if iter > 0 {
+                    encode_buffer_memory_barrier(enc);
+                }
+
+                fn_exec_icb(enc, s.exec_icb, graph.icb, range);
+            }
+
+            if let Some(lease) = counter_lease {
+                lease.finish_compute_encoder(enc);
+            }
+
             msg_void(enc, s.end_encoding);
         }
 
         Ok(())
     }
 
-    /// Replay a pre-encoded [`RawIndirectGraph`] in one `executeCommandsInBuffer:withRange:`
-    /// call and wait cooperatively for completion, returning hardware GPU & wall-clock timing.
+    /// Replay a pre-encoded [`RawIndirectGraph`] `iterations` consecutive times separated by GPU
+    /// memory barriers inside ONE `MTLCommandBuffer` + ONE `MTLComputeCommandEncoder` on
+    /// `queue_kind`, waiting cooperatively and returning hardware counter & wall-clock timing.
     ///
     /// # Safety
     /// Caller guarantees every resource referenced inside `graph` remains alive and unaliased
     /// on the CPU until return.
-    pub(crate) unsafe fn execute_indirect_graph(
+    pub(crate) unsafe fn execute_indirect_graph_repeat_on_queue(
         &self,
         graph: &RawIndirectGraph,
+        iterations: usize,
+        queue_kind: MetalQueueKind,
     ) -> Result<RawTiming, MetalError> {
         let _pool = AutoreleasePool::push();
         let s = hot_sel();
         let t0 = Instant::now();
 
-        // SAFETY: Allocates an autoreleased command buffer within `_pool`.
-        let cmd = unsafe { msg_id(self.queue, s.cmd_buf_unretained) };
+        // SAFETY: Allocates an autoreleased command buffer on the selected dedicated queue.
+        let cmd = unsafe { msg_id(self.queue_for(queue_kind), s.cmd_buf_unretained) };
         if cmd.is_null() {
             return Err(MetalError::ExecutionFailed {
                 message: "failed to allocate MTLCommandBuffer for indirect graph".into(),
             });
         }
 
+        let counter_lease = self
+            .counter_pool
+            .as_ref()
+            .and_then(RawCounterPool::try_acquire);
+
         // SAFETY: Caller guarantees resource lifetimes for the duration of execution.
-        unsafe { Self::encode_indirect_graph_into_cmd(cmd, graph)? };
+        unsafe {
+            Self::encode_indirect_graph_into_cmd(cmd, graph, iterations, counter_lease.as_ref())?
+        };
 
         // SAFETY: Commits command buffer and waits cooperatively for completion.
         let status = unsafe {
@@ -376,41 +484,59 @@ impl RawDevice {
 
         let wall_elapsed_us = t0.elapsed().as_micros().min(u64::MAX as u128) as u64;
         if status == MTL_COMMAND_BUFFER_STATUS_ERROR {
+            drop(counter_lease);
+            // SAFETY: `cmd` completed with error status inside active `_pool`.
             let message = unsafe { nserror_description(msg_id(cmd, s.error)) };
             return Err(MetalError::ExecutionFailed { message });
         }
 
+        // SAFETY: Command buffer finished and `_pool` is active.
+        let gpu_counter_ns = counter_lease
+            .as_ref()
+            .and_then(|lease| unsafe { lease.resolve_ns() });
+        drop(counter_lease);
+
+        // SAFETY: `cmd` completed inside active `_pool`.
         let (gpu_start_s, gpu_end_s) = unsafe { query_gpu_timestamps(cmd) };
+
         Ok(RawTiming {
             gpu_start_s,
             gpu_end_s,
+            gpu_counter_ns,
             wall_elapsed_us,
         })
     }
 
-    /// Replay a pre-encoded [`RawIndirectGraph`] asynchronously, returning a [`RawFlight`].
+    /// Replay a pre-encoded [`RawIndirectGraph`] asynchronously on `queue_kind`, returning a
+    /// [`RawFlight`].
     ///
     /// # Safety
     /// Caller guarantees every resource referenced inside `graph` remains alive and unaliased
     /// on the CPU until the returned [`RawFlight`] completes.
-    pub(crate) unsafe fn execute_indirect_graph_async(
+    pub(crate) unsafe fn execute_indirect_graph_async_on_queue(
         &self,
         graph: &RawIndirectGraph,
+        queue_kind: MetalQueueKind,
     ) -> Result<RawFlight, MetalError> {
         let _pool = AutoreleasePool::push();
         let s = hot_sel();
         let submitted_at = Instant::now();
 
         // SAFETY: Retained command buffer guarantees safety even if caller forgets `RawFlight`.
-        let cmd = unsafe { msg_id(self.queue, s.cmd_buf_retained) };
+        let cmd = unsafe { msg_id(self.queue_for(queue_kind), s.cmd_buf_retained) };
         if cmd.is_null() {
             return Err(MetalError::ExecutionFailed {
                 message: "failed to allocate MTLCommandBuffer for async indirect graph".into(),
             });
         }
 
+        let counter_lease = self
+            .counter_pool
+            .as_ref()
+            .and_then(RawCounterPool::try_acquire);
+
         // SAFETY: Caller guarantees resource lifetimes until flight completion.
-        unsafe { Self::encode_indirect_graph_into_cmd(cmd, graph)? };
+        unsafe { Self::encode_indirect_graph_into_cmd(cmd, graph, 1, counter_lease.as_ref())? };
 
         // SAFETY: Retain `+1` before committing so `cmd` outlives `_pool`.
         let retained = unsafe { msg_id(cmd, s.retain) };
@@ -419,6 +545,7 @@ impl RawDevice {
         Ok(RawFlight {
             cmd: retained,
             submitted_at,
+            counter_lease,
             waited: false,
         })
     }

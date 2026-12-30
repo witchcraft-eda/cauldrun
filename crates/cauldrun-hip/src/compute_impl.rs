@@ -13,6 +13,32 @@ use cauldrun_core::compute::{
 };
 use std::time::Instant;
 
+#[inline]
+pub(crate) fn gpu_ms_to_hardware_ns(gpu_ms: f32) -> Option<u64> {
+    if gpu_ms.is_finite() && gpu_ms > 0.0 {
+        let ns = (f64::from(gpu_ms) * 1e6).round();
+        Some(ns.clamp(1.0, u64::MAX as f64) as u64)
+    } else {
+        None
+    }
+}
+
+#[inline]
+pub(crate) fn receipt_from_hip_ms(gpu_ms: f32, wall_elapsed_us: u64) -> ComputeDispatchReceipt {
+    let gpu_end_s = if gpu_ms.is_finite() && gpu_ms >= 0.0 {
+        f64::from(gpu_ms) * 1e-3
+    } else {
+        0.0
+    };
+
+    ComputeDispatchReceipt {
+        gpu_start_s: 0.0,
+        gpu_end_s,
+        gpu_hardware_ns: gpu_ms_to_hardware_ns(gpu_ms),
+        wall_elapsed_us,
+    }
+}
+
 impl ComputeGraph for HipComputeGraph {
     #[inline]
     fn pass_count(&self) -> usize {
@@ -24,17 +50,7 @@ impl ComputeGraph for HipComputeGraph {
         let gpu_ms = self.launch_live().map_err(ComputeError::from)?;
         let wall_elapsed_us = t0.elapsed().as_micros().min(u64::MAX as u128) as u64;
 
-        let gpu_end_s = if gpu_ms.is_finite() && gpu_ms >= 0.0 {
-            f64::from(gpu_ms) * 1e-3
-        } else {
-            0.0
-        };
-
-        Ok(ComputeDispatchReceipt {
-            gpu_start_s: 0.0,
-            gpu_end_s,
-            wall_elapsed_us,
-        })
+        Ok(receipt_from_hip_ms(gpu_ms, wall_elapsed_us))
     }
 }
 
@@ -106,17 +122,13 @@ impl ComputeFlight for HipFlight {
         self.synchronize().map_err(ComputeError::from)?;
         let wall_elapsed_us = t0.elapsed().as_micros().min(u64::MAX as u128) as u64;
 
-        let gpu_end_s = self
+        let gpu_ms = self
             .elapsed_ms()
             .ok()
             .filter(|ms| ms.is_finite() && *ms >= 0.0)
-            .map_or(0.0, |ms| f64::from(ms) * 1e-3);
+            .unwrap_or(0.0);
 
-        Ok(ComputeDispatchReceipt {
-            gpu_start_s: 0.0,
-            gpu_end_s,
-            wall_elapsed_us,
-        })
+        Ok(receipt_from_hip_ms(gpu_ms, wall_elapsed_us))
     }
 }
 
@@ -197,6 +209,7 @@ impl ComputeDevice for HipContext {
         Ok(ComputeDispatchReceipt {
             gpu_start_s: 0.0,
             gpu_end_s: 0.0,
+            gpu_hardware_ns: None,
             wall_elapsed_us,
         })
     }
@@ -444,11 +457,24 @@ mod tests {
         assert_compute_pipeline::<HipPipeline>();
         assert_compute_flight::<HipFlight>();
         assert_compute_graph::<HipComputeGraph>();
-        let empty = HipComputeGraph::empty();
+        let mut empty = HipComputeGraph::empty();
         assert!(empty.is_empty());
         assert!(!empty.is_live());
+        assert!(!empty.supports_kernel_param_update());
         assert_eq!(empty.kernel_node_count(), 0);
         assert_eq!(empty.launch(), Err(ComputeError::Unavailable));
+        assert_eq!(empty.launch_repeat(10), Err(HipError::Unavailable));
+        assert_eq!(
+            empty.update_kernel_node_params(0, &crate::HipKernelArgs::new()),
+            Err(HipError::Unavailable)
+        );
+
+        let receipt = receipt_from_hip_ms(0.25, 400);
+        assert_eq!(receipt.gpu_hardware_ns, Some(250_000));
+        assert_eq!(receipt.hardware_gpu_elapsed_ns(), Some(250_000));
+        assert_eq!(receipt.gpu_elapsed_us(), Some(250));
+        assert_eq!(receipt_from_hip_ms(0.0, 100).gpu_hardware_ns, None);
+        assert_eq!(receipt_from_hip_ms(f32::NAN, 100).gpu_hardware_ns, None);
 
         assert_eq!(
             ComputeError::from(HipError::Unavailable),

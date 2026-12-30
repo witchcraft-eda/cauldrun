@@ -14,6 +14,8 @@
 #![deny(unsafe_op_in_unsafe_fn)]
 
 #[cfg(all(target_vendor = "apple", not(miri)))]
+mod counters;
+#[cfg(all(target_vendor = "apple", not(miri)))]
 mod device;
 #[cfg(all(target_vendor = "apple", not(miri)))]
 mod dispatch;
@@ -37,5 +39,5 @@ pub(super) use objc::{
 };
 #[cfg(all(target_vendor = "apple", not(miri)))]
 pub(super) use resources::{
-    RawEvent, RawFlight, RawIndirectGraph, RawPipeline, RawSharedBuffer, RawTiming,
+    RawEvent, RawFlight, RawIndirectGraph, RawPipeline, RawSharedBuffer, RawSharedEvent, RawTiming,
 };

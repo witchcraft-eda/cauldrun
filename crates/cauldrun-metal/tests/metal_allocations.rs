@@ -4,8 +4,9 @@
 //! (`launch_timed` and `launch_async`), and warm `SharedMetalArena` buffer leases.
 use cauldrun_core::MemoryBudget;
 use cauldrun_metal::{
-    METAL_PAGE_ALIGN, MetalBufferBinding, MetalComputeGraph, MetalContext, MetalDispatchSpec,
-    MetalDispatchType, MtlSize, SharedMetalArena,
+    METAL_PAGE_ALIGN, MetalBufferBinding, MetalComputeGraph, MetalContext,
+    MetalDispatchIndirectArgs, MetalDispatchSpec, MetalDispatchType, MetalIndirectDispatchSpec,
+    MetalQueueKind, MtlSize, SharedMetalArena,
 };
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::sync::Arc;
@@ -74,6 +75,20 @@ kernel void alloc_audit_bump(
     let mut buf = arena.lease::<f32>(64).expect("lease buf");
     buf.as_mut_slice::<f32>(64).fill(0.0);
     let bindings = [MetalBufferBinding::new(0, &buf)];
+
+    let indirect_args = ctx
+        .upload_shared(&[MetalDispatchIndirectArgs::new_1d(2)])
+        .expect("upload indirect args");
+    let indirect_spec = MetalIndirectDispatchSpec {
+        pipeline: &pipe,
+        buffers: &bindings,
+        bytes: &[],
+        threadgroup_mem: &[],
+        indirect_buffer: &indirect_args,
+        indirect_buffer_offset: 0,
+        threadgroup: MtlSize::new_1d(32),
+        memory_barrier: false,
+    };
 
     let pass_plain = [MetalDispatchSpec {
         pipeline: &pipe,
@@ -149,8 +164,15 @@ kernel void alloc_audit_bump(
             )
             .expect("warm event flight");
         let _ = ev_flight.wait().expect("warm event wait");
+        let _ = ctx
+            .dispatch_batch_on_queue(&pass_plain, MetalQueueKind::Interactive)
+            .expect("warm interactive queue batch");
+        let _ = ctx
+            .dispatch_indirect(&indirect_spec)
+            .expect("warm indirect dispatch");
     }
     let _ = graph.launch_timed().expect("warm graph timed");
+    let _ = graph.execute_repeat(2).expect("warm graph repeat");
     let g_flight = graph.launch_async().expect("warm graph async");
     let _ = g_flight.wait().expect("warm graph async wait");
 
@@ -188,9 +210,16 @@ kernel void alloc_audit_bump(
                 )
                 .expect("steady event flight");
             let _ = ev_flight.wait().expect("steady event wait");
+            let _ = ctx
+                .dispatch_batch_on_queue(&pass_plain, MetalQueueKind::Interactive)
+                .expect("steady interactive queue batch");
+            let _ = ctx
+                .dispatch_indirect(&indirect_spec)
+                .expect("steady indirect dispatch");
         }
 
         let _ = graph.launch_timed().expect("steady graph timed");
+        let _ = graph.execute_repeat(2).expect("steady graph repeat");
         let gf = graph.launch_async().expect("steady graph async");
         let _ = gf.wait().expect("steady graph async wait");
 
@@ -213,8 +242,8 @@ kernel void alloc_audit_bump(
         FIRST_ALIGN.load(SeqCst)
     );
 
-    // Each of the 8 rounds executes 1 + 2 + 2 + 2 + 1 + 2 + 2 = 12 kernel passes -> +96.0 per element.
-    let expected = before + 96.0;
+    // Each of the 8 rounds executes 1 + 2 + 2 + 2 + 1 + 1 + 1 + 2 + 4 + 2 = 18 kernel passes -> +144.0 per element.
+    let expected = before + 144.0;
     let vals = buf.as_slice::<f32>(64);
     assert!(vals.iter().all(|&v| (v - expected).abs() < 1e-4));
 }

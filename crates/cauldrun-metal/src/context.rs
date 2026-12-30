@@ -2,7 +2,9 @@
 //! `MTLBinaryArchive`), precompiled `.metallib` loader, and [`MetalPipeline`] handles.
 #![deny(unsafe_op_in_unsafe_fn)]
 
-use super::{MetalBufferOptions, MetalError, MetalEvent, MetalPod, SharedMetalBuffer};
+use super::{
+    MetalBufferOptions, MetalError, MetalEvent, MetalPod, MetalSharedEvent, SharedMetalBuffer,
+};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -165,6 +167,13 @@ mod imp {
             self.info.supports_bf16_wmma
         }
 
+        /// Whether the device supports hardware GPU timestamp counter sampling via
+        /// `MTLCounterSampleBuffer` (`MTLCommonCounterSetTimestamp`).
+        #[inline]
+        pub fn supports_timestamp_counter_sampling(&self) -> bool {
+            self.info.supports_timestamp_counter_sampling
+        }
+
         #[inline]
         pub(crate) fn max_threadgroup_memory_bytes(&self) -> usize {
             self.info.max_threadgroup_memory_bytes
@@ -317,6 +326,18 @@ mod imp {
         pub fn create_event(&self) -> Result<MetalEvent, MetalError> {
             let raw = self.raw.create_event()?;
             Ok(MetalEvent::from_raw(raw))
+        }
+
+        /// Create a new [`MetalSharedEvent`] (`id<MTLSharedEvent>`) supporting cross-queue
+        /// GPU↔GPU and zero-spin CPU↔GPU synchronization.
+        ///
+        /// # Errors
+        ///
+        /// Returns [`MetalError::Unavailable`] if `MTLSharedEvent` is unsupported or
+        /// [`MetalError::ExecutionFailed`] if shared event creation fails.
+        pub fn create_shared_event(&self) -> Result<MetalSharedEvent, MetalError> {
+            let raw = self.raw.create_shared_event()?;
+            Ok(MetalSharedEvent::from_raw(raw))
         }
 
         /// Copy `byte_len` bytes between any two Metal buffers (including `Shared <-> Private`)
@@ -719,6 +740,12 @@ mod imp {
             false
         }
 
+        /// Return `false` on targets without Metal.
+        #[inline]
+        pub fn supports_timestamp_counter_sampling(&self) -> bool {
+            false
+        }
+
         #[inline]
         pub(crate) fn max_threadgroup_memory_bytes(&self) -> usize {
             0
@@ -808,6 +835,15 @@ mod imp {
         ///
         /// Always returns [`MetalError::Unavailable`].
         pub fn create_event(&self) -> Result<MetalEvent, MetalError> {
+            Err(MetalError::Unavailable)
+        }
+
+        /// Shared event creation is unavailable on this target.
+        ///
+        /// # Errors
+        ///
+        /// Always returns [`MetalError::Unavailable`].
+        pub fn create_shared_event(&self) -> Result<MetalSharedEvent, MetalError> {
             Err(MetalError::Unavailable)
         }
 
