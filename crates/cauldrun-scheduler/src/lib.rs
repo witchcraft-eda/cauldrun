@@ -11,6 +11,7 @@ pub mod memory;
 mod partition;
 pub mod policy;
 pub mod pool;
+pub mod sandbox;
 pub mod scheduler;
 pub mod shm;
 pub mod sme2;
@@ -50,6 +51,10 @@ pub use memory::{
 };
 pub use policy::SchedulerPolicy;
 pub use pool::{ThreadPool, recommended_performance_lanes};
+pub use sandbox::{
+    SandboxBackend, SandboxError, SandboxProfile, SandboxedChild, SandboxedCommand,
+    confine_current_process, current_sandbox_backend, spawn_sandboxed,
+};
 pub use scheduler::{
     CachePadded, CancelPolicy, CancelScope, CancelToken, Cancelled, Dispatch, DispatchOptions,
     GenerationEpoch, JobPriority, LaneDispatch, LocalityPolicy, MapCancel, NoCancel,
