@@ -22,6 +22,8 @@ mod dispatch;
 #[cfg(all(target_vendor = "apple", not(miri)))]
 mod indirect;
 #[cfg(all(target_vendor = "apple", not(miri)))]
+mod io;
+#[cfg(all(target_vendor = "apple", not(miri)))]
 mod objc;
 #[cfg(all(target_vendor = "apple", not(miri)))]
 mod pipeline;
@@ -30,6 +32,11 @@ mod resources;
 
 #[cfg(all(target_vendor = "apple", not(miri)))]
 pub(super) use device::{DeviceInfo, RawDevice};
+#[cfg(all(target_vendor = "apple", not(miri)))]
+pub(super) use io::{
+    MTL_IO_PRIORITY_HIGH, MTL_IO_PRIORITY_LOW, MTL_IO_PRIORITY_NORMAL, RawIoFileHandle,
+    RawIoLoadRange, RawIoQueue,
+};
 #[cfg(all(target_vendor = "apple", not(miri)))]
 pub(super) use objc::{
     MTL_PURGEABLE_STATE_EMPTY, MTL_PURGEABLE_STATE_KEEP_CURRENT, MTL_PURGEABLE_STATE_NON_VOLATILE,

@@ -14,10 +14,13 @@ pub use cauldrun_core::ds;
 pub use cauldrun_core::hash;
 pub use cauldrun_core::shm as shm_layout;
 pub use cauldrun_core::trace;
+pub use cauldrun_core::wasm_workers;
 pub use cauldrun_core::wisdom;
 
 #[cfg(feature = "scheduler")]
 pub use cauldrun_scheduler as scheduler;
+#[cfg(feature = "scheduler")]
+pub use cauldrun_scheduler::ooc;
 #[cfg(feature = "scheduler")]
 pub use cauldrun_scheduler::shm;
 
@@ -36,14 +39,22 @@ pub use cauldrun_core::{
     ComputePipeline, CoprocessorThresholds, DeterministicBackend, DeterministicFold,
     DeviceScheduler, Executor, Fission, GpuDeviceSlot, GpuDispatchRequest,
     HARDWARE_WISDOM_SCHEMA_VERSION, HardwareWisdom, HeterogeneousProfile, HeterogeneousSplit,
-    HeterogeneousSplitter, HeterogeneousWorkload, HostFingerprint, JobPriority, KernelPreference,
-    LANE_ALIGN, MatrixUnitGovernor, MatrixUnitLease, MemBuffer, MemStack, MemoryArchitecture,
-    MemoryBudget, MemoryBudgetExceeded, MemoryReservation, MultiGpuBalancer, ParallelBackend,
-    SHM_ARBITER_MAGIC, SHM_ARBITER_PAGE_BYTES, SHM_ARBITER_VERSION, SHM_FRAME_HEADER_BYTES,
-    SHM_HEADER_ALIGN, SHM_HEADER_BYTES, SHM_KIND_BULK, SHM_KIND_RING, SHM_MIN_CAPACITY_BYTES,
-    SHM_RING_MAGIC, SHM_RING_VERSION, Scratch, ScratchError, ScratchMode, Sha256, ShmArbiterPage,
-    ShmArbiterSnapshot, ShmError, ShmRingHeader, StackReq, WisdomStr, c64_to_dsc,
-    checked_c64_to_dsc, checked_f64_to_ds, ds_to_f64, dsc_to_c64, f64_to_ds,
+    HeterogeneousSplitter, HeterogeneousWorkload, HostFingerprint, InlineWasmDriver, JobPriority,
+    KernelPreference, LANE_ALIGN, MatrixUnitGovernor, MatrixUnitLease, MemBuffer, MemStack,
+    MemoryArchitecture, MemoryBudget, MemoryBudgetExceeded, MemoryReservation, MultiGpuBalancer,
+    ParallelBackend, SHM_ARBITER_MAGIC, SHM_ARBITER_PAGE_BYTES, SHM_ARBITER_VERSION,
+    SHM_FRAME_HEADER_BYTES, SHM_HEADER_ALIGN, SHM_HEADER_BYTES, SHM_KIND_BULK, SHM_KIND_RING,
+    SHM_MIN_CAPACITY_BYTES, SHM_RING_MAGIC, SHM_RING_VERSION, Scratch, ScratchError, ScratchMode,
+    Sha256, ShmArbiterPage, ShmArbiterSnapshot, ShmError, ShmRingHeader, StackReq,
+    WASM_HDR_IDX_ACTIVE_WORKERS, WASM_HDR_IDX_CANCEL_FLAG, WASM_HDR_IDX_COMPLETED_TASKS,
+    WASM_HDR_IDX_EPOCH, WASM_HDR_IDX_HEAD, WASM_HDR_IDX_MAGIC, WASM_HDR_IDX_SLOT_CAPACITY,
+    WASM_HDR_IDX_TAIL, WASM_HDR_IDX_TOTAL_TASKS, WASM_HDR_IDX_VERSION, WASM_HDR_IDX_WORKER_COUNT,
+    WASM_SLOT_CLAIMED, WASM_SLOT_DONE, WASM_SLOT_EMPTY, WASM_SLOT_IDX_CLAIMED_BY,
+    WASM_SLOT_IDX_END, WASM_SLOT_IDX_EPOCH, WASM_SLOT_IDX_GRAIN, WASM_SLOT_IDX_NEXT_ITEM,
+    WASM_SLOT_IDX_START, WASM_SLOT_IDX_STATE, WASM_SLOT_READY, WASM_UNCLAIMED_WORKER,
+    WASM_WORKER_CACHELINE_BYTES, WASM_WORKER_RING_MAGIC, WASM_WORKER_RING_VERSION,
+    WasmSharedRingHeader, WasmWorkerBackend, WasmWorkerDriver, WasmWorkerRing, WasmWorkerTaskSlot,
+    WisdomStr, c64_to_dsc, checked_c64_to_dsc, checked_f64_to_ds, ds_to_f64, dsc_to_c64, f64_to_ds,
     fission_scratch_req_for_lanes,
 };
 
@@ -60,20 +71,24 @@ pub use cauldrun_core::{
 pub use cauldrun_scheduler::{
     ActiveWorkerGuard, ArbiterMode, ArbiterStatsSnapshot, CachePadded, CancelPolicy, CancelScope,
     CancelToken, CheckpointHook, DEFAULT_INTERACTIVE_LEASE_TTL_MS, DEFAULT_METAL_SLICE_BUDGET_US,
-    DEFAULT_METAL_SLICE_PACE_US, DEFAULT_WORKSTATION_ACTIVE_IDLE_THRESHOLD, DesktopGpuYieldGuard,
-    DesktopGpuYieldState, Dispatch, DispatchOptions, GenerationEpoch, GpuCalibrationMetrics,
-    HOST_PROFILE_SCHEMA_VERSION, HUGE_PAGE_THRESHOLD_BYTES, HardwareArbiter, HardwareTopology,
-    HardwareUnit, HostIdleTelemetry, HostPowerSource, HostProfile, InteractiveLease,
-    InteractiveLeaseGuard, LaneDispatch, LocalityDomain, LocalityPolicy, MAX_SHM_NAME_LEN,
-    MapCancel, NoCancel, NumaBuffer, PauseBarrier, PerfLevel, PerfTierKind, RooflineBound,
-    RooflineConfig, RooflineKernelSummary, RooflineRecorder, RooflineReport, RooflineSample,
-    RooflineSampleMetrics, RooflineScope, SchedulerPartition, SchedulerPolicy,
-    SchedulerStatsSnapshot, Scope, ShmArbiter, ShmBulkArena, ShmRegion, ShmRing, Sme2Governor,
-    Sme2Permit, Sme2StatsSnapshot, TaskContext, ThermalState, ThreadPool, ThreadQos, WorkScheduler,
-    available_system_memory_bytes, calibrate_hardware_wisdom, calibrate_hardware_wisdom_with_gpu,
-    calibrate_host_cpu, calibrate_host_fresh_with_gpu, calibrate_host_fresh_with_metrics,
-    calibrate_host_with_cache, calibrate_host_with_metrics_cache, classify_gpu_yield_state,
-    current_ambient_cancel, current_ambient_priority, current_lane_cap, current_nested_lane_budget,
+    DEFAULT_METAL_SLICE_PACE_US, DEFAULT_OOC_PAGE_SIZE, DEFAULT_OOC_PREFETCH_QUEUE_DEPTH,
+    DEFAULT_OOC_PREFETCH_WORKERS, DEFAULT_WORKSTATION_ACTIVE_IDLE_THRESHOLD, DesktopGpuYieldGuard,
+    DesktopGpuYieldState, Dispatch, DispatchOptions, FileBlockStore, GenerationEpoch,
+    GpuCalibrationMetrics, HOST_PROFILE_SCHEMA_VERSION, HUGE_PAGE_THRESHOLD_BYTES, HardwareArbiter,
+    HardwareTopology, HardwareUnit, HostIdleTelemetry, HostPowerSource, HostProfile,
+    InteractiveLease, InteractiveLeaseGuard, LaneDispatch, LocalityDomain, LocalityPolicy,
+    MAX_SHM_NAME_LEN, MapCancel, MemoryBlockStore, NoCancel, NumaBuffer, OOC_PAGE_SIZE_1M,
+    OOC_PAGE_SIZE_64K, OOC_PAGE_SIZE_256K, OocBlockStore, OocError, OocPageGuard, OocPageId,
+    OocPageMutGuard, OocPager, OocPagerConfig, OocPagerStats, PauseBarrier, PerfLevel,
+    PerfTierKind, RooflineBound, RooflineConfig, RooflineKernelSummary, RooflineRecorder,
+    RooflineReport, RooflineSample, RooflineSampleMetrics, RooflineScope, SchedulerPartition,
+    SchedulerPolicy, SchedulerStatsSnapshot, Scope, ShmArbiter, ShmBulkArena, ShmRegion, ShmRing,
+    Sme2Governor, Sme2Permit, Sme2StatsSnapshot, TaskContext, ThermalState, ThreadPool, ThreadQos,
+    WorkScheduler, available_system_memory_bytes, calibrate_hardware_wisdom,
+    calibrate_hardware_wisdom_with_gpu, calibrate_host_cpu, calibrate_host_fresh_with_gpu,
+    calibrate_host_fresh_with_metrics, calibrate_host_with_cache,
+    calibrate_host_with_metrics_cache, classify_gpu_yield_state, current_ambient_cancel,
+    current_ambient_priority, current_lane_cap, current_nested_lane_budget,
     current_thread_allowed_cpus, default_hardware_wisdom_path, default_host_profile_cache_path,
     default_os_gpu_yield_probe, detect_gpu_busy_percent, detect_host_fingerprint,
     detect_host_gpu_yield_state, detect_linux_rapl_power_limit_uw, detect_power_source,
@@ -229,8 +244,9 @@ pub use cauldrun_metal::{
     DS_FLOAT2_MSL_HEADER, METAL_PAGE_ALIGN, MetalArenaStats, MetalBufferBinding,
     MetalBufferOptions, MetalBytesBinding, MetalComputeGraph, MetalContext, MetalDispatchReceipt,
     MetalDispatchSpec, MetalDispatchType, MetalError, MetalEvent, MetalFlight,
-    MetalHazardTrackingMode, MetalPipeline, MetalPod, MetalPurgeableState, MetalStorageMode,
-    MtlSize, SharedBufferLease, SharedMetalArena, SharedMetalBuffer, align_metal_bytes,
+    MetalHazardTrackingMode, MetalIoFileHandle, MetalIoLoadRange, MetalIoPriority, MetalIoQueue,
+    MetalIoStats, MetalPipeline, MetalPod, MetalPurgeableState, MetalStorageMode, MtlSize,
+    SharedBufferLease, SharedMetalArena, SharedMetalBuffer, align_metal_bytes,
     checked_align_metal_bytes,
 };
 

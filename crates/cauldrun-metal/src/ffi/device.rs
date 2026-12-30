@@ -1,4 +1,8 @@
 use super::counters::RawCounterPool;
+use super::io::{
+    RawIoFileHandle, RawIoQueue, create_io_queue as ffi_create_io_queue,
+    open_io_file as ffi_open_io_file, supports_io_command_queue as ffi_supports_io_command_queue,
+};
 use super::objc::{
     AutoreleasePool, Id, MTL_COMMAND_BUFFER_STATUS_ERROR, MTL_GPU_FAMILY_APPLE_7,
     MTL_GPU_FAMILY_APPLE_9, MTLCreateSystemDefaultDevice, Sel, dispatch_queue_create,
@@ -8,6 +12,7 @@ use super::objc::{
 };
 use super::resources::{RawEvent, RawSharedBuffer, RawSharedEvent};
 use crate::{MetalError, MetalQueueKind};
+use std::path::Path;
 use std::sync::Arc;
 
 pub(crate) struct DeviceInfo {
@@ -319,6 +324,19 @@ impl RawDevice {
         };
 
         Ok(RawSharedEvent { raw, listener })
+    }
+
+    #[inline]
+    pub(crate) fn supports_io_command_queue(&self) -> bool {
+        ffi_supports_io_command_queue(self.device)
+    }
+
+    pub(crate) fn create_io_queue(&self, raw_priority: isize) -> Result<RawIoQueue, MetalError> {
+        ffi_create_io_queue(self.device, raw_priority)
+    }
+
+    pub(crate) fn open_io_file(&self, path: &Path) -> Result<RawIoFileHandle, MetalError> {
+        ffi_open_io_file(self.device, path)
     }
 
     pub(crate) fn blit_copy_buffer(

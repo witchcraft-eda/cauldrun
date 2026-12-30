@@ -50,6 +50,7 @@ all-features = true
 default = ["scheduler"]
 core = []
 std = ["cauldrun-core/std"]
+wasm-workers = ["cauldrun-core/wasm-workers"]
 scheduler = ["std", "dep:cauldrun-scheduler"]
 metal = ["std", "dep:cauldrun-metal"]
 hip = ["std", "dep:cauldrun-hip"]

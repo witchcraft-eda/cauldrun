@@ -279,6 +279,11 @@ mod imp {
             &self.inner
         }
 
+        #[inline]
+        pub(crate) fn raw_buffer_mut(&mut self) -> &mut RawSharedBuffer {
+            &mut self.inner
+        }
+
         /// Total page-aligned capacity in bytes (multiple of `16,384`).
         #[inline]
         pub fn byte_len(&self) -> usize {

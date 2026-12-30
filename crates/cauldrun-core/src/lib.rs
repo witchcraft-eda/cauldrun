@@ -24,6 +24,8 @@ pub mod memory;
 pub mod scratch;
 pub mod shm;
 pub mod trace;
+#[cfg(feature = "alloc")]
+pub mod wasm_workers;
 pub mod wisdom;
 
 #[cfg(feature = "alloc")]
@@ -69,6 +71,18 @@ pub use shm::{
     aligned_frame_bytes, checked_shm_bulk_total_bytes, checked_shm_ring_total_bytes,
     decode_frame_header, encode_frame_header, ring_read_bytes, ring_wrap_segments,
     ring_write_bytes,
+};
+#[cfg(feature = "alloc")]
+pub use wasm_workers::{
+    InlineWasmDriver, WASM_HDR_IDX_ACTIVE_WORKERS, WASM_HDR_IDX_CANCEL_FLAG,
+    WASM_HDR_IDX_COMPLETED_TASKS, WASM_HDR_IDX_EPOCH, WASM_HDR_IDX_HEAD, WASM_HDR_IDX_MAGIC,
+    WASM_HDR_IDX_SLOT_CAPACITY, WASM_HDR_IDX_TAIL, WASM_HDR_IDX_TOTAL_TASKS, WASM_HDR_IDX_VERSION,
+    WASM_HDR_IDX_WORKER_COUNT, WASM_SLOT_CLAIMED, WASM_SLOT_DONE, WASM_SLOT_EMPTY,
+    WASM_SLOT_IDX_CLAIMED_BY, WASM_SLOT_IDX_END, WASM_SLOT_IDX_EPOCH, WASM_SLOT_IDX_GRAIN,
+    WASM_SLOT_IDX_NEXT_ITEM, WASM_SLOT_IDX_START, WASM_SLOT_IDX_STATE, WASM_SLOT_READY,
+    WASM_UNCLAIMED_WORKER, WASM_WORKER_CACHELINE_BYTES, WASM_WORKER_RING_MAGIC,
+    WASM_WORKER_RING_VERSION, WasmSharedRingHeader, WasmWorkerBackend, WasmWorkerDriver,
+    WasmWorkerRing, WasmWorkerTaskSlot,
 };
 pub use wisdom::{HARDWARE_WISDOM_SCHEMA_VERSION, HardwareWisdom, HostFingerprint, WisdomStr};
 
