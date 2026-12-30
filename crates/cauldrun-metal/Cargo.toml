@@ -23,3 +23,6 @@ trace = ["cauldrun-core/trace"]
 [dependencies]
 cauldrun-core = { workspace = true, features = ["std"] }
 thiserror = { workspace = true, features = ["std"] }
+
+[dev-dependencies]
+cauldrun-scheduler = { workspace = true }

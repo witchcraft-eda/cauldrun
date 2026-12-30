@@ -5,6 +5,7 @@
 //!    achieved GFLOP/s, GB/s, arithmetic intensity, ridge points, efficiency %, and
 //!    JSON + Chrome Trace exports.
 
+use cauldrun_core::ComputeDispatchReceipt;
 use cauldrun_scheduler::{
     HardwareUnit, RooflineBound, RooflineConfig, RooflineRecorder, RooflineSample,
 };
@@ -89,6 +90,14 @@ fn verify_roofline_recorder_warm_record_and_scope_zero_alloc() {
         scope.add_arbiter_stall_ns(5);
         black_box(i);
         drop(scope);
+
+        let gpu_receipt = ComputeDispatchReceipt {
+            gpu_start_s: 1.0,
+            gpu_end_s: 1.000_05,
+            gpu_hardware_ns: Some(50_000 + i),
+            wall_elapsed_us: 120,
+        };
+        recorder.record_gpu_receipt("metal_newton_step", 524_288, 16_384, &gpu_receipt, 0);
     }
 
     TRACK.store(false, SeqCst);
@@ -96,22 +105,24 @@ fn verify_roofline_recorder_warm_record_and_scope_zero_alloc() {
     assert_eq!(
         ALLOCATIONS.load(SeqCst),
         0,
-        "unexpected heap allocation in RooflineRecorder::record/scope (first_size={})",
+        "unexpected heap allocation in RooflineRecorder::record/scope/record_gpu_receipt (first_size={})",
         FIRST_SIZE.load(SeqCst)
     );
     assert_eq!(recorder.len(), 256);
-    assert_eq!(recorder.total_recorded(), 2_048);
-    assert_eq!(recorder.dropped_samples(), 2_048 - 256);
+    assert_eq!(recorder.total_recorded(), 3_072);
+    assert_eq!(recorder.dropped_samples(), 3_072 - 256);
 
     let report = recorder.report();
     assert_eq!(report.sample_count, 256);
     assert!(report.achieved_gflops > 0.0);
     assert!(report.achieved_gbps > 0.0);
-    assert_eq!(report.kernels.len(), 2);
+    assert_eq!(report.kernels.len(), 3);
 
     let json = report.to_json();
     assert!(json.contains("\"dgemm_panel_sme2\""));
     assert!(json.contains("\"spmv_csr_f64\""));
+    assert!(json.contains("\"metal_newton_step\""));
+    assert!(json.contains("\"gpu\""));
     assert!(json.contains("\"efficiency_pct\""));
 
     let chrome = report.to_chrome_trace_json();

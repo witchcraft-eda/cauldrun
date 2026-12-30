@@ -32,6 +32,7 @@ impl From<MetalDispatchReceipt> for ComputeDispatchReceipt {
         Self {
             gpu_start_s: receipt.gpu_start_s,
             gpu_end_s: receipt.gpu_end_s,
+            gpu_hardware_ns: receipt.hardware_gpu_elapsed_ns(),
             wall_elapsed_us: receipt.wall_elapsed_us,
         }
     }

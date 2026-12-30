@@ -28,6 +28,13 @@ pub(super) const MTL_PIPELINE_OPTION_FAIL_ON_BINARY_ARCHIVE_MISS: usize = 1 << 2
 pub(super) const MTL_INDIRECT_COMMAND_TYPE_CONCURRENT_DISPATCH: usize = 1 << 5;
 pub(super) const MTL_INDIRECT_COMMAND_TYPE_CONCURRENT_DISPATCH_THREADS: usize = 1 << 6;
 pub(super) const MTL_RESOURCE_USAGE_READ_WRITE: usize = (1 << 0) | (1 << 1);
+pub(super) const MTL_COUNTER_SAMPLING_POINT_AT_STAGE_BOUNDARY: usize = 0;
+pub(super) const MTL_COUNTER_SAMPLING_POINT_AT_DISPATCH_BOUNDARY: usize = 2;
+pub(super) const MTL_COUNTER_ERROR_VALUE: u64 = u64::MAX;
+pub(super) const DISPATCH_TIME_NOW: u64 = 0;
+pub(super) const DISPATCH_TIME_FOREVER: u64 = u64::MAX;
+pub(super) const BLOCK_HAS_COPY_DISPOSE: i32 = 1 << 25;
+pub(super) const BLOCK_HAS_SIGNATURE: i32 = 1 << 30;
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -37,6 +44,7 @@ pub(super) struct NsRange {
 }
 
 unsafe extern "C" {
+    pub(super) static _NSConcreteStackBlock: [usize; 32];
     pub(super) fn MTLCreateSystemDefaultDevice() -> Id;
     pub(super) fn objc_getClass(name: *const c_char) -> Class;
     fn sel_registerName(name: *const c_char) -> Sel;
@@ -49,7 +57,13 @@ unsafe extern "C" {
         queue: *mut c_void,
         destructor: *const c_void,
     ) -> *mut c_void;
+    pub(super) fn dispatch_retain(object: *mut c_void);
     pub(super) fn dispatch_release(object: *mut c_void);
+    pub(super) fn dispatch_semaphore_create(value: isize) -> *mut c_void;
+    pub(super) fn dispatch_semaphore_wait(dsema: *mut c_void, timeout: u64) -> isize;
+    pub(super) fn dispatch_semaphore_signal(dsema: *mut c_void) -> isize;
+    pub(super) fn dispatch_time(when: u64, delta: i64) -> u64;
+    pub(super) fn dispatch_queue_create(label: *const c_char, attr: *mut c_void) -> *mut c_void;
     fn sysctlbyname(
         name: *const c_char,
         oldp: *mut c_void,
@@ -131,14 +145,34 @@ pub(super) struct HotSelectors {
     pub(super) barrier: Sel,
     pub(super) disp_threads: Sel,
     pub(super) disp_groups: Sel,
+    pub(super) disp_groups_indirect: Sel,
     pub(super) responds_to_selector: Sel,
     pub(super) new_buffer_with_length_options: Sel,
     pub(super) contents: Sel,
     pub(super) set_purgeable_state: Sel,
     pub(super) new_event: Sel,
+    pub(super) new_shared_event: Sel,
+    pub(super) signaled_value: Sel,
+    pub(super) set_signaled_value: Sel,
+    pub(super) notify_listener: Sel,
+    pub(super) wait_until_signaled_value_timeout_ms: Sel,
     pub(super) encode_signal_event: Sel,
     pub(super) encode_wait_for_event: Sel,
     pub(super) supports_family: Sel,
+    pub(super) sample_counters_in_buffer: Sel,
+    pub(super) resolve_counter_range: Sel,
+    pub(super) compute_encoder_with_descriptor: Sel,
+    pub(super) compute_pass_desc_cls: Class,
+    pub(super) compute_pass_descriptor: Sel,
+    pub(super) set_dispatch_type: Sel,
+    pub(super) sample_buffer_attachments: Sel,
+    pub(super) object_at_indexed_subscript: Sel,
+    pub(super) set_sample_buffer: Sel,
+    pub(super) set_start_of_encoder_sample_index: Sel,
+    pub(super) set_end_of_encoder_sample_index: Sel,
+    pub(super) sample_timestamps: Sel,
+    pub(super) data_bytes: Sel,
+    pub(super) data_length: Sel,
 }
 
 // SAFETY: Objective-C `SEL` pointers are immutable process-wide interned pointers.
@@ -182,14 +216,36 @@ pub(super) fn hot_sel() -> &'static HotSelectors {
                 barrier: sel(b"memoryBarrierWithScope:\0"),
                 disp_threads: sel(b"dispatchThreads:threadsPerThreadgroup:\0"),
                 disp_groups: sel(b"dispatchThreadgroups:threadsPerThreadgroup:\0"),
+                disp_groups_indirect: sel(
+                    b"dispatchThreadgroupsWithIndirectBuffer:indirectBufferOffset:threadsPerThreadgroup:\0",
+                ),
                 responds_to_selector: sel(b"respondsToSelector:\0"),
                 new_buffer_with_length_options: sel(b"newBufferWithLength:options:\0"),
                 contents: sel(b"contents\0"),
                 set_purgeable_state: sel(b"setPurgeableState:\0"),
                 new_event: sel(b"newEvent\0"),
+                new_shared_event: sel(b"newSharedEvent\0"),
+                signaled_value: sel(b"signaledValue\0"),
+                set_signaled_value: sel(b"setSignaledValue:\0"),
+                notify_listener: sel(b"notifyListener:atValue:block:\0"),
+                wait_until_signaled_value_timeout_ms: sel(b"waitUntilSignaledValue:timeoutMS:\0"),
                 encode_signal_event: sel(b"encodeSignalEvent:value:\0"),
                 encode_wait_for_event: sel(b"encodeWaitForEvent:value:\0"),
                 supports_family: sel(b"supportsFamily:\0"),
+                sample_counters_in_buffer: sel(b"sampleCountersInBuffer:atSampleIndex:withBarrier:\0"),
+                resolve_counter_range: sel(b"resolveCounterRange:\0"),
+                compute_encoder_with_descriptor: sel(b"computeCommandEncoderWithDescriptor:\0"),
+                compute_pass_desc_cls: objc_getClass(c"MTLComputePassDescriptor".as_ptr()),
+                compute_pass_descriptor: sel(b"computePassDescriptor\0"),
+                set_dispatch_type: sel(b"setDispatchType:\0"),
+                sample_buffer_attachments: sel(b"sampleBufferAttachments\0"),
+                object_at_indexed_subscript: sel(b"objectAtIndexedSubscript:\0"),
+                set_sample_buffer: sel(b"setSampleBuffer:\0"),
+                set_start_of_encoder_sample_index: sel(b"setStartOfEncoderSampleIndex:\0"),
+                set_end_of_encoder_sample_index: sel(b"setEndOfEncoderSampleIndex:\0"),
+                sample_timestamps: sel(b"sampleTimestamps:gpuTimestamp:\0"),
+                data_bytes: sel(b"bytes\0"),
+                data_length: sel(b"length\0"),
             }
         }
     })
