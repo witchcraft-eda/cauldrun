@@ -80,15 +80,65 @@ const AARCH64_NETWORK_SYSCALLS: &[u32] = &[
     269, // sendmmsg
 ];
 
+/// Linux `x86_64` network-related syscall numbers denied when `!SandboxProfile::allow_network`
+/// and `SandboxProfile::allow_unix_ipc == true` (permits `sendmsg`/`recvmsg` on pre-connected
+/// `AF_UNIX` socketpairs for `SCM_RIGHTS` FD passing while still denying all socket creation and
+/// TCP/UDP networking).
+const X86_64_NETWORK_SYSCALLS_ALLOW_UNIX_IPC: &[u32] = &[
+    41,  // socket
+    42,  // connect
+    43,  // accept
+    44,  // sendto
+    45,  // recvfrom
+    49,  // bind
+    50,  // listen
+    53,  // socketpair
+    288, // accept4
+    299, // recvmmsg
+    307, // sendmmsg
+];
+
+/// Linux `aarch64` network-related syscall numbers denied when `!SandboxProfile::allow_network`
+/// and `SandboxProfile::allow_unix_ipc == true`.
+const AARCH64_NETWORK_SYSCALLS_ALLOW_UNIX_IPC: &[u32] = &[
+    198, // socket
+    199, // socketpair
+    200, // bind
+    201, // listen
+    202, // accept
+    203, // connect
+    206, // sendto
+    207, // recvfrom
+    242, // accept4
+    243, // recvmmsg
+    269, // sendmmsg
+];
+
 /// Build a classic `seccomp-bpf` filter program for `arch` that rejects socket/network syscalls
 /// with `EPERM` (`SECCOMP_RET_ERRNO | 1`) and permits all other syscalls.
 ///
 /// The filter first verifies `seccomp_data.arch` (offset `4`) against the expected `AUDIT_ARCH_*`
 /// constant so compat/alien-ABI syscalls cannot bypass the syscall-number table.
 pub fn build_network_deny_bpf(arch: LinuxSeccompArch) -> Vec<SockFilter> {
-    let (audit_arch, blocked) = match arch {
-        LinuxSeccompArch::X86_64 => (AUDIT_ARCH_X86_64, X86_64_NETWORK_SYSCALLS),
-        LinuxSeccompArch::Aarch64 => (AUDIT_ARCH_AARCH64, AARCH64_NETWORK_SYSCALLS),
+    build_network_deny_bpf_with_unix_ipc(arch, false)
+}
+
+/// Build a classic `seccomp-bpf` network-denial filter for `arch`, optionally permitting
+/// `sendmsg`/`recvmsg` on pre-connected `AF_UNIX` socketpairs (`SCM_RIGHTS`) when
+/// `allow_unix_ipc` is `true` while still rejecting all socket creation and TCP/UDP calls.
+pub fn build_network_deny_bpf_with_unix_ipc(
+    arch: LinuxSeccompArch,
+    allow_unix_ipc: bool,
+) -> Vec<SockFilter> {
+    let (audit_arch, blocked) = match (arch, allow_unix_ipc) {
+        (LinuxSeccompArch::X86_64, false) => (AUDIT_ARCH_X86_64, X86_64_NETWORK_SYSCALLS),
+        (LinuxSeccompArch::Aarch64, false) => (AUDIT_ARCH_AARCH64, AARCH64_NETWORK_SYSCALLS),
+        (LinuxSeccompArch::X86_64, true) => {
+            (AUDIT_ARCH_X86_64, X86_64_NETWORK_SYSCALLS_ALLOW_UNIX_IPC)
+        }
+        (LinuxSeccompArch::Aarch64, true) => {
+            (AUDIT_ARCH_AARCH64, AARCH64_NETWORK_SYSCALLS_ALLOW_UNIX_IPC)
+        }
     };
 
     let mut prog = Vec::with_capacity(blocked.len() + 5);
@@ -151,7 +201,7 @@ pub fn build_network_deny_bpf(arch: LinuxSeccompArch) -> Vec<SockFilter> {
 
 #[cfg(all(target_os = "linux", not(miri)))]
 mod imp {
-    use super::{LinuxSeccompArch, SockFilter, build_network_deny_bpf};
+    use super::{LinuxSeccompArch, SockFilter, build_network_deny_bpf_with_unix_ipc};
     use crate::sandbox::{
         PreparedUnixRlimits, SandboxBackend, SandboxError, SandboxProfile, SandboxedChild,
         SandboxedCommand, last_errno_async_signal_safe, resolve_executable_path, sanitize_shm_name,
@@ -547,7 +597,10 @@ mod imp {
         let seccomp_prog = if cmd.profile.allow_network {
             Vec::new()
         } else {
-            build_network_deny_bpf(current_seccomp_arch()?)
+            build_network_deny_bpf_with_unix_ipc(
+                current_seccomp_arch()?,
+                cmd.profile.allow_unix_ipc,
+            )
         };
 
         let resolved_exe = resolve_executable_path(&cmd.program, cmd.current_dir.as_deref());
@@ -593,7 +646,7 @@ mod imp {
         let seccomp_prog = if profile.allow_network {
             Vec::new()
         } else {
-            build_network_deny_bpf(current_seccomp_arch()?)
+            build_network_deny_bpf_with_unix_ipc(current_seccomp_arch()?, profile.allow_unix_ipc)
         };
 
         let current_exe = std::env::current_exe().ok();

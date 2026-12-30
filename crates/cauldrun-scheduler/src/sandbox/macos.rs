@@ -235,6 +235,28 @@ pub fn render_sbpl_profile(
 
     if profile.allow_network {
         sbpl.push_str("(allow network*)\n");
+    } else if profile.allow_unix_ipc && (!write_literals.is_empty() || !write_subpaths.is_empty()) {
+        sbpl.push_str("(allow network-outbound\n");
+        for p in &write_literals {
+            let escaped = escape_sbpl_string(p)?;
+            let _ = writeln!(sbpl, "  (local unix-socket (literal \"{escaped}\"))");
+        }
+        for p in &write_subpaths {
+            let escaped = escape_sbpl_string(p)?;
+            let _ = writeln!(sbpl, "  (local unix-socket (subpath \"{escaped}\"))");
+        }
+        sbpl.push_str(")\n");
+
+        sbpl.push_str("(allow network-inbound\n");
+        for p in &write_literals {
+            let escaped = escape_sbpl_string(p)?;
+            let _ = writeln!(sbpl, "  (local unix-socket (literal \"{escaped}\"))");
+        }
+        for p in &write_subpaths {
+            let escaped = escape_sbpl_string(p)?;
+            let _ = writeln!(sbpl, "  (local unix-socket (subpath \"{escaped}\"))");
+        }
+        sbpl.push_str(")\n");
     }
 
     Ok(sbpl)

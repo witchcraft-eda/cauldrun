@@ -139,6 +139,10 @@ pub struct SandboxProfile {
     pub allow_shm_names: Vec<String>,
     /// Whether network socket creation and traffic are permitted (`false` by default).
     pub allow_network: bool,
+    /// Whether local Unix-domain IPC (`AF_UNIX` sockets inside `allow_write_paths` on macOS,
+    /// `sendmsg`/`recvmsg` for pre-connected `SCM_RIGHTS` socketpairs on Linux) is permitted
+    /// while TCP/UDP networking remains denied (`false` by default).
+    pub allow_unix_ipc: bool,
     /// Optional memory ceiling in bytes (`RLIMIT_AS` on Unix; Job memory limit on Windows).
     pub max_memory_bytes: Option<u64>,
     /// Optional CPU time ceiling in seconds (`RLIMIT_CPU` on Unix; Job user-time limit on Windows).
@@ -180,6 +184,14 @@ impl SandboxProfile {
     #[must_use]
     pub const fn with_network(mut self, allow_network: bool) -> Self {
         self.allow_network = allow_network;
+        self
+    }
+
+    /// Enable or disable local Unix-domain IPC (`AF_UNIX` / `SCM_RIGHTS`) while keeping
+    /// TCP/UDP networking denied (`false` by default).
+    #[must_use]
+    pub const fn with_unix_ipc(mut self, allow_unix_ipc: bool) -> Self {
+        self.allow_unix_ipc = allow_unix_ipc;
         self
     }
 

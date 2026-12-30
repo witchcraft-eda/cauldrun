@@ -1077,7 +1077,26 @@ impl MmapDiskCache {
     ///
     /// Returns [`MmapCacheError::Io`] if lock acquisition or index persistence fails.
     pub fn enforce_quota(&self) -> Result<u64, MmapCacheError> {
-        self.update_index_and_evict(None)
+        self.update_index_and_evict_with_limits(
+            None,
+            self.config.max_bytes,
+            self.config.max_entries,
+        )
+    }
+
+    /// Synchronize pending in-process LRU touches and evict oldest entries down to explicit
+    /// ad-hoc `(max_bytes, max_entries)` ceilings without recreating the [`MmapDiskCache`],
+    /// returning the number of entries evicted.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MmapCacheError::Io`] if lock acquisition or index persistence fails.
+    pub fn enforce_quota_to(
+        &self,
+        max_bytes: u64,
+        max_entries: usize,
+    ) -> Result<u64, MmapCacheError> {
+        self.update_index_and_evict_with_limits(None, max_bytes, max_entries)
     }
 
     /// Refresh and return live `(entry_count, total_bytes)` directly from disk.
@@ -1137,6 +1156,19 @@ impl MmapDiskCache {
     fn update_index_and_evict(
         &self,
         just_written: Option<([u8; 32], u64)>,
+    ) -> Result<u64, MmapCacheError> {
+        self.update_index_and_evict_with_limits(
+            just_written,
+            self.config.max_bytes,
+            self.config.max_entries,
+        )
+    }
+
+    fn update_index_and_evict_with_limits(
+        &self,
+        just_written: Option<([u8; 32], u64)>,
+        max_bytes: u64,
+        max_entries: usize,
     ) -> Result<u64, MmapCacheError> {
         let _lock = FileLockGuard::lock_exclusive(&self.lock_path).map_err(|source| {
             MmapCacheError::Io {
@@ -1219,7 +1251,7 @@ impl MmapDiskCache {
         let mut evicted_keys: HashSet<[u8; 32]> = HashSet::new();
 
         for &(key_hash, _, _, byte_len) in &live {
-            if total_bytes <= self.config.max_bytes && live_count <= self.config.max_entries {
+            if total_bytes <= max_bytes && live_count <= max_entries {
                 break;
             }
 

@@ -714,9 +714,48 @@ impl DagExecutor {
         routing: &ClusterRoutingOptions,
         max_rounds: usize,
         cancel: &ClusterCancelToken,
+        controller: C,
+    ) -> Result<AdaptiveDagReport, ClusterError>
+    where
+        C: FnMut(&AdaptiveWaveSnapshot<'_>) -> Result<AdaptiveDagAction, ClusterError>,
+    {
+        self.execute_adaptive_pull_with_options(
+            initial_dag,
+            coordinator,
+            routing,
+            cauldrun_core::JobPriority::Batch,
+            crate::JobLimits::default(),
+            max_rounds,
+            cancel,
+            |_| {},
+            controller,
+        )
+    }
+
+    /// Execute an adaptive `Ask/Tell` DAG distributed across TLS 1.3 mTLS [`PullCoordinator`]
+    /// workers with explicit [`cauldrun_core::JobPriority`], [`crate::JobLimits`], and live
+    /// streaming [`crate::ChunkProgress`] callback forwarding.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ClusterError::Protocol`], [`ClusterError::CyclicDag`],
+    /// [`ClusterError::PolicyConflict`], [`ClusterError::NoEligibleWorkers`],
+    /// [`ClusterError::Cancelled`], or transport/controller errors.
+    #[allow(clippy::too_many_arguments)]
+    pub fn execute_adaptive_pull_with_options<P, C>(
+        &self,
+        initial_dag: &DagSpec,
+        coordinator: &PullCoordinator,
+        routing: &ClusterRoutingOptions,
+        priority: cauldrun_core::JobPriority,
+        limits: crate::JobLimits,
+        max_rounds: usize,
+        cancel: &ClusterCancelToken,
+        on_progress: P,
         mut controller: C,
     ) -> Result<AdaptiveDagReport, ClusterError>
     where
+        P: Fn(crate::ChunkProgress) + Sync,
         C: FnMut(&AdaptiveWaveSnapshot<'_>) -> Result<AdaptiveDagAction, ClusterError>,
     {
         if max_rounds == 0 {
@@ -819,7 +858,9 @@ impl DagExecutor {
                     ));
                 }
 
-                let mut job = ClusterJob::new(0xDA6_2034, chunks);
+                let mut job = ClusterJob::new(0xDA6_2034, chunks)
+                    .with_priority(priority)
+                    .with_limits(limits);
                 job.blobs = blobs;
 
                 let t0 = Instant::now();
@@ -828,7 +869,7 @@ impl DagExecutor {
                     &policies,
                     routing,
                     cancel,
-                    |_| {},
+                    &on_progress,
                 )?;
                 let wave_elapsed_us = t0.elapsed().as_micros().min(u64::MAX as u128) as u64;
 
