@@ -4,15 +4,16 @@
 use crate::scheduler::WorkScheduler;
 use crate::scheduler::context::{
     AmbientContextGuard, CachePadded, CancelToken, JobPriority, ParallelDepthGuard, TaskContext,
-    ensure_arena_capacity, with_fission_budget,
+    ensure_arena_capacity, with_fission_budget, with_scoped_abort_flag,
 };
+use crate::scheduler::exec_ctx::ExecutionContext;
 use crate::scheduler::worker::SchedulerCore;
 use cauldrun_core::{MemBuffer, MemStack, StackReq};
 use std::any::Any;
 use std::cell::{Cell, UnsafeCell};
 use std::panic::{AssertUnwindSafe, catch_unwind};
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 use std::thread::{self, Thread};
 use std::time::Instant;
 
@@ -166,6 +167,11 @@ pub(in crate::scheduler) struct JobPayload {
     pub(in crate::scheduler) scratch_req: StackReq,
     pub(in crate::scheduler) priority: JobPriority,
     pub(in crate::scheduler) cancel: CancelToken,
+    /// Optional ambient [`ExecutionContext`] propagated to every worker lane draining this slot.
+    pub(in crate::scheduler) exec_ctx: Option<Arc<ExecutionContext>>,
+    /// Optional zero-allocation stack abort flag (e.g., from `race` or short-circuit dispatch)
+    /// guaranteed to outlive this slot drain until `in_flight == 0`.
+    pub(in crate::scheduler) abort_flag: *const AtomicBool,
 }
 
 // SAFETY: `JobSlot` synchronizes writes to `payload` before `SLOT_ACTIVE` Release publish and
@@ -264,6 +270,8 @@ impl JobSlot {
                 scratch_req: StackReq::EMPTY,
                 priority: JobPriority::Batch,
                 cancel: CancelToken::None,
+                exec_ctx: None,
+                abort_flag: std::ptr::null(),
             })),
             lane_ranges: (0..range_count)
                 .map(|_| CachePadded::new(AtomicU64::new(pack_range(0, 0))))
@@ -489,6 +497,8 @@ impl JobSlot {
         let scratch_req = payload.scratch_req;
         let priority = payload.priority;
         let cancel = &payload.cancel;
+        let exec_ctx = &payload.exec_ctx;
+        let abort_flag = payload.abort_flag;
         let stop_on_cancel = payload.stop_on_cancel;
         let ecore_tail_reserve = if !is_driver && !is_fast_core {
             self.ecore_tail_reserve.load(Ordering::Relaxed)
@@ -499,6 +509,15 @@ impl JobSlot {
 
         if self.stop.load(Ordering::Acquire) {
             return (false, 0);
+        }
+
+        if !abort_flag.is_null() {
+            // SAFETY: `abort_flag` outlives this `JobSlot` drain (caller joins all workers before
+            // returning or unwinding).
+            if unsafe { &*abort_flag }.load(Ordering::Acquire) {
+                self.stop.store(true, Ordering::Release);
+                return (false, 0);
+            }
         }
 
         if stop_on_cancel && cancel.is_cancelled() {
@@ -731,6 +750,14 @@ impl JobSlot {
                         break;
                     }
 
+                    if !abort_flag.is_null() {
+                        // SAFETY: `abort_flag` outlives this `JobSlot` drain.
+                        if unsafe { &*abort_flag }.load(Ordering::Acquire) {
+                            self.stop.store(true, Ordering::Release);
+                            break;
+                        }
+                    }
+
                     if stop_on_cancel && cancel.is_cancelled() {
                         self.was_cancelled.store(true, Ordering::Release);
                         self.stop.store(true, Ordering::Release);
@@ -764,15 +791,30 @@ impl JobSlot {
             }
         };
 
-        // Install slot re-entrancy guard, parallel depth, ambient priority/cancel, and nested lane
-        // budget once per in-slot drain rather than once per chunk (avoiding per-chunk TLS/Arc traffic).
+        // Install slot re-entrancy guard, parallel depth, ambient priority/cancel/execution
+        // context, nested lane budget, and optional zero-alloc abort flag once per in-slot drain.
         ActiveSlotFrame::run(self as *const JobSlot, || {
             let _depth = ParallelDepthGuard::enter();
-            let _ambient = AmbientContextGuard::install(priority, cancel.clone());
-            if propagate_nested_budget {
-                with_fission_budget(child_budget, run_drain_loop);
+            let _ambient = AmbientContextGuard::install_with_exec_ctx(
+                priority,
+                cancel.clone(),
+                exec_ctx.clone(),
+            );
+
+            let run_with_budget = || {
+                if propagate_nested_budget {
+                    with_fission_budget(child_budget, run_drain_loop);
+                } else {
+                    run_drain_loop();
+                }
+            };
+
+            if abort_flag.is_null() {
+                run_with_budget();
             } else {
-                run_drain_loop();
+                // SAFETY: `abort_flag` points to an `AtomicBool` in the slot's caller, which joins
+                // all in-flight workers before returning or unwinding.
+                with_scoped_abort_flag(unsafe { &*abort_flag }, run_with_budget);
             }
         });
 
@@ -854,6 +896,8 @@ impl SlotGuard<'_> {
             p.func = None;
             p.arg = std::ptr::null();
             p.cancel = CancelToken::None;
+            p.exec_ctx = None;
+            p.abort_flag = std::ptr::null();
         }
         let cur = self.slot.control.load(Ordering::Relaxed);
         self.slot

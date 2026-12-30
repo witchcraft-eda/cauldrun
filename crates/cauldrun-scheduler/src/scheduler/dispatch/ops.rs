@@ -1,7 +1,7 @@
 //! Infallible / [`Cancelled`]-returning parallel traversal, mapping, reduction, and join methods on [`Dispatch`].
 #![deny(unsafe_op_in_unsafe_fn)]
 
-use super::{AutoTuneTimer, Dispatch, NoCancel};
+use super::{AutoTuneTimer, Dispatch, NoCancel, run_with_exec_ctx};
 use crate::scheduler::SyncMutPtr;
 #[cfg(doc)]
 use crate::scheduler::WorkScheduler;
@@ -22,21 +22,24 @@ impl<'s> Dispatch<'s, NoCancel> {
     /// # Errors
     ///
     /// Returns [`Cancelled`] if the active [`CancelToken`] triggers before all items complete.
-    pub fn for_each_index<F>(self, n: usize, f: F) -> Result<(), Cancelled>
+    pub fn for_each_index<F>(mut self, n: usize, f: F) -> Result<(), Cancelled>
     where
         F: Fn(usize, &mut TaskContext<'_>) + Sync,
     {
-        let adaptive_grain = self.uses_adaptive_grain();
-        let opts = self.resolve_opts(n);
-        let timer = AutoTuneTimer::start(self.scheduler, self.auto_tune_site, n);
+        let exec_ctx = self.exec_ctx.take();
+        run_with_exec_ctx(exec_ctx.as_ref(), || {
+            let adaptive_grain = self.uses_adaptive_grain();
+            let opts = self.resolve_opts(n);
+            let timer = AutoTuneTimer::start(self.scheduler, self.auto_tune_site, n);
 
-        let res = self
-            .scheduler
-            .par_for_each_with_options_inner(n, opts, adaptive_grain, f);
-        if res.is_ok() {
-            timer.finish_ok();
-        }
-        res
+            let res = self
+                .scheduler
+                .par_for_each_with_options_inner(n, opts, adaptive_grain, f);
+            if res.is_ok() {
+                timer.finish_ok();
+            }
+            res
+        })
     }
 
     /// Execute `f(item, &mut ctx)` across every element of `slice`.
@@ -119,22 +122,25 @@ impl<'s> Dispatch<'s, NoCancel> {
     /// # Errors
     ///
     /// Returns [`Cancelled`] if the active [`CancelToken`] triggers before all items complete.
-    pub fn map_index<R, F>(self, n: usize, f: F) -> Result<Vec<R>, Cancelled>
+    pub fn map_index<R, F>(mut self, n: usize, f: F) -> Result<Vec<R>, Cancelled>
     where
         R: Send,
         F: Fn(usize, &mut TaskContext<'_>) -> R + Sync,
     {
-        let adaptive_grain = self.uses_adaptive_grain();
-        let opts = self.resolve_opts(n);
-        let timer = AutoTuneTimer::start(self.scheduler, self.auto_tune_site, n);
+        let exec_ctx = self.exec_ctx.take();
+        run_with_exec_ctx(exec_ctx.as_ref(), || {
+            let adaptive_grain = self.uses_adaptive_grain();
+            let opts = self.resolve_opts(n);
+            let timer = AutoTuneTimer::start(self.scheduler, self.auto_tune_site, n);
 
-        let res = self
-            .scheduler
-            .par_map_indexed_cancellable_inner(n, opts, adaptive_grain, f);
-        if res.is_ok() {
-            timer.finish_ok();
-        }
-        res
+            let res = self
+                .scheduler
+                .par_map_indexed_cancellable_inner(n, opts, adaptive_grain, f);
+            if res.is_ok() {
+                timer.finish_ok();
+            }
+            res
+        })
     }
 
     /// Deterministically evaluate `f(item, &mut ctx) -> R` across `slice` in canonical order.
@@ -162,6 +168,26 @@ impl<'s> Dispatch<'s, NoCancel> {
     ///
     /// Returns [`Cancelled`] if the active [`CancelToken`] triggers before reduction finishes.
     pub fn reduce_ordered_index<T, Id, Fold, Comb>(
+        mut self,
+        n: usize,
+        chunk_len: usize,
+        identity: Id,
+        fold: Fold,
+        combine: Comb,
+    ) -> Result<T, Cancelled>
+    where
+        T: Send,
+        Id: Fn() -> T + Sync,
+        Fold: Fn(T, usize, &mut TaskContext<'_>) -> T + Sync,
+        Comb: Fn(T, T) -> T,
+    {
+        let exec_ctx = self.exec_ctx.take();
+        run_with_exec_ctx(exec_ctx.as_ref(), || {
+            self.reduce_ordered_index_inner(n, chunk_len, identity, fold, combine)
+        })
+    }
+
+    fn reduce_ordered_index_inner<T, Id, Fold, Comb>(
         self,
         n: usize,
         chunk_len: usize,
@@ -330,6 +356,26 @@ impl<'s> Dispatch<'s, NoCancel> {
     ///
     /// Returns [`Cancelled`] if the active [`CancelToken`] triggers before reduction finishes.
     pub fn reduce_deterministic_index<T, Id, Fold, Comb>(
+        mut self,
+        n: usize,
+        leaf_size: usize,
+        identity: Id,
+        fold: Fold,
+        combine: Comb,
+    ) -> Result<T, Cancelled>
+    where
+        T: Send,
+        Id: Fn() -> T + Sync,
+        Fold: Fn(T, usize, &mut TaskContext<'_>) -> T + Sync,
+        Comb: Fn(T, T) -> T,
+    {
+        let exec_ctx = self.exec_ctx.take();
+        run_with_exec_ctx(exec_ctx.as_ref(), || {
+            self.reduce_deterministic_index_inner(n, leaf_size, identity, fold, combine)
+        })
+    }
+
+    fn reduce_deterministic_index_inner<T, Id, Fold, Comb>(
         self,
         n: usize,
         leaf_size: usize,
@@ -528,7 +574,7 @@ impl<'s> Dispatch<'s, NoCancel> {
     ///
     /// Returns [`Cancelled`] if the active [`CancelToken`] triggers before reduction finishes.
     pub fn reduce_deterministic_ranges<T, Id, FoldRange, Comb>(
-        self,
+        mut self,
         n: usize,
         leaf_size: usize,
         identity: Id,
@@ -541,7 +587,10 @@ impl<'s> Dispatch<'s, NoCancel> {
         FoldRange: Fn(Range<usize>, &mut TaskContext<'_>) -> T + Sync,
         Comb: Fn(T, T) -> T + Sync,
     {
-        self.reduce_deterministic_ranges_impl(None, n, leaf_size, identity, fold_range, combine)
+        let exec_ctx = self.exec_ctx.take();
+        run_with_exec_ctx(exec_ctx.as_ref(), || {
+            self.reduce_deterministic_ranges_impl(None, n, leaf_size, identity, fold_range, combine)
+        })
     }
 
     /// Zero-allocation SIMD-leaf deterministic binary tree reduction storing leaf partials in
@@ -552,7 +601,7 @@ impl<'s> Dispatch<'s, NoCancel> {
     ///
     /// Returns [`Cancelled`] if the active [`CancelToken`] triggers before reduction finishes.
     pub fn reduce_deterministic_ranges_in<T, Id, FoldRange, Comb>(
-        self,
+        mut self,
         stack: &mut MemStack,
         n: usize,
         leaf_size: usize,
@@ -566,14 +615,17 @@ impl<'s> Dispatch<'s, NoCancel> {
         FoldRange: Fn(Range<usize>, &mut TaskContext<'_>) -> T + Sync,
         Comb: Fn(T, T) -> T + Sync,
     {
-        self.reduce_deterministic_ranges_impl(
-            Some(stack),
-            n,
-            leaf_size,
-            identity,
-            fold_range,
-            combine,
-        )
+        let exec_ctx = self.exec_ctx.take();
+        run_with_exec_ctx(exec_ctx.as_ref(), || {
+            self.reduce_deterministic_ranges_impl(
+                Some(stack),
+                n,
+                leaf_size,
+                identity,
+                fold_range,
+                combine,
+            )
+        })
     }
 
     fn reduce_deterministic_ranges_impl<T, Id, FoldRange, Comb>(
@@ -862,7 +914,18 @@ impl<'s> Dispatch<'s, NoCancel> {
     ///
     /// Inherits configured priority and ambient/explicit cancellation inside both branches without
     /// skipping either branch on cancellation, and executes inline when nested or single-lane.
-    pub fn join<A, B, FA, FB>(self, left: FA, right: FB) -> (A, B)
+    pub fn join<A, B, FA, FB>(mut self, left: FA, right: FB) -> (A, B)
+    where
+        A: Send,
+        B: Send,
+        FA: FnOnce() -> A + Send,
+        FB: FnOnce() -> B + Send,
+    {
+        let exec_ctx = self.exec_ctx.take();
+        run_with_exec_ctx(exec_ctx.as_ref(), || self.join_inner(left, right))
+    }
+
+    fn join_inner<A, B, FA, FB>(self, left: FA, right: FB) -> (A, B)
     where
         A: Send,
         B: Send,

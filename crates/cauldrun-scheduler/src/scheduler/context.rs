@@ -166,6 +166,22 @@ impl CancelToken {
         })))
     }
 
+    /// Construct a cancellation token that automatically triggers at `deadline`.
+    ///
+    /// If `deadline` has already passed, returns an immediately cancelled token.
+    pub fn with_deadline_at(deadline: Instant) -> Self {
+        if Instant::now() >= deadline {
+            return Self::Flag(Arc::new(AtomicBool::new(true)));
+        }
+
+        Self::Scoped(CancelScope(Arc::new(CancelNode {
+            cancelled: AtomicBool::new(false),
+            deadline: Some(deadline),
+            parent: Self::None,
+            children: Mutex::new(Vec::new()),
+        })))
+    }
+
     /// Derive a child cancellation token linked to `self`.
     ///
     /// Cancelling `self` cascades atomically to every descendant, while cancelling the returned
@@ -180,7 +196,41 @@ impl CancelToken {
             return Self::Flag(Arc::new(AtomicBool::new(true)));
         }
 
-        self.child_with_optional_deadline(Instant::now().checked_add(timeout))
+        match Instant::now().checked_add(timeout) {
+            Some(deadline) => self.child_with_deadline_at(deadline),
+            None => self.child(),
+        }
+    }
+
+    /// Derive a child cancellation token linked to `self` that also cancels at `deadline`.
+    ///
+    /// Tightens to `min(parent_deadline, deadline)` when `self` already carries a deadline. If
+    /// `self` is already cancelled or `deadline` has already passed, returns an immediately
+    /// cancelled token.
+    pub fn child_with_deadline_at(&self, deadline: Instant) -> Self {
+        if self.is_cancelled() || Instant::now() >= deadline {
+            return Self::Flag(Arc::new(AtomicBool::new(true)));
+        }
+
+        let effective_dl = match self.deadline_instant() {
+            Some(parent_dl) => parent_dl.min(deadline),
+            None => deadline,
+        };
+
+        self.child_with_optional_deadline(Some(effective_dl))
+    }
+
+    /// Return the earliest deadline attached to this token or its ancestor scopes, if any.
+    #[inline]
+    pub(crate) fn deadline_instant(&self) -> Option<Instant> {
+        match self {
+            Self::None | Self::Epoch { .. } | Self::Flag(_) => None,
+            Self::Scoped(scope) => match (scope.0.deadline, scope.0.parent.deadline_instant()) {
+                (Some(a), Some(b)) => Some(a.min(b)),
+                (Some(a), None) | (None, Some(a)) => Some(a),
+                (None, None) => None,
+            },
+        }
     }
 
     fn child_with_optional_deadline(&self, deadline: Option<Instant>) -> Self {
@@ -537,9 +587,16 @@ pub(super) fn ensure_arena_capacity(arena: &mut MemBuffer, req: StackReq) {
     }
 }
 
+enum ScopedAbortKind {
+    IndexThreshold {
+        first_err_idx: *const AtomicUsize,
+        item_idx: Cell<usize>,
+    },
+    Flag(*const AtomicBool),
+}
+
 struct ScopedAbortFrame {
-    first_err_idx: *const AtomicUsize,
-    item_idx: Cell<usize>,
+    kind: ScopedAbortKind,
     parent: *const ScopedAbortFrame,
 }
 
@@ -558,20 +615,58 @@ pub(super) fn has_active_scoped_abort() -> bool {
     !ACTIVE_SCOPED_ABORT.get().is_null()
 }
 
+/// Return the innermost active lock-free boolean abort flag on the calling thread, or null if none.
+#[inline]
+pub(super) fn current_scoped_abort_flag() -> *const AtomicBool {
+    let mut cur = ACTIVE_SCOPED_ABORT.get();
+
+    while !cur.is_null() {
+        // SAFETY: `ACTIVE_SCOPED_ABORT` only links immutable stack frames unlinked via RAII before
+        // their stack frames exit.
+        let frame = unsafe { &*cur };
+
+        if let ScopedAbortKind::Flag(flag) = frame.kind {
+            return flag;
+        }
+
+        cur = frame.parent;
+    }
+
+    std::ptr::null()
+}
+
 #[inline]
 pub(super) fn is_scoped_abort_active() -> bool {
     let mut cur = ACTIVE_SCOPED_ABORT.get();
+
     while !cur.is_null() {
         // SAFETY: `ACTIVE_SCOPED_ABORT` only links immutable stack frames created by
-        // `with_scoped_abort` / `with_scoped_abort_chunk`, each unlinked via RAII before its
-        // stack frame exits.
+        // `with_scoped_abort`, `with_scoped_abort_chunk`, or `with_scoped_abort_flag`, each
+        // unlinked via RAII before its stack frame exits.
         let frame = unsafe { &*cur };
-        let err_idx = unsafe { &*frame.first_err_idx }.load(Ordering::Acquire);
-        if frame.item_idx.get() >= err_idx {
-            return true;
+
+        match &frame.kind {
+            ScopedAbortKind::IndexThreshold {
+                first_err_idx,
+                item_idx,
+            } => {
+                // SAFETY: `first_err_idx` outlives this stack frame.
+                let err_idx = unsafe { &**first_err_idx }.load(Ordering::Acquire);
+                if item_idx.get() >= err_idx {
+                    return true;
+                }
+            }
+            ScopedAbortKind::Flag(flag) => {
+                // SAFETY: `flag` outlives this stack frame.
+                if unsafe { &**flag }.load(Ordering::Acquire) {
+                    return true;
+                }
+            }
         }
+
         cur = frame.parent;
     }
+
     false
 }
 
@@ -598,8 +693,10 @@ pub(super) fn with_scoped_abort_chunk<R>(
 ) -> R {
     let parent = ACTIVE_SCOPED_ABORT.get();
     let frame = ScopedAbortFrame {
-        first_err_idx: first_err_idx as *const AtomicUsize,
-        item_idx: Cell::new(0),
+        kind: ScopedAbortKind::IndexThreshold {
+            first_err_idx: first_err_idx as *const AtomicUsize,
+            item_idx: Cell::new(0),
+        },
         parent,
     };
 
@@ -612,7 +709,35 @@ pub(super) fn with_scoped_abort_chunk<R>(
 
     let _restore = Restore(parent);
     ACTIVE_SCOPED_ABORT.set(&frame);
-    f(&frame.item_idx)
+
+    let ScopedAbortKind::IndexThreshold { ref item_idx, .. } = frame.kind else {
+        unreachable!();
+    };
+
+    f(item_idx)
+}
+
+/// Install a zero-allocation stack abort frame backed by a shared lock-free [`AtomicBool`],
+/// making [`TaskContext::is_cancelled`] and [`is_ambient_cancelled`] observe `flag == true` in a
+/// single atomic `Acquire` load with zero heap allocations.
+#[inline]
+pub(super) fn with_scoped_abort_flag<R>(flag: &AtomicBool, f: impl FnOnce() -> R) -> R {
+    let parent = ACTIVE_SCOPED_ABORT.get();
+    let frame = ScopedAbortFrame {
+        kind: ScopedAbortKind::Flag(flag as *const AtomicBool),
+        parent,
+    };
+
+    struct Restore(*const ScopedAbortFrame);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            ACTIVE_SCOPED_ABORT.set(self.0);
+        }
+    }
+
+    let _restore = Restore(parent);
+    ACTIVE_SCOPED_ABORT.set(&frame);
+    f()
 }
 
 pub(super) fn prewarm_driver_arena_tls(base_bytes: usize, align: usize) {
@@ -667,6 +792,9 @@ pub(super) fn with_driver_arena<R>(
 pub(super) struct AmbientContextGuard {
     prev_priority: Option<JobPriority>,
     prev_cancel: Option<CancelToken>,
+    prev_lane_cap: Option<usize>,
+    restore_exec_ctx: bool,
+    prev_exec_ctx: Option<Arc<super::exec_ctx::ExecutionContext>>,
 }
 
 impl AmbientContextGuard {
@@ -674,27 +802,93 @@ impl AmbientContextGuard {
     pub(super) fn install(priority: JobPriority, cancel: CancelToken) -> Self {
         let prev_priority = THREAD_AMBIENT_PRIORITY.with(|p| p.replace(Some(priority)));
         let prev_cancel = THREAD_AMBIENT_CANCEL.with(|c| c.replace(cancel));
+
         Self {
             prev_priority,
             prev_cancel: Some(prev_cancel),
+            prev_lane_cap: None,
+            restore_exec_ctx: false,
+            prev_exec_ctx: None,
+        }
+    }
+
+    #[inline]
+    pub(super) fn install_with_exec_ctx(
+        priority: JobPriority,
+        cancel: CancelToken,
+        exec_ctx: Option<Arc<super::exec_ctx::ExecutionContext>>,
+    ) -> Self {
+        let prev_priority = THREAD_AMBIENT_PRIORITY.with(|p| p.replace(Some(priority)));
+        let prev_cancel = THREAD_AMBIENT_CANCEL.with(|c| c.replace(cancel));
+
+        let prev_lane_cap = exec_ctx
+            .as_ref()
+            .and_then(|ctx| ctx.lane_cap())
+            .map(narrow_thread_lane_cap);
+
+        let prev_exec_ctx = super::exec_ctx::replace_thread_exec_context(exec_ctx);
+
+        Self {
+            prev_priority,
+            prev_cancel: Some(prev_cancel),
+            prev_lane_cap,
+            restore_exec_ctx: true,
+            prev_exec_ctx,
         }
     }
 }
 
 impl Drop for AmbientContextGuard {
     fn drop(&mut self) {
+        if self.restore_exec_ctx {
+            let _ = super::exec_ctx::replace_thread_exec_context(self.prev_exec_ctx.take());
+        }
+
+        if let Some(old_cap) = self.prev_lane_cap.take() {
+            restore_thread_lane_cap(old_cap);
+        }
+
         THREAD_AMBIENT_PRIORITY.with(|p| p.set(self.prev_priority));
+
         if let Some(tok) = self.prev_cancel.take() {
             THREAD_AMBIENT_CANCEL.with(|c| *c.borrow_mut() = tok);
         }
     }
 }
 
-/// Touch thread-local cancel storage eagerly during worker/scheduler setup so
-/// steady-state zero-allocation dispatches never pay first-touch TLS registration.
+#[inline]
+pub(super) fn replace_ambient_priority(priority: Option<JobPriority>) -> Option<JobPriority> {
+    THREAD_AMBIENT_PRIORITY.with(|p| p.replace(priority))
+}
+
+#[inline]
+pub(super) fn replace_ambient_cancel(cancel: CancelToken) -> CancelToken {
+    THREAD_AMBIENT_CANCEL.with(|c| c.replace(cancel))
+}
+
+#[inline]
+pub(super) fn narrow_thread_lane_cap(cap: usize) -> usize {
+    let clamped = cap.max(1);
+
+    THREAD_LANE_CAP.with(|c| {
+        let old = c.get();
+        let next = if old > 0 { old.min(clamped) } else { clamped };
+        c.set(next);
+        old
+    })
+}
+
+#[inline]
+pub(super) fn restore_thread_lane_cap(prev: usize) {
+    THREAD_LANE_CAP.with(|c| c.set(prev));
+}
+
+/// Touch thread-local cancel and execution-context storage eagerly during worker/scheduler setup
+/// so steady-state zero-allocation dispatches never pay first-touch TLS registration.
 #[inline]
 pub(super) fn touch_ambient_tls() {
     let _ = THREAD_AMBIENT_CANCEL.with(|c| c.borrow().is_cancelled());
+    super::exec_ctx::touch_exec_context_tls();
 }
 
 #[inline]

@@ -12,17 +12,20 @@ use crate::scheduler::autotune::{
 };
 use crate::scheduler::context::{
     AmbientContextGuard, CancelToken, Cancelled, DispatchOptions, JobPriority, TaskContext,
-    current_ambient_cancel, current_fission_budget, current_lane_cap, has_active_scoped_abort,
-    is_in_parallel_scope, with_ambient_context, with_driver_arena,
+    current_ambient_cancel, current_fission_budget, current_lane_cap, current_scoped_abort_flag,
+    has_active_scoped_abort, is_in_parallel_scope, with_ambient_context, with_driver_arena,
+    with_scoped_abort_flag,
 };
+use crate::scheduler::exec_ctx::current_execution_context;
 use crate::scheduler::worker::{CurrentSchedulerGuard, SchedulerCore, current_thread_lane_for};
 use cauldrun_core::MemStack;
 use std::panic::resume_unwind;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::thread;
 use std::time::Instant;
 
+#[allow(clippy::too_many_arguments)]
 fn run_inline_serial_range_core<F>(
     core: &SchedulerCore,
     n: usize,
@@ -30,6 +33,7 @@ fn run_inline_serial_range_core<F>(
     use_caller_stack: bool,
     record_autotune: bool,
     stop_on_cancel: bool,
+    abort_flag: Option<&AtomicBool>,
     f: &F,
 ) -> Result<(), Cancelled>
 where
@@ -53,13 +57,22 @@ where
             return;
         }
 
-        let mut ctx = TaskContext {
-            stack: MemStack::new(arena),
-            lane_id: 0,
-            is_fast_core: true,
-            cancel: &opts.cancel,
+        let mut invoke = || {
+            let mut ctx = TaskContext {
+                stack: MemStack::new(arena),
+                lane_id: 0,
+                is_fast_core: true,
+                cancel: &opts.cancel,
+            };
+            f(0, n, &mut ctx);
         };
-        f(0, n, &mut ctx);
+
+        if let Some(flag) = abort_flag {
+            with_scoped_abort_flag(flag, invoke);
+        } else {
+            invoke();
+        }
+
         core.stats.fast_tasks.fetch_add(n as u64, Ordering::Relaxed);
 
         if stop_on_cancel && opts.cancel.is_cancelled() {
@@ -125,10 +138,38 @@ pub(in crate::scheduler) fn par_for_each_range_core<F>(
     core: &Arc<SchedulerCore>,
     scheduler_opt: Option<&WorkScheduler>,
     n: usize,
+    opts: DispatchOptions,
+    allow_budgeted_nesting: bool,
+    stop_on_cancel: bool,
+    adaptive_grain: bool,
+    f: F,
+) -> Result<(), Cancelled>
+where
+    F: Fn(usize, usize, &mut TaskContext<'_>) + Sync,
+{
+    par_for_each_range_core_with_abort(
+        core,
+        scheduler_opt,
+        n,
+        opts,
+        allow_budgeted_nesting,
+        stop_on_cancel,
+        adaptive_grain,
+        None,
+        f,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(in crate::scheduler) fn par_for_each_range_core_with_abort<F>(
+    core: &Arc<SchedulerCore>,
+    scheduler_opt: Option<&WorkScheduler>,
+    n: usize,
     mut opts: DispatchOptions,
     allow_budgeted_nesting: bool,
     stop_on_cancel: bool,
     adaptive_grain: bool,
+    abort_flag: Option<&AtomicBool>,
     f: F,
 ) -> Result<(), Cancelled>
 where
@@ -216,6 +257,7 @@ where
             allow_budgeted_nesting,
             record_autotune,
             stop_on_cancel,
+            abort_flag,
             &f,
         );
     }
@@ -228,6 +270,7 @@ where
             allow_budgeted_nesting,
             record_autotune,
             stop_on_cancel,
+            abort_flag,
             &f,
         );
     };
@@ -416,6 +459,10 @@ where
         (active_outer_lanes / num_chunks).max(1)
     };
 
+    let exec_ctx = current_execution_context();
+    let effective_abort_flag =
+        abort_flag.map_or_else(current_scoped_abort_flag, std::ptr::from_ref);
+
     // SAFETY: slot state is `SLOT_RESERVED` with `in_flight == 0`, so we have exclusive access.
     unsafe {
         *slot.payload.get() = JobPayload {
@@ -434,6 +481,8 @@ where
             scratch_req: opts.scratch_req,
             priority: opts.priority,
             cancel: opts.cancel.clone(),
+            exec_ctx,
+            abort_flag: effective_abort_flag,
         };
     }
 

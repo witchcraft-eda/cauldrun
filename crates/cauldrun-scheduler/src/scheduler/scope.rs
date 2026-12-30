@@ -8,10 +8,14 @@ use super::WorkScheduler;
 use super::autotune::LocalityPolicy;
 use super::context::{
     CachePadded, CancelToken, DispatchOptions, JobPriority, TaskContext, current_ambient_cancel,
-    current_fission_budget, current_lane_cap, is_in_parallel_scope, with_ambient_context,
-    with_driver_arena,
+    current_fission_budget, current_lane_cap, current_scoped_abort_flag, is_in_parallel_scope,
+    with_ambient_context, with_driver_arena,
 };
 use super::deque::{EPOCH_ONE, EPOCH_SHIFT, JobPayload, JobSlot, SLOT_ACTIVE, SlotGuard};
+use super::exec_ctx::{
+    ExecutionContext, current_execution_context, is_current_exec_context_ptr,
+    with_execution_context,
+};
 use super::worker::{
     CurrentSchedulerGuard, SchedulerCore, current_thread_lane_for, current_worker_lane_for,
 };
@@ -21,7 +25,7 @@ use std::cell::UnsafeCell;
 use std::collections::VecDeque;
 use std::marker::PhantomData;
 use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
-use std::sync::atomic::{AtomicIsize, AtomicPtr, AtomicUsize, Ordering, fence};
+use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicPtr, AtomicUsize, Ordering, fence};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, ThreadId};
 
@@ -40,6 +44,7 @@ struct TaskHeader {
 #[repr(C)]
 struct TaskNode<F> {
     header: TaskHeader,
+    exec_ctx: Option<Arc<ExecutionContext>>,
     func: Option<F>,
 }
 
@@ -49,10 +54,27 @@ where
 {
     // SAFETY: `raw` was produced by `Box::into_raw(Box::new(TaskNode<F>))` with `header` at offset 0.
     let mut node = unsafe { Box::from_raw(raw.cast::<TaskNode<F>>()) };
+    let exec_ctx = node.exec_ctx.take();
     let func = node.func.take();
     drop(node);
 
-    if let Some(f) = func {
+    let Some(f) = func else {
+        return;
+    };
+
+    if let Some(ref task_ctx) = exec_ctx
+        && !is_current_exec_context_ptr(task_ctx)
+    {
+        with_execution_context(task_ctx, || {
+            let mut sub_ctx = TaskContext {
+                stack: ctx.stack,
+                lane_id: ctx.lane_id,
+                is_fast_core: ctx.is_fast_core,
+                cancel: task_ctx.cancel_token(),
+            };
+            f(&mut sub_ctx);
+        });
+    } else {
         f(ctx);
     }
 }
@@ -65,7 +87,7 @@ unsafe fn drop_task_node<F>(raw: *mut TaskHeader) {
 }
 
 #[inline]
-fn box_scope_task<'scope, F>(f: F) -> *mut TaskHeader
+fn box_scope_task<'scope, F>(f: F, exec_ctx: Option<Arc<ExecutionContext>>) -> *mut TaskHeader
 where
     F: FnOnce(&mut TaskContext<'_>) + Send + 'scope,
 {
@@ -74,6 +96,7 @@ where
             run: run_task_node::<F>,
             drop_only: drop_task_node::<F>,
         },
+        exec_ctx,
         func: Some(f),
     });
 
@@ -351,15 +374,19 @@ struct ScopeState {
     remaining: AtomicUsize,
     effective_cancel: CancelToken,
     priority: JobPriority,
+    exec_ctx: Option<Arc<ExecutionContext>>,
+    abort_flag: *const AtomicBool,
     inline_panic: Mutex<Option<Box<dyn Any + Send>>>,
 }
 
-// SAFETY: `core` points to the live `SchedulerCore` for the lifetime of `ScopeState`; all fields
-// are thread-safe or synchronized via `SlotGuard` join-before-drop.
+// SAFETY: `core` points to the live `SchedulerCore` for the lifetime of `ScopeState`; `abort_flag`
+// points to an `AtomicBool` outliving the enclosing scope; all other fields are thread-safe or
+// synchronized via `SlotGuard` join-before-drop.
 unsafe impl Send for ScopeState {}
 unsafe impl Sync for ScopeState {}
 
 impl ScopeState {
+    #[allow(clippy::too_many_arguments)]
     fn new(
         core: &SchedulerCore,
         driver_thread_id: ThreadId,
@@ -367,6 +394,8 @@ impl ScopeState {
         num_lanes: usize,
         priority: JobPriority,
         effective_cancel: CancelToken,
+        exec_ctx: Option<Arc<ExecutionContext>>,
+        abort_flag: *const AtomicBool,
     ) -> Self {
         let deques = (0..num_lanes.max(1))
             .map(|_| ChaseLevDeque::new())
@@ -383,6 +412,8 @@ impl ScopeState {
             remaining: AtomicUsize::new(0),
             effective_cancel,
             priority,
+            exec_ctx,
+            abort_flag,
             inline_panic: Mutex::new(None),
         }
     }
@@ -565,12 +596,14 @@ impl<'scope, 'env: 'scope> Scope<'scope, 'env> {
     where
         F: FnOnce(&mut TaskContext<'_>) + Send + 'scope,
     {
+        let task_exec_ctx = current_execution_context();
+
         if let Some(slot) = self.slot {
             if slot.stop.load(Ordering::Acquire) {
                 return;
             }
 
-            let raw = box_scope_task(f);
+            let raw = box_scope_task(f, task_exec_ctx);
 
             self.state.remaining.fetch_add(1, Ordering::AcqRel);
             self.state.push_task(self.core, raw);
@@ -596,23 +629,38 @@ impl<'scope, 'env: 'scope> Scope<'scope, 'env> {
             self.core.policy.worker_arena_bytes
         };
 
+        let inherited_ctx = task_exec_ctx.or_else(|| self.state.exec_ctx.clone());
+
         let outcome = catch_unwind(AssertUnwindSafe(|| {
-            with_ambient_context(
-                self.state.priority,
-                self.state.effective_cancel.clone(),
-                || {
-                    with_driver_arena(min_bytes, self.scratch_req, |arena| {
-                        let mut ctx = TaskContext {
-                            stack: MemStack::new(arena),
-                            lane_id: 0,
-                            is_fast_core: true,
-                            cancel: &self.state.effective_cancel,
-                        };
-                        f(&mut ctx);
-                        self.core.stats.fast_tasks.fetch_add(1, Ordering::Relaxed);
-                    });
-                },
-            );
+            let run_inline = |cancel: &CancelToken| {
+                with_driver_arena(min_bytes, self.scratch_req, |arena| {
+                    let mut ctx = TaskContext {
+                        stack: MemStack::new(arena),
+                        lane_id: 0,
+                        is_fast_core: true,
+                        cancel,
+                    };
+                    f(&mut ctx);
+                    self.core.stats.fast_tasks.fetch_add(1, Ordering::Relaxed);
+                });
+            };
+
+            if let Some(ref ec) = inherited_ctx {
+                with_execution_context(ec, || {
+                    let cancel = if matches!(self.state.effective_cancel, CancelToken::None) {
+                        ec.cancel_token()
+                    } else {
+                        &self.state.effective_cancel
+                    };
+                    run_inline(cancel);
+                });
+            } else {
+                with_ambient_context(
+                    self.state.priority,
+                    self.state.effective_cancel.clone(),
+                    || run_inline(&self.state.effective_cancel),
+                );
+            }
         }));
 
         if let Err(payload) = outcome {
@@ -748,6 +796,9 @@ impl WorkScheduler {
             LocalityPolicy::Auto | LocalityPolicy::AllDomains => {}
         }
 
+        let exec_ctx = current_execution_context();
+        let abort_flag = current_scoped_abort_flag();
+
         let state = ScopeState::new(
             &self.core,
             thread::current().id(),
@@ -755,6 +806,8 @@ impl WorkScheduler {
             fast_lanes,
             opts.priority,
             effective_cancel.clone(),
+            exec_ctx,
+            abort_flag,
         );
         let min_waker = if arbiter_leased_batch {
             reserved_super
@@ -851,6 +904,8 @@ impl WorkScheduler {
                 scratch_req: opts.scratch_req,
                 priority: opts.priority,
                 cancel: CancelToken::None,
+                exec_ctx: state.exec_ctx.clone(),
+                abort_flag: state.abort_flag,
             };
         }
 

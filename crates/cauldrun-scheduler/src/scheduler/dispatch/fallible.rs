@@ -1,7 +1,7 @@
 //! Fallible (`try_*`) parallel traversal, mapping, ordered reduction, and fork-join methods on [`Dispatch`].
 #![deny(unsafe_op_in_unsafe_fn)]
 
-use super::{AutoTuneTimer, CancelPolicy, Dispatch};
+use super::{AutoTuneTimer, CancelPolicy, Dispatch, run_with_exec_ctx};
 use crate::scheduler::SyncMutPtr;
 #[cfg(doc)]
 use crate::scheduler::WorkScheduler;
@@ -26,7 +26,17 @@ impl<'s, C> Dispatch<'s, C> {
     ///
     /// Returns the lowest-index error `E` produced by `f`, or the mapped cancellation error when
     /// [`Self::on_cancel`] is attached and the active [`CancelToken`] triggers.
-    pub fn try_for_each_index<E, F>(self, n: usize, f: F) -> Result<(), E>
+    pub fn try_for_each_index<E, F>(mut self, n: usize, f: F) -> Result<(), E>
+    where
+        E: Send,
+        C: CancelPolicy<E>,
+        F: Fn(usize, &mut TaskContext<'_>) -> Result<(), E> + Sync,
+    {
+        let exec_ctx = self.exec_ctx.take();
+        run_with_exec_ctx(exec_ctx.as_ref(), || self.try_for_each_index_inner(n, f))
+    }
+
+    fn try_for_each_index_inner<E, F>(self, n: usize, f: F) -> Result<(), E>
     where
         E: Send,
         C: CancelPolicy<E>,
@@ -277,7 +287,18 @@ impl<'s, C> Dispatch<'s, C> {
     /// # Errors
     ///
     /// Returns the lowest-index error `E` from `f` or the mapped cancellation error from [`Self::on_cancel`].
-    pub fn try_map_index<R, E, F>(self, n: usize, f: F) -> Result<Vec<R>, E>
+    pub fn try_map_index<R, E, F>(mut self, n: usize, f: F) -> Result<Vec<R>, E>
+    where
+        R: Send,
+        E: Send,
+        C: CancelPolicy<E>,
+        F: Fn(usize, &mut TaskContext<'_>) -> Result<R, E> + Sync,
+    {
+        let exec_ctx = self.exec_ctx.take();
+        run_with_exec_ctx(exec_ctx.as_ref(), || self.try_map_index_inner(n, f))
+    }
+
+    fn try_map_index_inner<R, E, F>(self, n: usize, f: F) -> Result<Vec<R>, E>
     where
         R: Send,
         E: Send,
@@ -402,6 +423,28 @@ impl<'s, C> Dispatch<'s, C> {
     /// Returns the lowest-chunk-index error `E` from `fold`, or the mapped cancellation error
     /// when [`Self::on_cancel`] is attached and the active [`CancelToken`] triggers.
     pub fn try_reduce_ordered_index<T, E, Id, Fold, Comb>(
+        mut self,
+        n: usize,
+        chunk_len: usize,
+        identity: Id,
+        fold: Fold,
+        combine: Comb,
+    ) -> Result<T, E>
+    where
+        T: Send,
+        E: Send,
+        C: CancelPolicy<E>,
+        Id: Fn() -> T + Sync,
+        Fold: Fn(T, usize, &mut TaskContext<'_>) -> Result<T, E> + Sync,
+        Comb: Fn(T, T) -> T,
+    {
+        let exec_ctx = self.exec_ctx.take();
+        run_with_exec_ctx(exec_ctx.as_ref(), || {
+            self.try_reduce_ordered_index_inner(n, chunk_len, identity, fold, combine)
+        })
+    }
+
+    fn try_reduce_ordered_index_inner<T, E, Id, Fold, Comb>(
         self,
         n: usize,
         chunk_len: usize,
@@ -575,7 +618,20 @@ impl<'s, C> Dispatch<'s, C> {
     ///
     /// Returns `left`'s error if `left` fails, otherwise `right`'s error, or the mapped
     /// cancellation error when [`Self::on_cancel`] is attached and cancellation triggers.
-    pub fn try_join<A, B, E, FA, FB>(self, left: FA, right: FB) -> Result<(A, B), E>
+    pub fn try_join<A, B, E, FA, FB>(mut self, left: FA, right: FB) -> Result<(A, B), E>
+    where
+        A: Send,
+        B: Send,
+        E: Send,
+        C: CancelPolicy<E>,
+        FA: FnOnce() -> Result<A, E> + Send,
+        FB: FnOnce() -> Result<B, E> + Send,
+    {
+        let exec_ctx = self.exec_ctx.take();
+        run_with_exec_ctx(exec_ctx.as_ref(), || self.try_join_inner(left, right))
+    }
+
+    fn try_join_inner<A, B, E, FA, FB>(self, left: FA, right: FB) -> Result<(A, B), E>
     where
         A: Send,
         B: Send,
