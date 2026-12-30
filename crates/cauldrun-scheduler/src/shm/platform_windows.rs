@@ -19,6 +19,33 @@ impl PlatformShm {
         Self::create(clean_name, byte_len)
     }
 
+    pub(super) fn create_aligned(
+        clean_name: &str,
+        byte_len: usize,
+        align: usize,
+    ) -> Result<Self, ShmError> {
+        // Win32 `MapViewOfFile` base addresses are guaranteed 64 KiB aligned (`>= 16 KiB`).
+        if !align.is_power_of_two() || align > 65_536 {
+            return Err(ShmError::InvalidArgument {
+                message: format!("unsupported Windows SHM alignment {align}"),
+            });
+        }
+        Self::create(clean_name, byte_len)
+    }
+
+    pub(super) fn open_aligned(
+        clean_name: &str,
+        byte_len: usize,
+        align: usize,
+    ) -> Result<Self, ShmError> {
+        if !align.is_power_of_two() || align > 65_536 {
+            return Err(ShmError::InvalidArgument {
+                message: format!("unsupported Windows SHM alignment {align}"),
+            });
+        }
+        Self::open(clean_name, byte_len)
+    }
+
     pub(super) fn create(clean_name: &str, byte_len: usize) -> Result<Self, ShmError> {
         use std::ffi::c_void;
 

@@ -64,11 +64,27 @@ fn advise_unix_bulk_pages(_ptr: *mut std::ffi::c_void, _byte_len: usize) -> bool
 
 impl PlatformShm {
     pub(super) fn create(clean_name: &str, byte_len: usize) -> Result<Self, ShmError> {
-        Self::open_inner(clean_name, byte_len, true, true)
+        Self::open_inner(clean_name, byte_len, true, true, 1)
     }
 
     pub(super) fn open(clean_name: &str, byte_len: usize) -> Result<Self, ShmError> {
-        Self::open_inner(clean_name, byte_len, false, false)
+        Self::open_inner(clean_name, byte_len, false, false, 1)
+    }
+
+    pub(super) fn create_aligned(
+        clean_name: &str,
+        byte_len: usize,
+        align: usize,
+    ) -> Result<Self, ShmError> {
+        Self::open_inner(clean_name, byte_len, true, true, align)
+    }
+
+    pub(super) fn open_aligned(
+        clean_name: &str,
+        byte_len: usize,
+        align: usize,
+    ) -> Result<Self, ShmError> {
+        Self::open_inner(clean_name, byte_len, false, false, align)
     }
 
     pub(super) fn open_or_create(
@@ -80,7 +96,7 @@ impl PlatformShm {
         use std::mem::ManuallyDrop;
         use std::os::fd::FromRawFd;
 
-        match Self::open_inner(clean_name, byte_len, true, unlink_on_drop) {
+        match Self::open_inner(clean_name, byte_len, true, unlink_on_drop, 1) {
             Ok(created) => return Ok(created),
             Err(_) => {
                 // Fall through to open an already-existing segment (typical path once created).
@@ -189,6 +205,7 @@ impl PlatformShm {
         byte_len: usize,
         create: bool,
         unlink_on_drop: bool,
+        align: usize,
     ) -> Result<Self, ShmError> {
         use std::ffi::{CString, c_char, c_int, c_uint, c_void};
 
@@ -213,9 +230,18 @@ impl PlatformShm {
         #[cfg(not(any(target_os = "macos", target_os = "linux")))]
         const O_EXCL: c_int = 0x0800;
 
+        const PROT_NONE: c_int = 0x0;
         const PROT_READ: c_int = 0x1;
         const PROT_WRITE: c_int = 0x2;
         const MAP_SHARED: c_int = 0x1;
+        const MAP_PRIVATE: c_int = 0x2;
+        const MAP_FIXED: c_int = 0x10;
+        #[cfg(target_os = "macos")]
+        const MAP_ANON: c_int = 0x1000;
+        #[cfg(target_os = "linux")]
+        const MAP_ANON: c_int = 0x20;
+        #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+        const MAP_ANON: c_int = 0x1000;
 
         #[cfg_attr(target_os = "linux", link(name = "rt"))]
         unsafe extern "C" {
@@ -232,6 +258,7 @@ impl PlatformShm {
                 fd: c_int,
                 offset: i64,
             ) -> *mut c_void;
+            fn munmap(addr: *mut c_void, len: usize) -> c_int;
             fn close(fd: c_int) -> c_int;
         }
 
@@ -282,19 +309,115 @@ impl PlatformShm {
             }
         }
 
-        // SAFETY: Mapping `byte_len` bytes from offset 0 of valid shared-memory `fd`.
-        let mapped = unsafe {
-            mmap(
-                std::ptr::null_mut(),
-                byte_len,
-                PROT_READ | PROT_WRITE,
-                MAP_SHARED,
-                fd,
-                0,
-            )
-        };
-
         let map_failed = (!0usize) as *mut c_void;
+        let page = crate::memory::os_page_size();
+        let mapped = if align > page {
+            let Some(reserve_len) = byte_len.checked_add(align) else {
+                // SAFETY: Clean up fd and unlinked segment on overflow.
+                unsafe {
+                    close(fd);
+                    if create {
+                        shm_unlink(posix_name.as_ptr());
+                    }
+                }
+                return Err(ShmError::InvalidArgument {
+                    message: "aligned SHM reservation overflows usize".into(),
+                });
+            };
+
+            // SAFETY: Reserve `byte_len + align` bytes of `PROT_NONE` VA space to find an
+            // `align`-aligned base address (used on 4 KiB-page hosts for 16 KiB-aligned pools).
+            let reserve_base = unsafe {
+                mmap(
+                    std::ptr::null_mut(),
+                    reserve_len,
+                    PROT_NONE,
+                    MAP_PRIVATE | MAP_ANON,
+                    -1,
+                    0,
+                )
+            };
+
+            if reserve_base.is_null() || reserve_base == map_failed {
+                let err = std::io::Error::last_os_error();
+                // SAFETY: Clean up fd and unlinked segment on reservation failure.
+                unsafe {
+                    close(fd);
+                    if create {
+                        shm_unlink(posix_name.as_ptr());
+                    }
+                }
+                return Err(ShmError::OsError {
+                    message: format!("aligned reserve mmap(`/{clean_name}`) failed: {err}"),
+                });
+            }
+
+            let base_addr = reserve_base.addr();
+            let aligned_addr = base_addr
+                .checked_next_multiple_of(align)
+                .unwrap_or(base_addr);
+            let prefix = aligned_addr - base_addr;
+            let suffix = reserve_len - prefix - byte_len;
+            // SAFETY: `aligned_ptr` lies within `[reserve_base, reserve_base + reserve_len)`.
+            let aligned_ptr = unsafe { reserve_base.cast::<u8>().add(prefix).cast::<c_void>() };
+
+            // SAFETY: Overmap the aligned interior `[aligned_ptr, aligned_ptr + byte_len)` with
+            // the shared-memory file descriptor, then release unused prefix/suffix slivers.
+            let fixed = unsafe {
+                mmap(
+                    aligned_ptr,
+                    byte_len,
+                    PROT_READ | PROT_WRITE,
+                    MAP_SHARED | MAP_FIXED,
+                    fd,
+                    0,
+                )
+            };
+
+            if fixed.is_null() || fixed == map_failed {
+                let err = std::io::Error::last_os_error();
+                // SAFETY: Release full reservation, fd, and segment on failure.
+                unsafe {
+                    munmap(reserve_base, reserve_len);
+                    close(fd);
+                    if create {
+                        shm_unlink(posix_name.as_ptr());
+                    }
+                }
+                return Err(ShmError::OsError {
+                    message: format!("aligned MAP_FIXED mmap(`/{clean_name}`) failed: {err}"),
+                });
+            }
+
+            if prefix > 0 {
+                // SAFETY: Release unused leading reservation pages.
+                unsafe {
+                    munmap(reserve_base, prefix);
+                }
+            }
+
+            if suffix > 0 {
+                // SAFETY: Release unused trailing reservation pages.
+                unsafe {
+                    let tail = aligned_ptr.cast::<u8>().add(byte_len).cast::<c_void>();
+                    munmap(tail, suffix);
+                }
+            }
+
+            fixed
+        } else {
+            // SAFETY: Mapping `byte_len` bytes from offset 0 of valid shared-memory `fd`.
+            unsafe {
+                mmap(
+                    std::ptr::null_mut(),
+                    byte_len,
+                    PROT_READ | PROT_WRITE,
+                    MAP_SHARED,
+                    fd,
+                    0,
+                )
+            }
+        };
         if mapped.is_null() || mapped == map_failed {
             let err = std::io::Error::last_os_error();
             // SAFETY: Clean up fd and unlinked segment on mapping failure.

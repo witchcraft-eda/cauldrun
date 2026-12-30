@@ -4,9 +4,11 @@
 #![deny(unsafe_op_in_unsafe_fn)]
 
 pub mod arbiter;
+pub mod cache;
 pub mod calibrate;
 pub mod checkpoint;
 pub mod idle;
+pub mod jit;
 pub mod memory;
 mod partition;
 pub mod policy;
@@ -25,6 +27,14 @@ pub use arbiter::{
     DEFAULT_METAL_SLICE_BUDGET_US, DEFAULT_METAL_SLICE_PACE_US, DesktopGpuYieldGuard,
     DesktopGpuYieldState, HardwareArbiter, InteractiveLease, InteractiveLeaseGuard,
     register_desktop_gpu_yield_probe,
+};
+pub use cache::{
+    CACHE_NS_FFT_WISDOM, CACHE_NS_GFC1, CACHE_NS_GSD1, CACHE_NS_HARDWARE_WISDOM, CACHE_NS_HSACO,
+    CACHE_NS_MTL_BINARY_ARCHIVE, CACHE_NS_PV_DAG, CACHE_NS_SYMBOLIC_LU, ChecksumVerifyMode,
+    DEFAULT_MMAP_CACHE_MAX_BYTES, DEFAULT_MMAP_CACHE_MAX_ENTRIES,
+    DEFAULT_MMAP_CACHE_MAX_WARM_MAPPINGS, MMAP_CACHE_HEADER_BYTES, MMAP_CACHE_MAGIC,
+    MMAP_CACHE_VERSION, MmapCacheConfig, MmapCacheEntry, MmapCacheError, MmapCacheStats,
+    MmapDiskCache, compute_cache_key,
 };
 pub use calibrate::{
     GpuCalibrationMetrics, HOST_PROFILE_SCHEMA_VERSION, HostProfile, calibrate_host_cpu,
@@ -45,6 +55,10 @@ pub use idle::{
     detect_linux_rapl_power_limit_uw, parse_linux_gpu_busy_percent, parse_linux_rapl_uw,
     parse_windows_gpu_engine_busy_pct, sample_host_idle_telemetry, system_idle_duration,
 };
+pub use jit::{
+    CodeAllocation, CodeArena, CodeArenaConfig, CodeArenaStats, CodeArenaTracker, CodeRegion,
+    DEFAULT_CODE_SLAB_BYTES, JitError,
+};
 pub use memory::{
     HUGE_PAGE_THRESHOLD_BYTES, NumaBuffer, available_system_memory_bytes, first_touch_chunk_bytes,
     os_page_size, parse_linux_meminfo_available_bytes, system_memory_budget,
@@ -64,7 +78,10 @@ pub use scheduler::{
     try_yield_one_pending_task, with_ambient_context, with_lane_cap, with_serial_scope,
 };
 pub use shm::{
-    MAX_SHM_NAME_LEN, ShmArbiter, ShmBulkArena, ShmRegion, ShmRing, shared_clock_now_ns,
+    MAX_SHM_NAME_LEN, SHM_PINNED_PAGE_ALIGN, SHM_PINNED_POOL_MAGIC, SHM_PINNED_POOL_VERSION,
+    ShmArbiter, ShmBulkArena, ShmPinnedPool, ShmPinnedPoolLayout, ShmPinnedReadGuard,
+    ShmPinnedTicket, ShmPinnedWriteGuard, ShmRegion, ShmRing, checked_shm_pinned_pool_layout,
+    shared_clock_now_ns,
 };
 pub use sme2::{
     Sme2Governor, Sme2Permit, Sme2StatsSnapshot, Sme2StreamingRegion, enter_streaming_region,
