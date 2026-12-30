@@ -17,6 +17,7 @@ pub mod sandbox;
 pub mod scheduler;
 pub mod shm;
 pub mod sme2;
+pub mod stream;
 pub mod thermal;
 pub mod topology;
 pub mod trace;
@@ -71,11 +72,12 @@ pub use sandbox::{
 };
 pub use scheduler::{
     CachePadded, CancelPolicy, CancelScope, CancelToken, Cancelled, Dispatch, DispatchOptions,
-    GenerationEpoch, JobPriority, LaneDispatch, LocalityPolicy, MapCancel, NoCancel,
-    SchedulerPartition, SchedulerStatsSnapshot, Scope, TaskContext, WorkScheduler,
-    current_ambient_cancel, current_ambient_priority, current_lane_cap, current_nested_lane_budget,
-    global_lane_cap, is_ambient_cancelled, is_in_parallel_scope, set_global_lane_cap,
-    try_yield_one_pending_task, with_ambient_context, with_lane_cap, with_serial_scope,
+    ExecutionContext, GenerationEpoch, JobPriority, LaneDispatch, LocalityPolicy, MapCancel,
+    NoCancel, SchedulerPartition, SchedulerStatsSnapshot, Scope, TaskContext, WorkScheduler,
+    current_ambient_cancel, current_ambient_priority, current_execution_context, current_lane_cap,
+    current_nested_lane_budget, global_lane_cap, is_ambient_cancelled, is_in_parallel_scope,
+    set_global_lane_cap, try_with_current_execution_context, try_yield_one_pending_task,
+    with_ambient_context, with_execution_context, with_lane_cap, with_serial_scope,
 };
 pub use shm::{
     MAX_SHM_NAME_LEN, SHM_PINNED_PAGE_ALIGN, SHM_PINNED_POOL_MAGIC, SHM_PINNED_POOL_VERSION,
@@ -87,6 +89,12 @@ pub use sme2::{
     Sme2Governor, Sme2Permit, Sme2StatsSnapshot, Sme2StreamingRegion, enter_streaming_region,
     enter_streaming_region_with_hooks, is_sme2_streaming_active, sme2_streaming_depth,
     try_enter_streaming_region,
+};
+pub use stream::{
+    BoundedChannel, LatestReader, LatestSlot, LatestWriter, PipelineNode, ProducerNode,
+    RawStageNode, StreamPipeline, StreamPipelineOutcome, StreamReceiver, StreamRecvError,
+    StreamSendError, StreamSender, StreamTryRecvError, StreamTrySendError, TransformNode,
+    bounded_channel, latest_slot,
 };
 pub use thermal::{
     HostPowerSource, ThermalState, detect_power_source, detect_thermal_state,

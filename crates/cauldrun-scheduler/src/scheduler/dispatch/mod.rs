@@ -9,6 +9,7 @@
 mod fallible;
 mod lane;
 mod ops;
+mod race;
 
 #[cfg(test)]
 mod tests;
@@ -21,9 +22,11 @@ use super::autotune::{
 #[cfg(doc)]
 use super::context::TaskContext;
 use super::context::{CancelToken, DispatchOptions, JobPriority, current_ambient_cancel};
+use super::exec_ctx::{ExecutionContext, is_current_exec_context_ptr, with_execution_context};
 use super::worker::current_thread_lane_for;
 use cauldrun_core::StackReq;
 use std::panic::Location;
+use std::sync::Arc;
 use std::time::Instant;
 
 mod sealed {
@@ -88,6 +91,7 @@ pub struct Dispatch<'s, C = NoCancel> {
     explicit_max_lanes: bool,
     explicit_est_us: bool,
     auto_tune_site: Option<usize>,
+    exec_ctx: Option<Arc<ExecutionContext>>,
     cancel_policy: C,
 }
 
@@ -179,6 +183,30 @@ impl<'s> Dispatch<'s, NoCancel> {
             explicit_max_lanes,
             explicit_est_us,
             auto_tune_site: None,
+            exec_ctx: None,
+            cancel_policy: NoCancel,
+        }
+    }
+
+    #[inline]
+    pub(super) fn new_with_context(
+        scheduler: &'s WorkScheduler,
+        ctx: &Arc<ExecutionContext>,
+    ) -> Self {
+        let opts = ctx.to_dispatch_options();
+        let explicit_max_lanes = opts.max_lanes.is_some();
+
+        Self {
+            scheduler,
+            opts,
+            min_len: 2,
+            force_serial: false,
+            locality: LocalityPolicy::Auto,
+            explicit_grain: false,
+            explicit_max_lanes,
+            explicit_est_us: false,
+            auto_tune_site: None,
+            exec_ctx: Some(Arc::clone(ctx)),
             cancel_policy: NoCancel,
         }
     }
@@ -199,6 +227,7 @@ impl<'s> Dispatch<'s, NoCancel> {
             explicit_max_lanes: false,
             explicit_est_us: false,
             auto_tune_site: Some(location_key(caller)),
+            exec_ctx: None,
             cancel_policy: NoCancel,
         }
     }
@@ -338,10 +367,24 @@ impl<'s, C> Dispatch<'s, C> {
             explicit_max_lanes: self.explicit_max_lanes,
             explicit_est_us: self.explicit_est_us,
             auto_tune_site: self.auto_tune_site,
+            exec_ctx: self.exec_ctx,
             cancel_policy: MapCancel(make_err),
         }
     }
+}
 
+#[inline]
+pub(super) fn run_with_exec_ctx<R>(
+    exec_ctx: Option<&Arc<ExecutionContext>>,
+    f: impl FnOnce() -> R,
+) -> R {
+    match exec_ctx {
+        Some(ctx) if !is_current_exec_context_ptr(ctx) => with_execution_context(ctx, f),
+        _ => f(),
+    }
+}
+
+impl<'s, C> Dispatch<'s, C> {
     /// Attach a lazy reusable per-lane state initializer for fallible parallel loops.
     #[must_use]
     #[inline]

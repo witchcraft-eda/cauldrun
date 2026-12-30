@@ -1,7 +1,7 @@
 //! Per-lane reusable state ([`LaneDispatch`]) fallible parallel map and traversal methods.
 #![deny(unsafe_op_in_unsafe_fn)]
 
-use super::{AutoTuneTimer, CancelPolicy, LaneDispatch, MapCancel};
+use super::{AutoTuneTimer, CancelPolicy, LaneDispatch, MapCancel, run_with_exec_ctx};
 use crate::scheduler::SyncMutPtr;
 use crate::scheduler::context::{
     CachePadded, DispatchOptions, TaskContext, is_in_parallel_scope, with_ambient_context,
@@ -32,7 +32,20 @@ impl<'s, Init, C> LaneDispatch<'s, Init, C> {
     ///
     /// Returns the lowest-index error `E` from `init_lane` or `f`, or the mapped cancellation
     /// error when [`Self::on_cancel`] is attached and cancellation triggers.
-    pub fn try_map_index<S, R, E, F>(self, n: usize, f: F) -> Result<Vec<R>, E>
+    pub fn try_map_index<S, R, E, F>(mut self, n: usize, f: F) -> Result<Vec<R>, E>
+    where
+        S: Send,
+        R: Send,
+        E: Send,
+        C: CancelPolicy<E>,
+        Init: Fn() -> Result<S, E> + Sync,
+        F: Fn(usize, &mut S, &mut TaskContext<'_>) -> Result<R, E> + Sync,
+    {
+        let exec_ctx = self.dispatch.exec_ctx.take();
+        run_with_exec_ctx(exec_ctx.as_ref(), || self.try_map_index_inner(n, f))
+    }
+
+    fn try_map_index_inner<S, R, E, F>(self, n: usize, f: F) -> Result<Vec<R>, E>
     where
         S: Send,
         R: Send,
@@ -98,7 +111,19 @@ impl<'s, Init, C> LaneDispatch<'s, Init, C> {
     ///
     /// Returns the lowest-index error `E` from `init_lane` or `f`, or the mapped cancellation
     /// error when [`Self::on_cancel`] is attached and cancellation triggers.
-    pub fn try_for_each_index<S, E, F>(self, n: usize, f: F) -> Result<(), E>
+    pub fn try_for_each_index<S, E, F>(mut self, n: usize, f: F) -> Result<(), E>
+    where
+        S: Send,
+        E: Send,
+        C: CancelPolicy<E>,
+        Init: Fn() -> Result<S, E> + Sync,
+        F: Fn(usize, &mut S, &mut TaskContext<'_>) -> Result<(), E> + Sync,
+    {
+        let exec_ctx = self.dispatch.exec_ctx.take();
+        run_with_exec_ctx(exec_ctx.as_ref(), || self.try_for_each_index_inner(n, f))
+    }
+
+    fn try_for_each_index_inner<S, E, F>(self, n: usize, f: F) -> Result<(), E>
     where
         S: Send,
         E: Send,

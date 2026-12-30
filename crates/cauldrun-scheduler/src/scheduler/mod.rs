@@ -11,6 +11,7 @@ mod autotune;
 mod context;
 mod deque;
 mod dispatch;
+mod exec_ctx;
 mod scope;
 mod worker;
 
@@ -24,6 +25,10 @@ pub use context::{
 };
 pub use deque::SchedulerPartition;
 pub use dispatch::{CancelPolicy, Dispatch, LaneDispatch, MapCancel, NoCancel};
+pub use exec_ctx::{
+    ExecutionContext, current_execution_context, try_with_current_execution_context,
+    with_execution_context,
+};
 pub use scope::Scope;
 pub(crate) use worker::current_thread_cluster_id;
 pub use worker::try_yield_one_pending_task;
@@ -591,6 +596,15 @@ impl WorkScheduler {
     #[inline]
     pub fn dispatch(&self, opts: DispatchOptions) -> Dispatch<'_> {
         Dispatch::new(self, opts)
+    }
+
+    /// Start a fluent parallel [`Dispatch`] builder bound to a unified [`ExecutionContext`],
+    /// inheriting its priority, cancellation/deadline, lane cap, pause barrier, and memory
+    /// budget across the driver and every participating worker lane.
+    #[must_use]
+    #[inline]
+    pub fn with_context(&self, ctx: &Arc<ExecutionContext>) -> Dispatch<'_> {
+        Dispatch::new_with_context(self, ctx)
     }
 
     /// Start a fluent `Lane 0 Interactive` (`fast_cores_only`) [`Dispatch`] builder.
