@@ -23,6 +23,8 @@ mod panel_cache;
 mod policy;
 mod protocol;
 mod pull;
+pub mod sandbox;
+pub mod simtest;
 mod tls;
 mod worker;
 
@@ -77,6 +79,15 @@ pub use protocol::{
 pub use pull::{
     ClusterRoutingOptions, CostTierPolicy, PoliteWorkstationConfig, PullCoordinator, PullWorker,
     StragglerPolicy,
+};
+pub use sandbox::{
+    ENV_SANDBOX_ROLE, ENV_SHM_BULK_BYTES, ENV_SHM_BULK_NAME, ENV_SHM_RING_NAME, SandboxBackend,
+    SandboxError, SandboxProfile, SandboxedChild, SandboxedCommand, WorkerSandboxPolicy,
+    WorkerSandboxRole, confine_current_process, current_sandbox_backend, spawn_sandboxed,
+};
+pub use simtest::{
+    DEFAULT_SIM_BASE_EPOCH_S, SimClock, SimCluster, SimDagRunReport, SimFaultEvent, SimFaultKind,
+    SimFaultProfile, SimRng, SimWorkerSpec,
 };
 pub use tls::{
     ATTESTED_CLAIMS_OID, CertRevocationList, NodeTlsIdentity, build_coordinator_server_config,
@@ -201,6 +212,10 @@ pub enum ClusterError {
         /// Diagnostic explaining the cycle.
         message: String,
     },
+
+    /// OS-enforced process sandbox validation or confinement failure.
+    #[error("cluster sandbox error: {0}")]
+    Sandbox(#[from] SandboxError),
 }
 
 #[cfg(doctest)]
