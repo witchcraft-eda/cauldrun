@@ -14,6 +14,9 @@ use crate::dag::{
     DagExecutionReport, DagNode, DagNodeOutput, DagNodeReceipt, DagSpec, TaskReceiptCache,
     canonical_policy_digest, compute_dag_action_key,
 };
+use crate::dag_adaptive::{
+    AdaptiveDagAction, AdaptiveDagReport, AdaptiveDagState, AdaptiveWaveSnapshot,
+};
 use crate::policy::{
     ArtifactPolicy, AttestedClaims, AttestedIdentity, DefaultPolicyEngine, PolicyEngine,
     PowerThermalHysteresis, PowerThermalHysteresisConfig, PowerThermalSnapshot, ThermalPressure,
@@ -498,6 +501,59 @@ impl SimDagRunReport {
     }
 }
 
+/// Complete report returned by [`SimCluster::run_adaptive_dag`] including dynamic `Ask/Tell`
+/// rounds, skipped/early-exit telemetry, full fault trace, invariant counters, and canonical
+/// replay digest.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SimAdaptiveDagRunReport {
+    /// 64-bit simulation seed governing this run.
+    pub seed: u64,
+    /// Adaptive DAG execution report (receipts, cache hits, skipped nodes, early-exit reason,
+    /// rounds executed, and dynamically appended node count).
+    pub adaptive_report: AdaptiveDagReport,
+    /// Ordered trace of all injected faults and recovery transitions.
+    pub events: Vec<SimFaultEvent>,
+    /// Total dispatch attempts issued across all executed DAG nodes.
+    pub total_attempts: usize,
+    /// Total retries performed after injected faults.
+    pub total_retries: usize,
+    /// Count of stale/late speculative completions fenced off before duplicate commit.
+    pub duplicate_commits_prevented: usize,
+    /// Count of non-skipped DAG nodes missing outputs or CAS blobs (invariant: `0`).
+    pub lost_outputs: usize,
+    /// Count of DAG nodes committed more than once or committed while skipped (invariant: `0`).
+    pub duplicated_outputs: usize,
+    /// Final coordinator virtual clock timestamp in milliseconds.
+    pub final_clock_ms: u64,
+    /// Canonical SHA-256 digest over seed, adaptive report, counters, and full [`Self::events`].
+    pub replay_digest: BlobDigest,
+}
+
+impl SimAdaptiveDagRunReport {
+    /// Count how many events of `kind` occurred during this simulated adaptive run.
+    pub fn fault_count(&self, kind: SimFaultKind) -> usize {
+        self.events.iter().filter(|e| e.kind == kind).count()
+    }
+
+    /// Count total injected faults across all 5 primary fault classes.
+    pub fn total_injected_faults(&self) -> usize {
+        self.events
+            .iter()
+            .filter(|e| {
+                matches!(
+                    e.kind,
+                    SimFaultKind::WorkerDrop
+                        | SimFaultKind::PauseBarrierThermalStall
+                        | SimFaultKind::PartialWriteOrDigestCorruption
+                        | SimFaultKind::TlsCertExpired
+                        | SimFaultKind::TlsCertRevoked
+                        | SimFaultKind::ClockSkewInjected
+                )
+            })
+            .count()
+    }
+}
+
 struct SimWorkerState {
     spec: SimWorkerSpec,
     online: bool,
@@ -796,339 +852,20 @@ impl SimCluster {
         let mut receipts: BTreeMap<String, DagNodeReceipt> = BTreeMap::new();
         let mut commit_counts: BTreeMap<String, u32> = BTreeMap::new();
         let mut events: Vec<SimFaultEvent> = Vec::new();
-        let mut cache_hits = 0usize;
-        let mut executed_nodes = 0usize;
-        let mut total_attempts = 0usize;
-        let mut total_retries = 0usize;
-        let mut duplicate_commits_prevented = 0usize;
-
-        struct PendingNode<'a> {
-            node: &'a DagNode,
-            effective_policy: ArtifactPolicy,
-            policy_digest: BlobDigest,
-            resolved_inputs: Vec<BlobDigest>,
-            action_key: BlobDigest,
-            attempts: u32,
-            generation: u64,
-            saved_checkpoint: Option<BlobDigest>,
-            stale_in_flight: Vec<(String, u64)>,
-        }
+        let mut counters = SimRunCounters::default();
 
         for wave in waves {
-            if cancel.is_cancelled() {
-                events.push(SimFaultEvent {
-                    at_ms: self.clock.now_ms(),
-                    kind: SimFaultKind::TaskCancelled,
-                    worker_id: None,
-                    node_id: None,
-                    attempt: 0,
-                    detail: "DAG cancelled at wave boundary".into(),
-                });
-                return Err(ClusterError::Cancelled);
-            }
+            let wave_nodes: Vec<&DagNode> = wave.into_iter().map(|i| &dag.nodes[i]).collect();
 
-            let mut pending: VecDeque<PendingNode<'_>> = VecDeque::with_capacity(wave.len());
-
-            for node_idx in wave {
-                let node = &dag.nodes[node_idx];
-                let effective_policy = self.policy_engine.effective_policy(&node.policies)?;
-                let policy_digest = canonical_policy_digest(&effective_policy);
-                let resolved_inputs = resolve_node_inputs(node, &receipts);
-                let action_key = compute_dag_action_key(
-                    node.tool_digest,
-                    &resolved_inputs,
-                    &node.target_triple,
-                    policy_digest,
-                    &node.params,
-                );
-
-                if let Some(mut hit) = self
-                    .receipt_cache
-                    .get_verified(&action_key, self.cas.as_ref())
-                {
-                    hit.node_id = node.id.clone();
-                    cache_hits += 1;
-                    receipts.insert(node.id.clone(), hit);
-                    *commit_counts.entry(node.id.clone()).or_insert(0) += 1;
-                    continue;
-                }
-
-                pending.push_back(PendingNode {
-                    node,
-                    effective_policy,
-                    policy_digest,
-                    resolved_inputs,
-                    action_key,
-                    attempts: 0,
-                    generation: 0,
-                    saved_checkpoint: None,
-                    stale_in_flight: Vec::new(),
-                });
-            }
-
-            while let Some(mut item) = pending.pop_front() {
-                if cancel.is_cancelled() {
-                    events.push(SimFaultEvent {
-                        at_ms: self.clock.now_ms(),
-                        kind: SimFaultKind::TaskCancelled,
-                        worker_id: None,
-                        node_id: Some(item.node.id.clone()),
-                        attempt: item.attempts,
-                        detail: "DAG cancelled before chunk dispatch".into(),
-                    });
-                    return Err(ClusterError::Cancelled);
-                }
-
-                let tick_ms = 1 + self.rng.gen_range_u64(4);
-                self.clock.advance_ms(tick_ms);
-                self.process_scheduled_recoveries(&mut events);
-
-                self.maybe_inject_clock_skew(&mut events);
-                self.maybe_inject_cert_fault(&item.effective_policy, &mut events);
-
-                let worker_idx = match self.select_worker(&item.effective_policy, &mut events) {
-                    Some(idx) => idx,
-                    None => {
-                        return Err(ClusterError::NoEligibleWorkers {
-                            message: format!(
-                                "no eligible simulated workers remain for DAG node `{}`",
-                                item.node.id
-                            ),
-                        });
-                    }
-                };
-
-                item.attempts += 1;
-                item.generation += 1;
-                total_attempts += 1;
-
-                if item.attempts > self.faults.max_retries_per_node.saturating_add(1) {
-                    return Err(ClusterError::RetriesExhausted {
-                        chunk_id: total_attempts as u64,
-                        attempts: item.attempts - 1,
-                    });
-                }
-
-                let worker_id = self.workers[worker_idx].spec.node_id.clone();
-
-                // Phase 1: TLS 1.3 mTLS session verification (CRL + Ed25519 + expiry + clock skew).
-                if !self.verify_worker_session_and_skew(
-                    worker_idx,
-                    &item.node.id,
-                    item.attempts,
-                    &mut events,
-                ) {
-                    total_retries += 1;
-                    events.push(SimFaultEvent {
-                        at_ms: self.clock.now_ms(),
-                        kind: SimFaultKind::TaskRedistributed,
-                        worker_id: Some(worker_id),
-                        node_id: Some(item.node.id.clone()),
-                        attempt: item.attempts,
-                        detail: "redistributed after TLS/CRL or clock-skew rejection".into(),
-                    });
-                    pending.push_back(item);
-                    continue;
-                }
-
-                // Phase 2: Workstation PauseBarrier / thermal-battery stall injection.
-                if self.rng.hit_bps(self.faults.pause_barrier_stall_bps) {
-                    let now_ms = self.clock.now_ms();
-                    let stall_ms = self.faults.stall_duration_ms.max(1);
-                    let w = &mut self.workers[worker_idx];
-
-                    let gen_id = w.pause_barrier.request_pause();
-                    let thermal = if (self.rng.next_u64() & 1) == 0 {
-                        ThermalPressure::Serious
-                    } else {
-                        ThermalPressure::Critical
-                    };
-                    let snap = PowerThermalSnapshot::battery(Some(32), thermal, now_ms);
-                    w.power_snapshot = snap;
-                    w.spec.capabilities = w.spec.capabilities.clone().with_power_thermal(snap);
-                    let pacing = w.hysteresis.evaluate(snap);
-                    w.stalled_until_ms = now_ms.saturating_add(stall_ms);
-                    w.faults_experienced += 1;
-
-                    let ckpt = compute_checkpoint_digest(&item.node.id, item.attempts, self.seed);
-                    item.saved_checkpoint = Some(ckpt);
-
-                    events.push(SimFaultEvent {
-                        at_ms: now_ms,
-                        kind: SimFaultKind::PauseBarrierThermalStall,
-                        worker_id: Some(worker_id.clone()),
-                        node_id: Some(item.node.id.clone()),
-                        attempt: item.attempts,
-                        detail: format!(
-                            "PauseBarrier gen={gen_id} thermal={} pacing={pacing:?} checkpoint={ckpt}",
-                            thermal.as_str()
-                        ),
-                    });
-
-                    total_retries += 1;
-                    events.push(SimFaultEvent {
-                        at_ms: now_ms,
-                        kind: SimFaultKind::TaskRedistributed,
-                        worker_id: Some(worker_id),
-                        node_id: Some(item.node.id.clone()),
-                        attempt: item.attempts,
-                        detail: "redistributed after PauseBarrier checkpoint yield".into(),
-                    });
-                    pending.push_back(item);
-                    continue;
-                }
-
-                // Phase 3: Simulated worker execution + sudden drop mid-flight.
-                let start_ms = self.clock.now_ms();
-                let exec_latency_ms =
-                    self.workers[worker_idx].spec.base_latency_ms + self.rng.gen_range_u64(5);
-                self.clock.advance_ms(exec_latency_ms);
-
-                if self.rng.hit_bps(self.faults.worker_drop_bps) {
-                    let drop_ms = self.clock.now_ms();
-                    let w = &mut self.workers[worker_idx];
-                    w.online = false;
-                    w.reconnect_at_ms =
-                        drop_ms.saturating_add(self.faults.reconnect_delay_ms.max(1));
-                    w.faults_experienced += 1;
-
-                    // Record stale attempt so when a replacement worker finishes, we also verify
-                    // late/stale speculative completions are fenced off with zero duplicate commits.
-                    item.stale_in_flight
-                        .push((worker_id.clone(), item.generation));
-
-                    events.push(SimFaultEvent {
-                        at_ms: drop_ms,
-                        kind: SimFaultKind::WorkerDrop,
-                        worker_id: Some(worker_id.clone()),
-                        node_id: Some(item.node.id.clone()),
-                        attempt: item.attempts,
-                        detail: format!(
-                            "sudden worker disconnect; reconnect scheduled at {} ms",
-                            w.reconnect_at_ms
-                        ),
-                    });
-
-                    total_retries += 1;
-                    events.push(SimFaultEvent {
-                        at_ms: drop_ms,
-                        kind: SimFaultKind::TaskRedistributed,
-                        worker_id: Some(worker_id),
-                        node_id: Some(item.node.id.clone()),
-                        attempt: item.attempts,
-                        detail: "redistributed after sudden worker drop".into(),
-                    });
-                    pending.push_back(item);
-                    continue;
-                }
-
-                let output = runner(item.node, &item.resolved_inputs, self.cas.as_ref())?;
-                let payload_digest = compute_output_payload_digest(&output);
-
-                let frame = SimTransportFrame {
-                    node_id: item.node.id.clone(),
-                    action_key: item.action_key,
-                    generation: item.generation,
-                    output_blobs: output.output_blobs.clone(),
-                    metadata: output.metadata.clone(),
-                    payload_digest,
-                };
-                let mut wire_bytes = frame.encode();
-
-                // Phase 4: Virtualized transport partial chunk write / corrupted frame digest.
-                if self.rng.hit_bps(self.faults.partial_write_corrupt_bps) {
-                    let fault_ms = self.clock.now_ms();
-                    self.workers[worker_idx].faults_experienced += 1;
-
-                    let is_partial = (self.rng.next_u64() & 1) == 0;
-                    let fault_desc = if is_partial {
-                        let cut = 1 + self.rng.gen_range_usize(wire_bytes.len().saturating_sub(2));
-                        wire_bytes.truncate(cut);
-                        format!("partial chunk write truncated to {cut} bytes")
-                    } else {
-                        let body_start = 9usize;
-                        let body_span = wire_bytes.len().saturating_sub(body_start + 32).max(1);
-                        let flip_idx = body_start + self.rng.gen_range_usize(body_span);
-                        wire_bytes[flip_idx] ^= 0x5A;
-                        format!("corrupted frame digest at wire byte {flip_idx}")
-                    };
-
-                    let decode_err = SimTransportFrame::decode_verified(&wire_bytes).expect_err(
-                        "corrupted or truncated simulated frame must fail verification",
-                    );
-
-                    events.push(SimFaultEvent {
-                        at_ms: fault_ms,
-                        kind: SimFaultKind::PartialWriteOrDigestCorruption,
-                        worker_id: Some(worker_id.clone()),
-                        node_id: Some(item.node.id.clone()),
-                        attempt: item.attempts,
-                        detail: format!("{fault_desc} (rejected: {decode_err})"),
-                    });
-
-                    total_retries += 1;
-                    events.push(SimFaultEvent {
-                        at_ms: fault_ms,
-                        kind: SimFaultKind::TaskRedistributed,
-                        worker_id: Some(worker_id),
-                        node_id: Some(item.node.id.clone()),
-                        attempt: item.attempts,
-                        detail: "redistributed after transport integrity rejection".into(),
-                    });
-                    pending.push_back(item);
-                    continue;
-                }
-
-                // Phase 5: Coordinator verifies decoded wire frame and commits strictly once.
-                let decoded = SimTransportFrame::decode_verified(&wire_bytes)?;
-
-                if decoded.node_id != item.node.id
-                    || decoded.action_key != item.action_key
-                    || decoded.generation != item.generation
-                    || decoded.payload_digest != payload_digest
-                {
-                    return Err(ClusterError::Protocol {
-                        message: format!("simulated frame mismatch for node `{}`", item.node.id),
-                    });
-                }
-
-                if receipts.contains_key(&item.node.id) {
-                    duplicate_commits_prevented += 1;
-                    continue;
-                }
-
-                // Fence off any stale/speculative earlier attempts from dropped workers.
-                for (_stale_worker, stale_gen) in &item.stale_in_flight {
-                    if *stale_gen < item.generation {
-                        duplicate_commits_prevented += 1;
-                    }
-                }
-
-                let elapsed_us = self
-                    .clock
-                    .now_ms()
-                    .saturating_sub(start_ms)
-                    .saturating_mul(1000);
-
-                let receipt = DagNodeReceipt {
-                    node_id: item.node.id.clone(),
-                    action_key: item.action_key,
-                    tool_digest: item.node.tool_digest,
-                    resolved_inputs: item.resolved_inputs,
-                    output_blobs: decoded.output_blobs,
-                    metadata: decoded.metadata,
-                    target_triple: item.node.target_triple.clone(),
-                    policy_digest: item.policy_digest,
-                    cache_hit: false,
-                    elapsed_us,
-                };
-
-                self.receipt_cache.put(receipt.clone(), self.cas.as_ref())?;
-                receipts.insert(item.node.id.clone(), receipt);
-                *commit_counts.entry(item.node.id.clone()).or_insert(0) += 1;
-                executed_nodes += 1;
-                self.workers[worker_idx].completed_chunks += 1;
-            }
+            self.execute_wave_nodes(
+                &wave_nodes,
+                cancel,
+                &runner,
+                &mut receipts,
+                &mut commit_counts,
+                &mut events,
+                &mut counters,
+            )?;
         }
 
         let mut lost_outputs = 0usize;
@@ -1152,8 +889,8 @@ impl SimCluster {
 
         let dag_report = DagExecutionReport {
             receipts,
-            cache_hits,
-            executed_nodes,
+            cache_hits: counters.cache_hits,
+            executed_nodes: counters.executed_nodes,
         };
 
         let final_clock_ms = self.clock.now_ms();
@@ -1161,9 +898,9 @@ impl SimCluster {
             self.seed,
             &dag_report,
             &events,
-            total_attempts,
-            total_retries,
-            duplicate_commits_prevented,
+            counters.total_attempts,
+            counters.total_retries,
+            counters.duplicate_commits_prevented,
             final_clock_ms,
         );
 
@@ -1171,14 +908,520 @@ impl SimCluster {
             seed: self.seed,
             dag_report,
             events,
-            total_attempts,
-            total_retries,
-            duplicate_commits_prevented,
+            total_attempts: counters.total_attempts,
+            total_retries: counters.total_retries,
+            duplicate_commits_prevented: counters.duplicate_commits_prevented,
             lost_outputs,
             duplicated_outputs,
             final_clock_ms,
             replay_digest,
         })
+    }
+
+    /// Execute a dynamic `Ask/Tell` + conditional early-exit adaptive DAG deterministically under
+    /// CR24's 64-bit-seeded fault-injection harness (worker drops, pause/thermal stalls, partial
+    /// writes, cert expiry/revocation, and clock skew), preserving bit-identical replay and `0`
+    /// lost or duplicated outputs across all executed nodes.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ClusterError::Protocol`] if `max_rounds == 0`, `max_rounds` is exceeded, or an
+    /// appended/skipped node ID is invalid; [`ClusterError::CyclicDag`];
+    /// [`ClusterError::PolicyConflict`]; [`ClusterError::NoEligibleWorkers`];
+    /// [`ClusterError::Cancelled`]; [`ClusterError::RetriesExhausted`]; or any error returned by
+    /// `runner` or `controller`.
+    pub fn run_adaptive_dag<F, C>(
+        &mut self,
+        initial_dag: &DagSpec,
+        max_rounds: usize,
+        cancel: &ClusterCancelToken,
+        runner: F,
+        mut controller: C,
+    ) -> Result<SimAdaptiveDagRunReport, ClusterError>
+    where
+        F: Fn(
+            &DagNode,
+            &[BlobDigest],
+            &dyn BlobStoreBackend,
+        ) -> Result<DagNodeOutput, ClusterError>,
+        C: FnMut(&AdaptiveWaveSnapshot<'_>) -> Result<AdaptiveDagAction, ClusterError>,
+    {
+        if max_rounds == 0 {
+            return Err(ClusterError::Protocol {
+                message: "adaptive DAG max_rounds must be >= 1".into(),
+            });
+        }
+
+        let mut state = AdaptiveDagState::new(initial_dag)?;
+        let mut receipts: BTreeMap<String, DagNodeReceipt> = BTreeMap::new();
+        let mut commit_counts: BTreeMap<String, u32> = BTreeMap::new();
+        let mut events: Vec<SimFaultEvent> = Vec::new();
+        let mut counters = SimRunCounters::default();
+        let mut rounds_executed = 0usize;
+        let mut early_exit_reason = None;
+
+        while state.has_pending() {
+            if rounds_executed >= max_rounds {
+                return Err(ClusterError::Protocol {
+                    message: format!("adaptive DAG exceeded max_rounds limit ({max_rounds})"),
+                });
+            }
+
+            let wave = state.take_ready_wave()?;
+            let wave_refs: Vec<&DagNode> = wave.iter().collect();
+
+            self.execute_wave_nodes(
+                &wave_refs,
+                cancel,
+                &runner,
+                &mut receipts,
+                &mut commit_counts,
+                &mut events,
+                &mut counters,
+            )?;
+
+            let mut completed_wave_nodes: Vec<String> = wave.into_iter().map(|n| n.id).collect();
+            completed_wave_nodes.sort();
+            state.mark_wave_completed(&completed_wave_nodes);
+
+            let round_idx = rounds_executed;
+            rounds_executed += 1;
+
+            let snapshot = AdaptiveWaveSnapshot {
+                round: round_idx,
+                completed_wave_nodes,
+                receipts: &receipts,
+                skipped_nodes: state.skipped_set(),
+                pending_nodes: state.pending_ids(),
+                cas: self.cas.as_ref(),
+            };
+
+            match controller(&snapshot)? {
+                AdaptiveDagAction::Continue => {}
+                AdaptiveDagAction::AppendNodes(new_nodes) => {
+                    state.append_nodes(new_nodes)?;
+                }
+                AdaptiveDagAction::SkipNodes(ids) => {
+                    state.skip_nodes(&ids)?;
+                }
+                AdaptiveDagAction::EarlyExit { reason } => {
+                    state.skip_all_pending();
+                    early_exit_reason = Some(reason);
+                    break;
+                }
+                AdaptiveDagAction::Complete => {
+                    state.skip_all_pending();
+                    break;
+                }
+            }
+        }
+
+        let mut lost_outputs = 0usize;
+        let mut duplicated_outputs = 0usize;
+
+        for node_id in state.all_nodes().keys() {
+            let is_skipped = state.skipped_set().contains(node_id);
+            let commits = commit_counts.get(node_id).copied().unwrap_or(0);
+
+            if is_skipped {
+                if receipts.contains_key(node_id) || commits > 0 {
+                    duplicated_outputs += commits.max(1) as usize;
+                }
+                continue;
+            }
+
+            match receipts.get(node_id) {
+                None => lost_outputs += 1,
+                Some(receipt) => {
+                    if !receipt.output_blobs.iter().all(|d| self.cas.contains(d)) {
+                        lost_outputs += 1;
+                    }
+                }
+            }
+
+            if commits > 1 {
+                duplicated_outputs += (commits - 1) as usize;
+            }
+        }
+
+        let adaptive_report = AdaptiveDagReport {
+            receipts,
+            cache_hits: counters.cache_hits,
+            executed_nodes: counters.executed_nodes,
+            skipped_nodes: state.skipped_vec(),
+            early_exit_reason,
+            rounds_executed,
+            appended_nodes: state.appended_nodes(),
+        };
+
+        let final_clock_ms = self.clock.now_ms();
+        let replay_digest = compute_adaptive_replay_digest(
+            self.seed,
+            &adaptive_report,
+            &events,
+            counters.total_attempts,
+            counters.total_retries,
+            counters.duplicate_commits_prevented,
+            final_clock_ms,
+        );
+
+        Ok(SimAdaptiveDagRunReport {
+            seed: self.seed,
+            adaptive_report,
+            events,
+            total_attempts: counters.total_attempts,
+            total_retries: counters.total_retries,
+            duplicate_commits_prevented: counters.duplicate_commits_prevented,
+            lost_outputs,
+            duplicated_outputs,
+            final_clock_ms,
+            replay_digest,
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn execute_wave_nodes<F>(
+        &mut self,
+        wave_nodes: &[&DagNode],
+        cancel: &ClusterCancelToken,
+        runner: &F,
+        receipts: &mut BTreeMap<String, DagNodeReceipt>,
+        commit_counts: &mut BTreeMap<String, u32>,
+        events: &mut Vec<SimFaultEvent>,
+        counters: &mut SimRunCounters,
+    ) -> Result<(), ClusterError>
+    where
+        F: Fn(
+            &DagNode,
+            &[BlobDigest],
+            &dyn BlobStoreBackend,
+        ) -> Result<DagNodeOutput, ClusterError>,
+    {
+        struct PendingNode<'a> {
+            node: &'a DagNode,
+            effective_policy: ArtifactPolicy,
+            policy_digest: BlobDigest,
+            resolved_inputs: Vec<BlobDigest>,
+            action_key: BlobDigest,
+            attempts: u32,
+            generation: u64,
+            saved_checkpoint: Option<BlobDigest>,
+            stale_in_flight: Vec<(String, u64)>,
+        }
+
+        if cancel.is_cancelled() {
+            events.push(SimFaultEvent {
+                at_ms: self.clock.now_ms(),
+                kind: SimFaultKind::TaskCancelled,
+                worker_id: None,
+                node_id: None,
+                attempt: 0,
+                detail: "DAG cancelled at wave boundary".into(),
+            });
+            return Err(ClusterError::Cancelled);
+        }
+
+        let mut pending: VecDeque<PendingNode<'_>> = VecDeque::with_capacity(wave_nodes.len());
+
+        for &node in wave_nodes {
+            let effective_policy = self.policy_engine.effective_policy(&node.policies)?;
+            let policy_digest = canonical_policy_digest(&effective_policy);
+            let resolved_inputs = resolve_node_inputs(node, receipts);
+            let action_key = compute_dag_action_key(
+                node.tool_digest,
+                &resolved_inputs,
+                &node.target_triple,
+                policy_digest,
+                &node.params,
+            );
+
+            if let Some(mut hit) = self
+                .receipt_cache
+                .get_verified(&action_key, self.cas.as_ref())
+            {
+                hit.node_id = node.id.clone();
+                counters.cache_hits += 1;
+                receipts.insert(node.id.clone(), hit);
+                *commit_counts.entry(node.id.clone()).or_insert(0) += 1;
+                continue;
+            }
+
+            pending.push_back(PendingNode {
+                node,
+                effective_policy,
+                policy_digest,
+                resolved_inputs,
+                action_key,
+                attempts: 0,
+                generation: 0,
+                saved_checkpoint: None,
+                stale_in_flight: Vec::new(),
+            });
+        }
+
+        while let Some(mut item) = pending.pop_front() {
+            if cancel.is_cancelled() {
+                events.push(SimFaultEvent {
+                    at_ms: self.clock.now_ms(),
+                    kind: SimFaultKind::TaskCancelled,
+                    worker_id: None,
+                    node_id: Some(item.node.id.clone()),
+                    attempt: item.attempts,
+                    detail: "DAG cancelled before chunk dispatch".into(),
+                });
+                return Err(ClusterError::Cancelled);
+            }
+
+            let tick_ms = 1 + self.rng.gen_range_u64(4);
+            self.clock.advance_ms(tick_ms);
+            self.process_scheduled_recoveries(events);
+
+            self.maybe_inject_clock_skew(events);
+            self.maybe_inject_cert_fault(&item.effective_policy, events);
+
+            let worker_idx = match self.select_worker(&item.effective_policy, events) {
+                Some(idx) => idx,
+                None => {
+                    return Err(ClusterError::NoEligibleWorkers {
+                        message: format!(
+                            "no eligible simulated workers remain for DAG node `{}`",
+                            item.node.id
+                        ),
+                    });
+                }
+            };
+
+            item.attempts += 1;
+            item.generation += 1;
+            counters.total_attempts += 1;
+
+            if item.attempts > self.faults.max_retries_per_node.saturating_add(1) {
+                return Err(ClusterError::RetriesExhausted {
+                    chunk_id: counters.total_attempts as u64,
+                    attempts: item.attempts - 1,
+                });
+            }
+
+            let worker_id = self.workers[worker_idx].spec.node_id.clone();
+
+            // Phase 1: TLS 1.3 mTLS session verification (CRL + Ed25519 + expiry + clock skew).
+            if !self.verify_worker_session_and_skew(
+                worker_idx,
+                &item.node.id,
+                item.attempts,
+                events,
+            ) {
+                counters.total_retries += 1;
+                events.push(SimFaultEvent {
+                    at_ms: self.clock.now_ms(),
+                    kind: SimFaultKind::TaskRedistributed,
+                    worker_id: Some(worker_id),
+                    node_id: Some(item.node.id.clone()),
+                    attempt: item.attempts,
+                    detail: "redistributed after TLS/CRL or clock-skew rejection".into(),
+                });
+                pending.push_back(item);
+                continue;
+            }
+
+            // Phase 2: Workstation PauseBarrier / thermal-battery stall injection.
+            if self.rng.hit_bps(self.faults.pause_barrier_stall_bps) {
+                let now_ms = self.clock.now_ms();
+                let stall_ms = self.faults.stall_duration_ms.max(1);
+                let w = &mut self.workers[worker_idx];
+
+                let gen_id = w.pause_barrier.request_pause();
+                let thermal = if (self.rng.next_u64() & 1) == 0 {
+                    ThermalPressure::Serious
+                } else {
+                    ThermalPressure::Critical
+                };
+                let snap = PowerThermalSnapshot::battery(Some(32), thermal, now_ms);
+                w.power_snapshot = snap;
+                w.spec.capabilities = w.spec.capabilities.clone().with_power_thermal(snap);
+                let pacing = w.hysteresis.evaluate(snap);
+                w.stalled_until_ms = now_ms.saturating_add(stall_ms);
+                w.faults_experienced += 1;
+
+                let ckpt = compute_checkpoint_digest(&item.node.id, item.attempts, self.seed);
+                item.saved_checkpoint = Some(ckpt);
+
+                events.push(SimFaultEvent {
+                    at_ms: now_ms,
+                    kind: SimFaultKind::PauseBarrierThermalStall,
+                    worker_id: Some(worker_id.clone()),
+                    node_id: Some(item.node.id.clone()),
+                    attempt: item.attempts,
+                    detail: format!(
+                        "PauseBarrier gen={gen_id} thermal={} pacing={pacing:?} checkpoint={ckpt}",
+                        thermal.as_str()
+                    ),
+                });
+
+                counters.total_retries += 1;
+                events.push(SimFaultEvent {
+                    at_ms: now_ms,
+                    kind: SimFaultKind::TaskRedistributed,
+                    worker_id: Some(worker_id),
+                    node_id: Some(item.node.id.clone()),
+                    attempt: item.attempts,
+                    detail: "redistributed after PauseBarrier checkpoint yield".into(),
+                });
+                pending.push_back(item);
+                continue;
+            }
+
+            // Phase 3: Simulated worker execution + sudden drop mid-flight.
+            let start_ms = self.clock.now_ms();
+            let exec_latency_ms =
+                self.workers[worker_idx].spec.base_latency_ms + self.rng.gen_range_u64(5);
+            self.clock.advance_ms(exec_latency_ms);
+
+            if self.rng.hit_bps(self.faults.worker_drop_bps) {
+                let drop_ms = self.clock.now_ms();
+                let w = &mut self.workers[worker_idx];
+                w.online = false;
+                w.reconnect_at_ms = drop_ms.saturating_add(self.faults.reconnect_delay_ms.max(1));
+                w.faults_experienced += 1;
+
+                // Record stale attempt so when a replacement worker finishes, we also verify
+                // late/stale speculative completions are fenced off with zero duplicate commits.
+                item.stale_in_flight
+                    .push((worker_id.clone(), item.generation));
+
+                events.push(SimFaultEvent {
+                    at_ms: drop_ms,
+                    kind: SimFaultKind::WorkerDrop,
+                    worker_id: Some(worker_id.clone()),
+                    node_id: Some(item.node.id.clone()),
+                    attempt: item.attempts,
+                    detail: format!(
+                        "sudden worker disconnect; reconnect scheduled at {} ms",
+                        w.reconnect_at_ms
+                    ),
+                });
+
+                counters.total_retries += 1;
+                events.push(SimFaultEvent {
+                    at_ms: drop_ms,
+                    kind: SimFaultKind::TaskRedistributed,
+                    worker_id: Some(worker_id),
+                    node_id: Some(item.node.id.clone()),
+                    attempt: item.attempts,
+                    detail: "redistributed after sudden worker drop".into(),
+                });
+                pending.push_back(item);
+                continue;
+            }
+
+            let output = runner(item.node, &item.resolved_inputs, self.cas.as_ref())?;
+            let payload_digest = compute_output_payload_digest(&output);
+
+            let frame = SimTransportFrame {
+                node_id: item.node.id.clone(),
+                action_key: item.action_key,
+                generation: item.generation,
+                output_blobs: output.output_blobs.clone(),
+                metadata: output.metadata.clone(),
+                payload_digest,
+            };
+            let mut wire_bytes = frame.encode();
+
+            // Phase 4: Virtualized transport partial chunk write / corrupted frame digest.
+            if self.rng.hit_bps(self.faults.partial_write_corrupt_bps) {
+                let fault_ms = self.clock.now_ms();
+                self.workers[worker_idx].faults_experienced += 1;
+
+                let is_partial = (self.rng.next_u64() & 1) == 0;
+                let fault_desc = if is_partial {
+                    let cut = 1 + self.rng.gen_range_usize(wire_bytes.len().saturating_sub(2));
+                    wire_bytes.truncate(cut);
+                    format!("partial chunk write truncated to {cut} bytes")
+                } else {
+                    let body_start = 9usize;
+                    let body_span = wire_bytes.len().saturating_sub(body_start + 32).max(1);
+                    let flip_idx = body_start + self.rng.gen_range_usize(body_span);
+                    wire_bytes[flip_idx] ^= 0x5A;
+                    format!("corrupted frame digest at wire byte {flip_idx}")
+                };
+
+                let decode_err = SimTransportFrame::decode_verified(&wire_bytes)
+                    .expect_err("corrupted or truncated simulated frame must fail verification");
+
+                events.push(SimFaultEvent {
+                    at_ms: fault_ms,
+                    kind: SimFaultKind::PartialWriteOrDigestCorruption,
+                    worker_id: Some(worker_id.clone()),
+                    node_id: Some(item.node.id.clone()),
+                    attempt: item.attempts,
+                    detail: format!("{fault_desc} (rejected: {decode_err})"),
+                });
+
+                counters.total_retries += 1;
+                events.push(SimFaultEvent {
+                    at_ms: fault_ms,
+                    kind: SimFaultKind::TaskRedistributed,
+                    worker_id: Some(worker_id),
+                    node_id: Some(item.node.id.clone()),
+                    attempt: item.attempts,
+                    detail: "redistributed after transport integrity rejection".into(),
+                });
+                pending.push_back(item);
+                continue;
+            }
+
+            // Phase 5: Coordinator verifies decoded wire frame and commits strictly once.
+            let decoded = SimTransportFrame::decode_verified(&wire_bytes)?;
+
+            if decoded.node_id != item.node.id
+                || decoded.action_key != item.action_key
+                || decoded.generation != item.generation
+                || decoded.payload_digest != payload_digest
+            {
+                return Err(ClusterError::Protocol {
+                    message: format!("simulated frame mismatch for node `{}`", item.node.id),
+                });
+            }
+
+            if receipts.contains_key(&item.node.id) {
+                counters.duplicate_commits_prevented += 1;
+                continue;
+            }
+
+            // Fence off any stale/speculative earlier attempts from dropped workers.
+            for (_stale_worker, stale_gen) in &item.stale_in_flight {
+                if *stale_gen < item.generation {
+                    counters.duplicate_commits_prevented += 1;
+                }
+            }
+
+            let elapsed_us = self
+                .clock
+                .now_ms()
+                .saturating_sub(start_ms)
+                .saturating_mul(1000);
+
+            let receipt = DagNodeReceipt {
+                node_id: item.node.id.clone(),
+                action_key: item.action_key,
+                tool_digest: item.node.tool_digest,
+                resolved_inputs: item.resolved_inputs,
+                output_blobs: decoded.output_blobs,
+                metadata: decoded.metadata,
+                target_triple: item.node.target_triple.clone(),
+                policy_digest: item.policy_digest,
+                cache_hit: false,
+                elapsed_us,
+            };
+
+            self.receipt_cache.put(receipt.clone(), self.cas.as_ref())?;
+            receipts.insert(item.node.id.clone(), receipt);
+            *commit_counts.entry(item.node.id.clone()).or_insert(0) += 1;
+            counters.executed_nodes += 1;
+            self.workers[worker_idx].completed_chunks += 1;
+        }
+
+        Ok(())
     }
 
     fn process_scheduled_recoveries(&mut self, events: &mut Vec<SimFaultEvent>) {
@@ -1367,9 +1610,10 @@ impl SimCluster {
             return None;
         }
 
-        // Rank ready workers by CostTierPolicy + power/thermal snapshot, then deterministic load
-        // balancing with seeded tie-breaking.
+        // Rank ready workers by CostTierPolicy + power/thermal snapshot, then HardwareWisdom
+        // workload affinity score, then deterministic load balancing with seeded tie-breaking.
         let tie_salt = self.rng.next_u64();
+        let affinity = self.routing.workload_affinity;
         ready.sort_by(|&a, &b| {
             let wa = &self.workers[a];
             let wb = &self.workers[b];
@@ -1384,12 +1628,15 @@ impl SimCluster {
                 wb.power_snapshot,
                 JobPriority::Batch,
             );
+            let aff_a = affinity.score_peer(&wa.spec.capabilities);
+            let aff_b = affinity.score_peer(&wb.spec.capabilities);
 
             let key_a = (a as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ tie_salt;
             let key_b = (b as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ tie_salt;
 
             rank_a
                 .cmp(&rank_b)
+                .then_with(|| aff_b.cmp(&aff_a))
                 .then_with(|| wa.completed_chunks.cmp(&wb.completed_chunks))
                 .then_with(|| key_a.cmp(&key_b))
         });
@@ -1531,6 +1778,15 @@ impl SimCluster {
     }
 }
 
+#[derive(Default)]
+struct SimRunCounters {
+    cache_hits: usize,
+    executed_nodes: usize,
+    total_attempts: usize,
+    total_retries: usize,
+    duplicate_commits_prevented: usize,
+}
+
 fn resolve_node_inputs(
     node: &DagNode,
     receipts: &BTreeMap<String, DagNodeReceipt>,
@@ -1589,6 +1845,61 @@ fn compute_replay_digest(
 
     h.update(&(dag_report.receipts.len() as u64).to_le_bytes());
     for (id, receipt) in &dag_report.receipts {
+        h.update_len_prefixed(id.as_bytes());
+        h.update_len_prefixed(&receipt.to_canonical_bytes());
+        h.update(&receipt.elapsed_us.to_le_bytes());
+        h.update(&[u8::from(receipt.cache_hit)]);
+    }
+
+    h.update(&(events.len() as u64).to_le_bytes());
+    for ev in events {
+        h.update(&ev.at_ms.to_le_bytes());
+        h.update(&[ev.kind.code()]);
+        h.update_len_prefixed(ev.worker_id.as_deref().unwrap_or("").as_bytes());
+        h.update_len_prefixed(ev.node_id.as_deref().unwrap_or("").as_bytes());
+        h.update(&ev.attempt.to_le_bytes());
+        h.update_len_prefixed(ev.detail.as_bytes());
+    }
+
+    BlobDigest::from_bytes(h.finalize())
+}
+
+fn compute_adaptive_replay_digest(
+    seed: u64,
+    adaptive_report: &AdaptiveDagReport,
+    events: &[SimFaultEvent],
+    total_attempts: usize,
+    total_retries: usize,
+    duplicate_commits_prevented: usize,
+    final_clock_ms: u64,
+) -> BlobDigest {
+    let mut h = Sha256::new();
+    h.update(b"cauldrun-sim-adaptive-replay-v1:");
+    h.update(&seed.to_le_bytes());
+    h.update(&(adaptive_report.cache_hits as u64).to_le_bytes());
+    h.update(&(adaptive_report.executed_nodes as u64).to_le_bytes());
+    h.update(&(adaptive_report.rounds_executed as u64).to_le_bytes());
+    h.update(&(adaptive_report.appended_nodes as u64).to_le_bytes());
+    h.update(&(total_attempts as u64).to_le_bytes());
+    h.update(&(total_retries as u64).to_le_bytes());
+    h.update(&(duplicate_commits_prevented as u64).to_le_bytes());
+    h.update(&final_clock_ms.to_le_bytes());
+
+    h.update(&(adaptive_report.skipped_nodes.len() as u64).to_le_bytes());
+    for id in &adaptive_report.skipped_nodes {
+        h.update_len_prefixed(id.as_bytes());
+    }
+
+    h.update_len_prefixed(
+        adaptive_report
+            .early_exit_reason
+            .as_deref()
+            .unwrap_or("")
+            .as_bytes(),
+    );
+
+    h.update(&(adaptive_report.receipts.len() as u64).to_le_bytes());
+    for (id, receipt) in &adaptive_report.receipts {
         h.update_len_prefixed(id.as_bytes());
         h.update_len_prefixed(&receipt.to_canonical_bytes());
         h.update(&receipt.elapsed_us.to_le_bytes());

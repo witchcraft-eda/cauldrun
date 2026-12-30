@@ -1,4 +1,4 @@
-use super::config::{ClusterRoutingOptions, CostTierPolicy};
+use super::config::{ClusterRoutingOptions, CostTierPolicy, WorkloadAffinity};
 use super::coordinator::PullCoordinator;
 use super::peer::RegisteredPullPeer;
 use crate::policy::{ArtifactPolicy, FleetPacingMode};
@@ -150,7 +150,9 @@ impl PullCoordinator {
             }
         };
 
-        // Order by power/thermal/cost rank first, then highest GPU VRAM and CPU core capacity.
+        // Order by power/thermal/cost rank first, then HardwareWisdom workload affinity score,
+        // then highest GPU VRAM and CPU core capacity.
+        let affinity = routing.workload_affinity;
         eligible.sort_by(|a, b| {
             let rank_a = routing.cost_tier_policy.peer_routing_rank(
                 a.capabilities.cost_tier,
@@ -162,8 +164,12 @@ impl PullCoordinator {
                 effective_peer_power(b),
                 job.priority,
             );
+            let aff_a = affinity.score_peer(&a.capabilities);
+            let aff_b = affinity.score_peer(&b.capabilities);
+
             rank_a
                 .cmp(&rank_b)
+                .then_with(|| aff_b.cmp(&aff_a))
                 .then_with(|| b.capabilities.vram_bytes.cmp(&a.capabilities.vram_bytes))
                 .then_with(|| b.capabilities.cpu_cores.cmp(&a.capabilities.cpu_cores))
         });
@@ -172,6 +178,14 @@ impl PullCoordinator {
             let min_tier = eligible[0].capabilities.cost_tier;
             eligible.retain(|p| p.capabilities.cost_tier == min_tier);
         }
+
+        let affinity_scores: Vec<(u8, u64)> = eligible
+            .iter()
+            .map(|p| affinity.score_peer(&p.capabilities))
+            .collect();
+        let peer_paused: Box<[AtomicBool]> = (0..eligible.len())
+            .map(|_| AtomicBool::new(false))
+            .collect();
 
         // Under `PowerThermalAware` + `Batch`, battery-powered or thermally throttled peers
         // defer claiming chunks while at least one healthy plugged-in AC peer remains alive,
@@ -296,6 +310,8 @@ impl PullCoordinator {
         let eligible_ref = &eligible;
         let peer_is_healthy_ac_ref = &peer_is_healthy_ac[..];
         let peer_should_shed_ref = &peer_should_shed[..];
+        let affinity_scores_ref = &affinity_scores[..];
+        let peer_paused_ref = &peer_paused[..];
         let slot_done_ref = &slot_done[..];
 
         thread::scope(|scope| {
@@ -342,7 +358,27 @@ impl PullCoordinator {
                                     continue;
                                 }
 
-                                if let Some(next) = st.queue.pop_front() {
+                                // Under explicit HardwareWisdom workload affinity, lower-affinity
+                                // peers defer claiming fresh queue items while a strictly better
+                                // live non-shed, non-paused peer is available, failing over
+                                // seamlessly if that peer disconnects, pauses, or throttles.
+                                let any_non_shed_alive =
+                                    eligible_ref.iter().enumerate().any(|(k, p)| {
+                                        p.alive.load(Ordering::Acquire) && !peer_should_shed_ref[k]
+                                    });
+                                let defer_for_affinity = affinity != WorkloadAffinity::Balanced
+                                    && eligible_ref.iter().enumerate().any(|(j, p)| {
+                                        j != peer_idx
+                                            && p.alive.load(Ordering::Acquire)
+                                            && (!any_non_shed_alive || !peer_should_shed_ref[j])
+                                            && !peer_paused_ref[j].load(Ordering::Acquire)
+                                            && affinity.strictly_prefers(
+                                                affinity_scores_ref[j],
+                                                affinity_scores_ref[peer_idx],
+                                            )
+                                    });
+
+                                if !defer_for_affinity && let Some(next) = st.queue.pop_front() {
                                     if slot_done_ref[next.slot_idx].load(Ordering::Relaxed) {
                                         continue;
                                     }
@@ -429,7 +465,8 @@ impl PullCoordinator {
                                     }
                                 }
 
-                                let wait_dur = if straggler_policy.enabled
+                                let wait_dur = if defer_for_affinity
+                                    || straggler_policy.enabled
                                     || straggler_policy.speculate_on_pause
                                 {
                                     Duration::from_millis(5)
@@ -451,7 +488,7 @@ impl PullCoordinator {
                         let attempt_start = Instant::now();
 
                         enum AttemptOutcome {
-                            Completed(Vec<u8>, u64),
+                            Completed(Vec<u8>, u64, u64),
                             Superseded,
                         }
 
@@ -483,6 +520,7 @@ impl PullCoordinator {
                             })?;
 
                             let deadline = Instant::now() + job.limits.chunk_timeout;
+                            let mut next_completion_seq = 0u64;
 
                             loop {
                                 peer.flush_pending_cancels_locked(&mut io);
@@ -531,6 +569,7 @@ impl PullCoordinator {
                                         chunk_id: r_chunk,
                                         ..
                                     }) if r_job == job_id && r_chunk == spec.chunk_id => {
+                                        peer_paused_ref[peer_idx].store(true, Ordering::Release);
                                         let mut st =
                                             shared.0.lock().unwrap_or_else(|e| e.into_inner());
                                         for a in &mut st.active_attempts[item.slot_idx] {
@@ -540,12 +579,48 @@ impl PullCoordinator {
                                         }
                                         shared.1.notify_all();
                                     }
+                                    Some(WireMessage::ChunkProgress {
+                                        job_id: r_job,
+                                        chunk_id: r_chunk,
+                                        fraction_bits,
+                                        sequence,
+                                        is_final,
+                                        payload,
+                                    }) if r_job == job_id && r_chunk == spec.chunk_id => {
+                                        next_completion_seq =
+                                            next_completion_seq.max(sequence.saturating_add(1));
+
+                                        if !slot_done_ref[item.slot_idx].load(Ordering::Acquire) {
+                                            let completed_now = {
+                                                let st = shared
+                                                    .0
+                                                    .lock()
+                                                    .unwrap_or_else(|e| e.into_inner());
+                                                st.completed
+                                            };
+
+                                            progress_ref(ChunkProgress::stream_frame(
+                                                job_id,
+                                                spec.chunk_id,
+                                                completed_now,
+                                                total_chunks,
+                                                f32::from_bits(fraction_bits),
+                                                sequence,
+                                                payload,
+                                                is_final,
+                                            ));
+                                        }
+                                    }
                                     Some(WireMessage::ChunkCompleted {
                                         job_id: r_job,
                                         chunk_id: r_chunk,
                                         payload,
                                     }) if r_job == job_id && r_chunk == spec.chunk_id => {
-                                        return Ok(AttemptOutcome::Completed(payload, uploaded));
+                                        return Ok(AttemptOutcome::Completed(
+                                            payload,
+                                            uploaded,
+                                            next_completion_seq,
+                                        ));
                                     }
                                     Some(WireMessage::ChunkFailed {
                                         job_id: r_job,
@@ -573,7 +648,8 @@ impl PullCoordinator {
                         })();
 
                         match exec_res {
-                            Ok(AttemptOutcome::Completed(payload, uploaded)) => {
+                            Ok(AttemptOutcome::Completed(payload, uploaded, completion_seq)) => {
+                                peer_paused_ref[peer_idx].store(false, Ordering::Release);
                                 let elapsed_us =
                                     attempt_start.elapsed().as_micros().min(u64::MAX as u128)
                                         as u64;
@@ -613,12 +689,13 @@ impl PullCoordinator {
                                             .request_cancel_chunk(job_id, spec.chunk_id);
                                     }
 
-                                    progress_ref(ChunkProgress {
+                                    progress_ref(ChunkProgress::completed(
                                         job_id,
-                                        chunk_id: spec.chunk_id,
-                                        completed_chunks: completed_now,
+                                        spec.chunk_id,
+                                        completed_now,
                                         total_chunks,
-                                    });
+                                        completion_seq,
+                                    ));
                                 }
                             }
                             Ok(AttemptOutcome::Superseded) => {
@@ -660,6 +737,20 @@ impl PullCoordinator {
                                 return;
                             }
                             Err(_) => {
+                                if cancel.is_cancelled() {
+                                    let mut st = shared.0.lock().unwrap_or_else(|e| e.into_inner());
+                                    st.in_flight = st.in_flight.saturating_sub(1);
+                                    st.active_attempts[item.slot_idx]
+                                        .retain(|a| a.peer_idx != peer_idx);
+                                    st.aborted = true;
+                                    if st.error.is_none() {
+                                        st.error = Some(ClusterError::Cancelled);
+                                    }
+                                    st.active_workers = st.active_workers.saturating_sub(1);
+                                    shared.1.notify_all();
+                                    return;
+                                }
+
                                 peer.alive.store(false, Ordering::Release);
 
                                 let mut st = shared.0.lock().unwrap_or_else(|e| e.into_inner());

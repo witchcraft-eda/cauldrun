@@ -2,7 +2,7 @@
 use super::PullCoordinator;
 use super::TLS_POLL_TIMEOUT;
 use super::config::PoliteWorkstationConfig;
-use crate::protocol::{FrameReader, WireMessage, write_frame};
+use crate::protocol::{FrameReader, WireMessage, sanitize_progress_fraction, write_frame};
 use crate::tls::{NodeTlsIdentity, build_worker_client_config};
 use crate::{BlobDigest, BlobStore, ClusterError, RemoteChunkContext, WorkerCapabilities};
 use cauldrun_core::JobPriority;
@@ -14,6 +14,8 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
+
+const ACTIVE_TLS_POLL_TIMEOUT: Duration = Duration::from_micros(250);
 
 type PullHandlerFn =
     dyn Fn(&RemoteChunkContext<'_>, &[u8]) -> Result<Vec<u8>, String> + Send + Sync + 'static;
@@ -296,6 +298,21 @@ fn serve_pull_worker(
                     Some(digest)
                 };
 
+                let prog_tx = reply_tx.clone();
+                let progress_cb =
+                    move |fraction: f32, sequence: u64, payload: Vec<u8>, is_final: bool| -> bool {
+                        prog_tx
+                            .send(WireMessage::ChunkProgress {
+                                job_id,
+                                chunk_id,
+                                fraction_bits: sanitize_progress_fraction(fraction).to_bits(),
+                                sequence,
+                                is_final,
+                                payload,
+                            })
+                            .is_ok()
+                    };
+
                 let ctx = RemoteChunkContext::new(
                     chunk.job_id,
                     chunk.generation,
@@ -312,7 +329,8 @@ fn serve_pull_worker(
                     Some(&chunk.chunk_cancel_flag),
                     resume_blob.as_deref(),
                     Some(&checkpoint_cb),
-                );
+                )
+                .with_progress_sink(Some(&progress_cb));
 
                 let reply = match (exec_handler)(&ctx, &chunk.payload) {
                     Ok(out) if !ctx.is_cancelled() => WireMessage::ChunkCompleted {
@@ -340,12 +358,26 @@ fn serve_pull_worker(
             }
         });
 
+    let mut active_chunks = 0usize;
+
     while !shutdown.load(Ordering::Acquire) {
         let mut write_failed = false;
         while let Ok(outbound) = reply_rx.try_recv() {
+            let is_terminal = matches!(
+                outbound,
+                WireMessage::ChunkCompleted { .. } | WireMessage::ChunkFailed { .. }
+            );
             if write_frame(&mut tls_stream, &outbound).is_err() {
                 write_failed = true;
                 break;
+            }
+            if is_terminal && active_chunks > 0 {
+                active_chunks -= 1;
+                if active_chunks == 0 {
+                    let _ = tls_stream
+                        .get_ref()
+                        .set_read_timeout(Some(TLS_POLL_TIMEOUT));
+                }
             }
         }
         if write_failed {
@@ -445,6 +477,13 @@ fn serve_pull_worker(
                 {
                     break;
                 }
+
+                if active_chunks == 0 {
+                    let _ = tls_stream
+                        .get_ref()
+                        .set_read_timeout(Some(ACTIVE_TLS_POLL_TIMEOUT));
+                }
+                active_chunks += 1;
             }
             WireMessage::CancelJob { job_id } => {
                 cancelled_jobs

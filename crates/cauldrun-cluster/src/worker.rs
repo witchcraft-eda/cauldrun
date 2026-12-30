@@ -2,7 +2,9 @@
 //! and out-of-band instant `CancelJob` preemption.
 #![forbid(unsafe_code)]
 
-use crate::protocol::{WireMessage, read_frame, write_frame};
+use crate::protocol::{
+    MAX_FRAME_BYTES, WireMessage, read_frame, sanitize_progress_fraction, write_frame,
+};
 use crate::{BlobDigest, BlobStore, ClusterError, WorkerCapabilities};
 use cauldrun_core::JobPriority;
 use std::collections::{HashMap, HashSet};
@@ -14,6 +16,7 @@ use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
 type CheckpointSink<'a> = dyn Fn(&[u8]) -> Option<BlobDigest> + 'a;
+pub(crate) type ProgressSink<'a> = dyn Fn(f32, u64, Vec<u8>, bool) -> bool + 'a;
 
 /// Execution context passed to a [`ClusterWorker`] or [`crate::PullWorker`] chunk handler.
 pub struct RemoteChunkContext<'a> {
@@ -30,6 +33,7 @@ pub struct RemoteChunkContext<'a> {
     chunk_cancel_flag: Option<&'a AtomicBool>,
     resume_checkpoint: Option<&'a [u8]>,
     checkpoint_sink: Option<&'a CheckpointSink<'a>>,
+    progress_sink: Option<&'a ProgressSink<'a>>,
 }
 
 impl<'a> RemoteChunkContext<'a> {
@@ -60,6 +64,7 @@ impl<'a> RemoteChunkContext<'a> {
             chunk_cancel_flag: None,
             resume_checkpoint: None,
             checkpoint_sink: None,
+            progress_sink: None,
         }
     }
 
@@ -72,6 +77,14 @@ impl<'a> RemoteChunkContext<'a> {
         self.chunk_cancel_flag = chunk_cancel_flag;
         self.resume_checkpoint = resume_checkpoint;
         self.checkpoint_sink = checkpoint_sink;
+        self
+    }
+
+    pub(crate) const fn with_progress_sink(
+        mut self,
+        progress_sink: Option<&'a ProgressSink<'a>>,
+    ) -> Self {
+        self.progress_sink = progress_sink;
         self
     }
 
@@ -141,6 +154,29 @@ impl<'a> RemoteChunkContext<'a> {
     #[inline]
     pub fn save_checkpoint(&self, data: &[u8]) -> Option<BlobDigest> {
         self.checkpoint_sink.and_then(|sink| sink(data))
+    }
+
+    /// Stream an ordered live progress / thin-client payload frame back to the coordinator over
+    /// the active transport (bounded by [`MAX_FRAME_BYTES`]).
+    ///
+    /// Returns `true` if the frame was accepted for delivery, or `false` if no progress stream is
+    /// attached or `payload` exceeds the wire frame limit.
+    #[inline]
+    pub fn report_stream_frame(
+        &self,
+        fraction: f32,
+        sequence: u64,
+        payload: Vec<u8>,
+        is_final: bool,
+    ) -> bool {
+        // Reserve 64 bytes for the WireMessage::ChunkProgress header envelope.
+        if payload.len().saturating_add(64) > MAX_FRAME_BYTES {
+            return false;
+        }
+
+        let clamped = sanitize_progress_fraction(fraction);
+        self.progress_sink
+            .is_some_and(|sink| sink(clamped, sequence, payload, is_final))
     }
 
     /// Non-blocking check returning `true` immediately when the coordinator cancels this job,
@@ -341,21 +377,38 @@ fn serve_connection(
                     continue;
                 }
 
-                let ctx = RemoteChunkContext {
-                    job_id: chunk.job_id,
-                    generation: chunk.generation,
-                    priority: chunk.priority,
-                    chunk_id: chunk.chunk_id,
-                    seed: chunk.seed,
-                    max_memory_bytes: chunk.max_memory_bytes,
-                    timeout: Duration::from_millis(chunk.timeout_ms),
-                    blob_digests: &chunk.blob_digests,
-                    blobs: &exec_blobs,
-                    cancel_flag: &chunk.cancel_flag,
-                    chunk_cancel_flag: None,
-                    resume_checkpoint: None,
-                    checkpoint_sink: None,
-                };
+                let prog_writer = Arc::clone(&exec_writer);
+                let job_id = chunk.job_id;
+                let chunk_id = chunk.chunk_id;
+                let progress_cb =
+                    move |fraction: f32, sequence: u64, payload: Vec<u8>, is_final: bool| -> bool {
+                        let msg = WireMessage::ChunkProgress {
+                            job_id,
+                            chunk_id,
+                            fraction_bits: sanitize_progress_fraction(fraction).to_bits(),
+                            sequence,
+                            is_final,
+                            payload,
+                        };
+                        prog_writer
+                            .lock()
+                            .ok()
+                            .is_some_and(|mut w| write_frame(&mut *w, &msg).is_ok())
+                    };
+
+                let ctx = RemoteChunkContext::new(
+                    chunk.job_id,
+                    chunk.generation,
+                    chunk.priority,
+                    chunk.chunk_id,
+                    chunk.seed,
+                    chunk.max_memory_bytes,
+                    Duration::from_millis(chunk.timeout_ms),
+                    &chunk.blob_digests,
+                    &exec_blobs,
+                    &chunk.cancel_flag,
+                )
+                .with_progress_sink(Some(&progress_cb));
 
                 let reply = match (exec_handler)(&ctx, &chunk.payload) {
                     Ok(out) if !ctx.is_cancelled() => WireMessage::ChunkCompleted {

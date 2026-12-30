@@ -775,7 +775,7 @@ impl DagExecutor {
     }
 }
 
-fn resolve_node_inputs(
+pub(crate) fn resolve_node_inputs(
     node: &DagNode,
     receipts: &BTreeMap<String, DagNodeReceipt>,
 ) -> Vec<BlobDigest> {

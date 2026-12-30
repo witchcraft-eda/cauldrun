@@ -318,6 +318,7 @@ fn adaptive_straggler_speculation_cuts_tail_latency_and_migrates_checkpoints_on_
             min_straggler_age: Duration::from_millis(15),
             speculate_on_pause: true,
         },
+        ..Default::default()
     };
 
     let progress_calls = AtomicUsize::new(0);
