@@ -20,9 +20,17 @@ pub use cauldrun_core::wisdom;
 #[cfg(feature = "scheduler")]
 pub use cauldrun_scheduler as scheduler;
 #[cfg(feature = "scheduler")]
+pub use cauldrun_scheduler::cache;
+#[cfg(feature = "scheduler")]
+pub use cauldrun_scheduler::jit;
+#[cfg(feature = "scheduler")]
 pub use cauldrun_scheduler::ooc;
 #[cfg(feature = "scheduler")]
+pub use cauldrun_scheduler::sandbox;
+#[cfg(feature = "scheduler")]
 pub use cauldrun_scheduler::shm;
+#[cfg(feature = "scheduler")]
+pub use cauldrun_scheduler::stream;
 
 #[cfg(feature = "metal")]
 pub use cauldrun_metal as metal;
@@ -32,6 +40,8 @@ pub use cauldrun_hip as hip;
 
 #[cfg(feature = "cluster")]
 pub use cauldrun_cluster as cluster;
+#[cfg(feature = "cluster")]
+pub use cauldrun_cluster::simtest;
 
 pub use cauldrun_core::{
     Cancelled, ComputeArena, ComputeBackendKind, ComputeBuffer, ComputeDevice, ComputeDeviceInfo,
@@ -69,38 +79,53 @@ pub use cauldrun_core::{
 
 #[cfg(feature = "scheduler")]
 pub use cauldrun_scheduler::{
-    ActiveWorkerGuard, ArbiterMode, ArbiterStatsSnapshot, CachePadded, CancelPolicy, CancelScope,
-    CancelToken, CheckpointHook, DEFAULT_INTERACTIVE_LEASE_TTL_MS, DEFAULT_METAL_SLICE_BUDGET_US,
-    DEFAULT_METAL_SLICE_PACE_US, DEFAULT_OOC_PAGE_SIZE, DEFAULT_OOC_PREFETCH_QUEUE_DEPTH,
+    ActiveWorkerGuard, ArbiterMode, ArbiterStatsSnapshot, BoundedChannel, CACHE_NS_FFT_WISDOM,
+    CACHE_NS_GFC1, CACHE_NS_GSD1, CACHE_NS_HARDWARE_WISDOM, CACHE_NS_HSACO,
+    CACHE_NS_MTL_BINARY_ARCHIVE, CACHE_NS_PV_DAG, CACHE_NS_SYMBOLIC_LU, CachePadded, CancelPolicy,
+    CancelScope, CancelToken, CheckpointHook, ChecksumVerifyMode, CodeAllocation, CodeArena,
+    CodeArenaConfig, CodeArenaStats, CodeArenaTracker, CodeRegion, DEFAULT_CODE_SLAB_BYTES,
+    DEFAULT_INTERACTIVE_LEASE_TTL_MS, DEFAULT_METAL_SLICE_BUDGET_US, DEFAULT_METAL_SLICE_PACE_US,
+    DEFAULT_MMAP_CACHE_MAX_BYTES, DEFAULT_MMAP_CACHE_MAX_ENTRIES,
+    DEFAULT_MMAP_CACHE_MAX_WARM_MAPPINGS, DEFAULT_OOC_PAGE_SIZE, DEFAULT_OOC_PREFETCH_QUEUE_DEPTH,
     DEFAULT_OOC_PREFETCH_WORKERS, DEFAULT_WORKSTATION_ACTIVE_IDLE_THRESHOLD, DesktopGpuYieldGuard,
-    DesktopGpuYieldState, Dispatch, DispatchOptions, FileBlockStore, GenerationEpoch,
-    GpuCalibrationMetrics, HOST_PROFILE_SCHEMA_VERSION, HUGE_PAGE_THRESHOLD_BYTES, HardwareArbiter,
-    HardwareTopology, HardwareUnit, HostIdleTelemetry, HostPowerSource, HostProfile,
-    InteractiveLease, InteractiveLeaseGuard, LaneDispatch, LocalityDomain, LocalityPolicy,
-    MAX_SHM_NAME_LEN, MapCancel, MemoryBlockStore, NoCancel, NumaBuffer, OOC_PAGE_SIZE_1M,
-    OOC_PAGE_SIZE_64K, OOC_PAGE_SIZE_256K, OocBlockStore, OocError, OocPageGuard, OocPageId,
-    OocPageMutGuard, OocPager, OocPagerConfig, OocPagerStats, PauseBarrier, PerfLevel,
-    PerfTierKind, RooflineBound, RooflineConfig, RooflineKernelSummary, RooflineRecorder,
-    RooflineReport, RooflineSample, RooflineSampleMetrics, RooflineScope, SchedulerPartition,
-    SchedulerPolicy, SchedulerStatsSnapshot, Scope, ShmArbiter, ShmBulkArena, ShmRegion, ShmRing,
-    Sme2Governor, Sme2Permit, Sme2StatsSnapshot, TaskContext, ThermalState, ThreadPool, ThreadQos,
-    WorkScheduler, available_system_memory_bytes, calibrate_hardware_wisdom,
+    DesktopGpuYieldState, Dispatch, DispatchOptions, ExecutionContext, FileBlockStore,
+    GenerationEpoch, GpuCalibrationMetrics, HOST_PROFILE_SCHEMA_VERSION, HUGE_PAGE_THRESHOLD_BYTES,
+    HardwareArbiter, HardwareTopology, HardwareUnit, HostIdleTelemetry, HostPowerSource,
+    HostProfile, InteractiveLease, InteractiveLeaseGuard, JitError, LaneDispatch, LatestReader,
+    LatestSlot, LatestWriter, LocalityDomain, LocalityPolicy, MAX_SHM_NAME_LEN,
+    MMAP_CACHE_HEADER_BYTES, MMAP_CACHE_MAGIC, MMAP_CACHE_VERSION, MapCancel, MemoryBlockStore,
+    MmapCacheConfig, MmapCacheEntry, MmapCacheError, MmapCacheStats, MmapDiskCache, NoCancel,
+    NumaBuffer, OOC_PAGE_SIZE_1M, OOC_PAGE_SIZE_64K, OOC_PAGE_SIZE_256K, OocBlockStore, OocError,
+    OocPageGuard, OocPageId, OocPageMutGuard, OocPager, OocPagerConfig, OocPagerStats,
+    PauseBarrier, PerfLevel, PerfTierKind, PipelineNode, ProducerNode, RawStageNode, RooflineBound,
+    RooflineConfig, RooflineKernelSummary, RooflineRecorder, RooflineReport, RooflineSample,
+    RooflineSampleMetrics, RooflineScope, SHM_PINNED_PAGE_ALIGN, SHM_PINNED_POOL_MAGIC,
+    SHM_PINNED_POOL_VERSION, SandboxBackend, SandboxError, SandboxProfile, SandboxedChild,
+    SandboxedCommand, SchedulerPartition, SchedulerPolicy, SchedulerStatsSnapshot, Scope,
+    ShmArbiter, ShmBulkArena, ShmPinnedPool, ShmPinnedPoolLayout, ShmPinnedReadGuard,
+    ShmPinnedTicket, ShmPinnedWriteGuard, ShmRegion, ShmRing, Sme2Governor, Sme2Permit,
+    Sme2StatsSnapshot, StreamPipeline, StreamPipelineOutcome, StreamReceiver, StreamRecvError,
+    StreamSendError, StreamSender, StreamTryRecvError, StreamTrySendError, TaskContext,
+    ThermalState, ThreadPool, ThreadQos, TransformNode, WorkScheduler,
+    available_system_memory_bytes, bounded_channel, calibrate_hardware_wisdom,
     calibrate_hardware_wisdom_with_gpu, calibrate_host_cpu, calibrate_host_fresh_with_gpu,
     calibrate_host_fresh_with_metrics, calibrate_host_with_cache,
-    calibrate_host_with_metrics_cache, classify_gpu_yield_state, current_ambient_cancel,
-    current_ambient_priority, current_lane_cap, current_nested_lane_budget,
-    current_thread_allowed_cpus, default_hardware_wisdom_path, default_host_profile_cache_path,
-    default_os_gpu_yield_probe, detect_gpu_busy_percent, detect_host_fingerprint,
-    detect_host_gpu_yield_state, detect_linux_rapl_power_limit_uw, detect_power_source,
-    detect_thermal_state, first_touch_chunk_bytes, global_lane_cap, is_ambient_cancelled,
-    is_in_parallel_scope, load_hardware_wisdom, load_or_calibrate_hardware_wisdom,
-    load_or_calibrate_hardware_wisdom_with_gpu, os_page_size, parse_linux_gpu_busy_percent,
-    parse_linux_meminfo_available_bytes, parse_linux_power_supply, parse_linux_rapl_uw,
-    parse_linux_thermal_millic, parse_windows_gpu_engine_busy_pct, pin_current_thread_to_cpus,
-    recommended_performance_lanes, register_desktop_gpu_yield_probe, sample_host_idle_telemetry,
-    save_hardware_wisdom_atomic, set_current_thread_qos, set_global_lane_cap, shared_clock_now_ns,
-    system_idle_duration, system_memory_budget, try_yield_one_pending_task, with_ambient_context,
-    with_lane_cap, with_serial_scope,
+    calibrate_host_with_metrics_cache, checked_shm_pinned_pool_layout, classify_gpu_yield_state,
+    compute_cache_key, confine_current_process, current_ambient_cancel, current_ambient_priority,
+    current_execution_context, current_lane_cap, current_nested_lane_budget,
+    current_sandbox_backend, current_thread_allowed_cpus, default_hardware_wisdom_path,
+    default_host_profile_cache_path, default_os_gpu_yield_probe, detect_gpu_busy_percent,
+    detect_host_fingerprint, detect_host_gpu_yield_state, detect_linux_rapl_power_limit_uw,
+    detect_power_source, detect_thermal_state, first_touch_chunk_bytes, global_lane_cap,
+    is_ambient_cancelled, is_in_parallel_scope, latest_slot, load_hardware_wisdom,
+    load_or_calibrate_hardware_wisdom, load_or_calibrate_hardware_wisdom_with_gpu, os_page_size,
+    parse_linux_gpu_busy_percent, parse_linux_meminfo_available_bytes, parse_linux_power_supply,
+    parse_linux_rapl_uw, parse_linux_thermal_millic, parse_windows_gpu_engine_busy_pct,
+    pin_current_thread_to_cpus, recommended_performance_lanes, register_desktop_gpu_yield_probe,
+    sample_host_idle_telemetry, save_hardware_wisdom_atomic, set_current_thread_qos,
+    set_global_lane_cap, shared_clock_now_ns, spawn_sandboxed, system_idle_duration,
+    system_memory_budget, try_with_current_execution_context, try_yield_one_pending_task,
+    with_ambient_context, with_execution_context, with_lane_cap, with_serial_scope,
 };
 
 /// Calibrate (or load from `~/.cache/cauldrun/host_profile.json`) the host's empirical
@@ -242,12 +267,13 @@ pub fn load_or_calibrate_host_wisdom() -> HardwareWisdom {
 #[cfg(feature = "metal")]
 pub use cauldrun_metal::{
     DS_FLOAT2_MSL_HEADER, METAL_PAGE_ALIGN, MetalArenaStats, MetalBufferBinding,
-    MetalBufferOptions, MetalBytesBinding, MetalComputeGraph, MetalContext, MetalDispatchReceipt,
-    MetalDispatchSpec, MetalDispatchType, MetalError, MetalEvent, MetalFlight,
-    MetalHazardTrackingMode, MetalIoFileHandle, MetalIoLoadRange, MetalIoPriority, MetalIoQueue,
-    MetalIoStats, MetalPipeline, MetalPod, MetalPurgeableState, MetalStorageMode, MtlSize,
-    SharedBufferLease, SharedMetalArena, SharedMetalBuffer, align_metal_bytes,
-    checked_align_metal_bytes,
+    MetalBufferOptions, MetalBytesBinding, MetalComputeGraph, MetalContext,
+    MetalDispatchIndirectArgs, MetalDispatchReceipt, MetalDispatchSpec, MetalDispatchType,
+    MetalError, MetalEvent, MetalFlight, MetalHazardTrackingMode, MetalIndirectDispatchSpec,
+    MetalIoFileHandle, MetalIoLoadRange, MetalIoPriority, MetalIoQueue, MetalIoStats,
+    MetalPipeline, MetalPod, MetalPurgeableState, MetalQueueKind, MetalSharedEvent,
+    MetalStorageMode, MtlSize, SharedBufferLease, SharedMetalArena, SharedMetalBuffer,
+    align_metal_bytes, checked_align_metal_bytes,
 };
 
 #[cfg(feature = "hip")]
@@ -263,32 +289,36 @@ pub use cauldrun_hip::{
 
 #[cfg(feature = "cluster")]
 pub use cauldrun_cluster::{
-    ATTESTED_CLAIMS_OID, ArtifactPolicy, AttestedClaims, AttestedIdentity, BlobDigest, BlobStore,
-    BlobStoreBackend, BlobStoreStats, CHUNKED_MANIFEST_MAGIC, CasGcReport, CertRevocationList,
-    ChunkProgress, ChunkRef, ChunkResult, ChunkSpec, ChunkedBlobManifest, ClusterCancelToken,
-    ClusterClient, ClusterError, ClusterJob, ClusterJobReport, ClusterRoutingOptions,
-    ClusterWorker, CostTierPolicy, DagExecutionReport, DagExecutor, DagNode, DagNodeOutput,
-    DagNodeReceipt, DagSpec, DefaultPolicyEngine, DeltaSyncReport, EncryptedEnvelope, EnvelopeKey,
-    FastCdcConfig, FleetPacingMode, JobLimits, LabelSelector, LocalCas, MAX_FRAME_BYTES,
-    MDNS_MULTICAST_V4, MDNS_PORT, MDNS_SERVICE_TYPE, MdnsAnnouncement, MdnsBrowser, MdnsResponder,
-    NodeProvisioner, NodeTlsIdentity, OsPowerThermalProbe, PairingClient, PairingGrant,
-    PairingServer, PairingSession, PanelCacheStats, PanelKey, PanelLease, PolicyEngine,
-    PoliteWorkstationConfig, PowerSource, PowerThermalHysteresis, PowerThermalHysteresisConfig,
-    PowerThermalProbe, PowerThermalSnapshot, ProvisionRequest, ProvisionedNode, PullCoordinator,
-    PullWorker, RemoteChunkContext, ResumableUpload, RetentionPolicy, STREAM_CHUNK_BYTES,
-    ServiceTemplateKind, SimulatedPowerThermalProbe, SingleTransferPanelBuffer,
+    ATTESTED_CLAIMS_OID, AdaptiveDagAction, AdaptiveDagReport, AdaptiveWaveSnapshot,
+    ArtifactPolicy, AttestedClaims, AttestedIdentity, BlobDigest, BlobStore, BlobStoreBackend,
+    BlobStoreStats, CHUNKED_MANIFEST_MAGIC, CasGcReport, CertRevocationList, ChunkProgress,
+    ChunkRef, ChunkResult, ChunkSpec, ChunkedBlobManifest, ClusterCancelToken, ClusterClient,
+    ClusterError, ClusterJob, ClusterJobReport, ClusterRoutingOptions, ClusterWorker,
+    CostTierPolicy, DEFAULT_SIM_BASE_EPOCH_S, DagBranchDecision, DagExecutionReport, DagExecutor,
+    DagNode, DagNodeOutput, DagNodeReceipt, DagSpec, DefaultPolicyEngine, DeltaSyncReport,
+    ENV_SANDBOX_ROLE, ENV_SHM_BULK_BYTES, ENV_SHM_BULK_NAME, ENV_SHM_RING_NAME, EncryptedEnvelope,
+    EnvelopeKey, FastCdcConfig, FleetPacingMode, JobLimits, LabelSelector, LocalCas,
+    MAX_FRAME_BYTES, MDNS_MULTICAST_V4, MDNS_PORT, MDNS_SERVICE_TYPE, MdnsAnnouncement,
+    MdnsBrowser, MdnsResponder, NodeProvisioner, NodeTlsIdentity, OsPowerThermalProbe,
+    PairingClient, PairingGrant, PairingServer, PairingSession, PanelCacheStats, PanelKey,
+    PanelLease, PeerHardwareSummary, PolicyEngine, PoliteWorkstationConfig, PowerSource,
+    PowerThermalHysteresis, PowerThermalHysteresisConfig, PowerThermalProbe, PowerThermalSnapshot,
+    ProvisionRequest, ProvisionedNode, PullCoordinator, PullWorker, RemoteChunkContext,
+    ResumableUpload, RetentionPolicy, STREAM_CHUNK_BYTES, ServiceTemplateKind,
+    SimAdaptiveDagRunReport, SimClock, SimCluster, SimDagRunReport, SimFaultEvent, SimFaultKind,
+    SimFaultProfile, SimRng, SimWorkerSpec, SimulatedPowerThermalProbe, SingleTransferPanelBuffer,
     Spake2CoordinatorExchange, Spake2WorkerHandshake, StaticPeerProvisioner, StragglerPolicy,
     TargetArtifactKey, TaskReceiptCache, ThermalPressure, TrustRoot, WorkerCapabilities,
-    WorkerCliAction, WorkerDaemonConfig, WrappedZoneKey, aead_open, aead_seal,
-    build_coordinator_server_config, build_worker_client_config, canonical_policy_digest,
-    chunk_slice, compress_chunk, compute_dag_action_key, decode_mdns_response,
-    decode_power_thermal_labels, decompress_chunk, deterministic_chunk_seed, diff_missing_chunks,
-    encode_mdns_query, encode_mdns_response, encode_power_thermal_labels,
-    extract_claims_from_cert_der, fill_random, fuzz_decode_encrypted_envelope,
-    fuzz_decode_mdns_packet, fuzz_decode_wire_frame, fuzz_parse_pairing_uri, host_target_triple,
-    is_mdns_service_query, parse_worker_cli_args, random_bytes_32, random_nonce,
-    reassemble_from_chunks, render_service_template, tls_crypto_provider, validate_six_digit_pin,
-    worker_cli_help,
+    WorkerCliAction, WorkerDaemonConfig, WorkerSandboxPolicy, WorkerSandboxRole, WorkloadAffinity,
+    WrappedZoneKey, aead_open, aead_seal, build_coordinator_server_config,
+    build_worker_client_config, canonical_policy_digest, chunk_slice, compress_chunk,
+    compute_dag_action_key, decode_mdns_response, decode_power_thermal_labels, decompress_chunk,
+    deterministic_chunk_seed, diff_missing_chunks, encode_mdns_query, encode_mdns_response,
+    encode_power_thermal_labels, extract_claims_from_cert_der, fill_random,
+    fuzz_decode_encrypted_envelope, fuzz_decode_mdns_packet, fuzz_decode_wire_frame,
+    fuzz_parse_pairing_uri, host_target_triple, is_mdns_service_query, parse_worker_cli_args,
+    random_bytes_32, random_nonce, reassemble_from_chunks, render_service_template,
+    tls_crypto_provider, validate_six_digit_pin, worker_cli_help,
 };
 
 #[cfg(feature = "http-cas")]
@@ -376,5 +406,33 @@ mod tests {
 
         let probe = SimulatedPowerThermalProbe::new(PowerThermalSnapshot::ac_nominal(0));
         assert_eq!(probe.sample().power_source, PowerSource::AcLine);
+
+        let routing = ClusterRoutingOptions::default().with_affinity(WorkloadAffinity::Sme2Matrix);
+        assert_eq!(routing.workload_affinity, WorkloadAffinity::Sme2Matrix);
+        let policy = WorkerSandboxPolicy::strict_worker();
+        assert_eq!(policy.role(), WorkerSandboxRole::ClusterWorker);
+    }
+
+    #[cfg(feature = "scheduler")]
+    #[test]
+    fn facade_v04_runtime_reexports_work() {
+        let ctx = ExecutionContext::interactive().into_arc();
+        let sched = WorkScheduler::global();
+
+        let winner = with_execution_context(&ctx, || {
+            sched
+                .with_context(&ctx)
+                .race(32, |i, _| (i == 17).then_some(i * 2))
+        });
+
+        assert_eq!(winner, Some((17, 34)));
+
+        let (writer, reader) = latest_slot::<u32>();
+        writer.publish(1);
+        writer.publish(42);
+        assert_eq!(reader.take_latest().map(|(_, v)| v), Some(42));
+
+        let _backend = current_sandbox_backend();
+        let _jit_ok = CodeArena::is_supported();
     }
 }
