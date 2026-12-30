@@ -10,6 +10,7 @@
 
 mod arbiter;
 mod bulk;
+mod pinned;
 #[cfg(any(miri, not(any(unix, target_os = "windows"))))]
 mod platform_miri;
 #[cfg(all(unix, not(miri)))]
@@ -23,6 +24,11 @@ mod tests;
 
 pub use arbiter::{ShmArbiter, shared_clock_now_ns};
 pub use bulk::ShmBulkArena;
+pub use pinned::{
+    SHM_PINNED_PAGE_ALIGN, SHM_PINNED_POOL_MAGIC, SHM_PINNED_POOL_VERSION, ShmPinnedPool,
+    ShmPinnedPoolLayout, ShmPinnedReadGuard, ShmPinnedTicket, ShmPinnedWriteGuard,
+    checked_shm_pinned_pool_layout,
+};
 pub use ring::ShmRing;
 
 use cauldrun_core::shm::{
@@ -130,6 +136,48 @@ impl ShmRegion {
         })
     }
 
+    pub(super) fn create_aligned(
+        name: &str,
+        byte_len: usize,
+        align: usize,
+    ) -> Result<Self, ShmError> {
+        let clean = validate_shm_name(name)?;
+        if byte_len == 0 || align == 0 || !align.is_power_of_two() {
+            return Err(ShmError::InvalidArgument {
+                message: "SHM byte_len must be > 0 and align must be a power of two".into(),
+            });
+        }
+
+        let inner = PlatformShm::create_aligned(&clean, byte_len, align)?;
+        Ok(Self {
+            name: clean,
+            byte_len,
+            owner: true,
+            inner,
+        })
+    }
+
+    pub(super) fn open_aligned(
+        name: &str,
+        byte_len: usize,
+        align: usize,
+    ) -> Result<Self, ShmError> {
+        let clean = validate_shm_name(name)?;
+        if byte_len == 0 || align == 0 || !align.is_power_of_two() {
+            return Err(ShmError::InvalidArgument {
+                message: "SHM byte_len must be > 0 and align must be a power of two".into(),
+            });
+        }
+
+        let inner = PlatformShm::open_aligned(&clean, byte_len, align)?;
+        Ok(Self {
+            name: clean,
+            byte_len,
+            owner: false,
+            inner,
+        })
+    }
+
     fn open_or_create(name: &str, byte_len: usize, unlink_on_drop: bool) -> Result<Self, ShmError> {
         let clean = validate_shm_name(name)?;
         if byte_len == 0 {
@@ -205,6 +253,16 @@ impl ShmRegion {
         // SAFETY: OS `mmap` / `MapViewOfFile` (and Miri's 64-byte aligned backing) strictly
         // satisfy `align_of::<ShmArbiterPage>() == 64`, and `byte_len >= 4096`.
         unsafe { &*self.inner.as_ptr().cast::<ShmArbiterPage>() }
+    }
+
+    #[inline]
+    pub(super) fn raw_ptr(&self) -> *const u8 {
+        self.inner.as_ptr()
+    }
+
+    #[inline]
+    pub(super) fn raw_mut_ptr(&self) -> *mut u8 {
+        self.inner.as_mut_ptr()
     }
 
     #[inline]
